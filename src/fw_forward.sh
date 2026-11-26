@@ -1113,6 +1113,44 @@ apply_all() {
     log_ok "全部配置已同步完成！"
 }
 
+_run_npm_only_generator() {
+    # shellcheck disable=SC2034
+    local ENABLE_FW="no" ENABLE_PF="no" ENABLE_NPM="yes"
+    run_python_generator "$@"
+}
+
+apply_npm_only() {
+    require_root || return 1
+    ensure_dependencies || return 1
+    load_config || return 1
+
+    if [ "$ENABLE_NPM" != "yes" ]; then
+        log_err "当前未开启 NPM 规则同步（ENABLE_NPM=${ENABLE_NPM}），无法应用 NPM 规则"
+        return 1
+    fi
+
+    local work
+    work="$(mktemp -d)" || {
+        log_err "创建临时工作目录失败"
+        return 1
+    }
+    CLEANUP_DIRS+=("$work")
+    local src_dir="${work}/src"
+    local gen_npm="${work}/npm"
+    local out_nft="${work}/body.nft"
+    local out_pf_nft="${work}/pf_body.nft"
+    local out_meta="${work}/meta.json"
+    local out_pf_dns_state="${work}/pf-dns.json"
+    mkdir -p "$src_dir" "$gen_npm" || return 1
+
+    download_ip_lists "$src_dir" || return 1
+    _run_npm_only_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 0 || return 1
+    deploy_npm_confs "$gen_npm" "${work}/npm_bak" || return 1
+
+    rm -rf -- "$work" 2>/dev/null || true
+    return 0
+}
+
 refresh_pf_dns() {
     require_root || return 1
     load_config || return 1

@@ -215,14 +215,17 @@ args=("\$@")
 i=0
 while [ "\$i" -lt "\${#args[@]}" ]; do
     a="\${args[\$i]}"
-    if [ "\$a" = "-o" ]; then
+    if [ "\$a" = "-H" ] || [ "\$a" = "--header" ] || [ "\$a" = "-x" ] || [ "\$a" = "--proto" ] || [ "\$a" = "--connect-timeout" ] || [ "\$a" = "--max-time" ] || [ "\$a" = "--parallel-max" ] || [ "\$a" = "--retry" ]; then
+        i=\$((i + 2))
+    elif [ "\$a" = "-o" ]; then
         out="\${args[\$((i + 1))]}"
         base="\$(basename "\$out")"
-        if [ -f "\${MOCK_STATE}/curl_fail_partial" ] && [ "\$base" = "440000.txt" ]; then
+        if [ "\$base" = "setip.sh" ] && [ -n "\${SETIP_MOCK_UPDATE_FILE:-}" ] && [ -f "\${SETIP_MOCK_UPDATE_FILE}" ]; then
+            cp "\${SETIP_MOCK_UPDATE_FILE}" "\$out"
+        elif [ -f "\${MOCK_STATE}/curl_fail_partial" ] && [ "\$base" = "440000.txt" ]; then
             printf 'partial_corrupt_line\n' > "\$out"
             exit 22
-        fi
-        if [ -f "\${FIXTURE_DIR}/\${base}" ]; then
+        elif [ -f "\${FIXTURE_DIR}/\${base}" ]; then
             cp "\${FIXTURE_DIR}/\${base}" "\$out"
         else
             exit 22
@@ -940,9 +943,13 @@ status_clean_out="$("$SETIP_SH" status </dev/null 2>&1)"
 assert_not_contains "$status_clean_out" "检测到旧版残留" "无旧版残留时 status 不提示检测到旧版残留"
 assert_not_contains "$status_clean_out" "allow.conf" "allow.conf 不存在时 status 不误报 allow.conf"
 
-# -------------------- 9. 交互式菜单冒烟测试与配置文件权限校验 --------------------
-printf '\n=== 8. 交互式菜单冒烟测试与 geoip.conf 权限检查 ===\n'
-rm -f "${MOCK_SETIP_DIR}/geoip.conf"
+# -------------------- 9. 交互式菜单冒烟测试、3->4 自动应用与配置文件权限校验 --------------------
+printf '\n=== 8. 交互式菜单冒烟测试、3->4 自动拉取应用与 geoip.conf 权限检查 ===\n'
+rm -f "${MOCK_SETIP_DIR}/geoip.conf" \
+    "${MOCK_NPM_DATA}/geoip/gx_hb_gd.conf" \
+    "${MOCK_STATE}/nginx_reloaded" \
+    "${MOCK_STATE}/nft_tables/inet_setip_geoip" \
+    "${MOCK_STATE}/nft_tables/ip_setip_forward"
 menu_input="$(printf '%s\n' \
     1 1 55822 '广西' \
     1 443 china n \
@@ -964,11 +971,63 @@ assert_contains "$conf_after_menu" '"gx,hb,gd|gx_hb_gd"' "菜单 3->4 成功写�
 assert_contains "$menu_out" "include /data/geoip/gx.conf;" "菜单 4 正确打印单省简码引用清单"
 assert_contains "$menu_out" "include /data/geoip/gx_hb_gd.conf;" "菜单 4 正确打印自定义组引用清单"
 
+# 回归测试 A：菜单 3->4 添加 NPM 多省合并组后立即自动拉取应用（全程未选 6，且不触碰 nftables）
+assert_file_exists "${MOCK_NPM_DATA}/geoip/gx_hb_gd.conf" "菜单 3->4 添加自定义组后立即自动生成 gx_hb_gd.conf（无需选 6）"
+menu_combo_conf=""
+if [ -f "${MOCK_NPM_DATA}/geoip/gx_hb_gd.conf" ]; then
+    menu_combo_conf="$(< "${MOCK_NPM_DATA}/geoip/gx_hb_gd.conf")"
+fi
+assert_contains "$menu_combo_conf" "广西(gx)+湖北(hb)+广东(gd)" "菜单 3->4 自动生成的 gx_hb_gd.conf 包含多省注释"
+assert_contains "$menu_combo_conf" "deny all;" "菜单 3->4 自动生成的 gx_hb_gd.conf 包含 deny all;"
+assert_file_exists "${MOCK_STATE}/nginx_reloaded" "菜单 3->4 自动应用 NPM 后立即触发 Nginx reload"
+assert_file_not_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "菜单 3->4 仅应用 NPM，未提前触碰或加载 inet_setip_geoip"
+assert_file_not_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "菜单 3->4 仅应用 NPM，未提前触碰或加载 ip_setip_forward"
+
 conf_perm="$(stat -c '%a' "${MOCK_SETIP_DIR}/geoip.conf")"
 assert_eq "600" "$conf_perm" "save_config 写入的 geoip.conf 权限为 600"
 
-# -------------------- 10. 完全卸载与非交互保护测试 --------------------
-printf '\n=== 9. 非交互卸载保护与完全卸载测试 ===\n'
+# -------------------- 10. 菜单 9 自更新热重载与同版本防死循环测试 --------------------
+printf '\n=== 9. 菜单 9 自更新自动热重载与同版本防死循环测试 ===\n'
+MOCK_V999_SH="${TEST_ROOT}/mock_v999.sh"
+python3 - "$SETIP_SH" "$MOCK_V999_SH" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+dst = re.sub(r'^SETIP_VERSION="[^"]*"', 'SETIP_VERSION="9.9.9"', src, count=1, flags=re.M)
+Path(sys.argv[2]).write_text(dst, encoding="utf-8", newline="\n")
+PY
+chmod +x "$MOCK_V999_SH"
+if bash -n "$MOCK_V999_SH"; then
+    pass "模拟新版脚本 mock_v999.sh 语法校验通过"
+else
+    fail "模拟新版脚本 mock_v999.sh 语法校验失败"
+fi
+
+cp "$SETIP_SH" "$MOCK_SETIP_BIN"
+chmod +x "$MOCK_SETIP_BIN"
+
+set +e
+reload_out="$(printf '9\n0\n' | timeout 15 env SETIP_UPDATE_URL="https://mock.local/setip.sh" SETIP_MOCK_UPDATE_FILE="$MOCK_V999_SH" "$MOCK_SETIP_BIN" 2>&1)"
+reload_rc=$?
+set -e
+assert_eq "0" "$reload_rc" "菜单 9 升级脚本并自动热重载执行成功"
+assert_contains "$reload_out" "已自动热重载至最新版本 v9.9.9" "菜单 9 同一次运行内输出热重载提示"
+assert_contains "$reload_out" "setip v9.9.9" "菜单 9 同一次运行内自动刷新主面板标题为 setip v9.9.9"
+updated_bin_ver="$(grep -m1 '^SETIP_VERSION=' "$MOCK_SETIP_BIN" | cut -d'"' -f2 || true)"
+assert_eq "9.9.9" "$updated_bin_ver" "菜单 9 升级后目标脚本版本号已更新为 9.9.9"
+
+set +e
+same_ver_out="$(printf '9\n0\n' | timeout 15 env SETIP_UPDATE_URL="https://mock.local/setip.sh" SETIP_MOCK_UPDATE_FILE="$MOCK_SETIP_BIN" "$MOCK_SETIP_BIN" 2>&1)"
+same_ver_rc=$?
+set -e
+assert_eq "0" "$same_ver_rc" "已是最新版本时菜单 9 正常退出且无死循环"
+assert_contains "$same_ver_out" "当前已是最新版本" "已是最新版本时菜单 9 输出当前已是最新版本提示"
+assert_not_contains "$same_ver_out" "已自动热重载至最新版本" "已是最新版本时菜单 9 不触发多余热重载"
+
+# -------------------- 11. 完全卸载与非交互保护测试 --------------------
+printf '\n=== 10. 非交互卸载保护与完全卸载测试 ===\n'
 SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null >/dev/null
 cp "$SETIP_SH" "$MOCK_SETIP_BIN"
 chmod +x "$MOCK_SETIP_BIN"
