@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="1.1.0"
+SETIP_VERSION="1.2.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 
@@ -64,6 +64,8 @@ CRON_SCHEDULE="30 4 * * 2"
 RULES=()
 PF_RULES=()
 CONFIG_DIRTY=0
+SELF_UPDATE_CHANGED=0
+SELF_UPDATE_NEW_VER=""
 
 # NPM 检测结果变量
 DETECTED_NPM_FOUND="no"
@@ -2941,6 +2943,44 @@ apply_all() {
     log_ok "全部配置已同步完成！"
 }
 
+_run_npm_only_generator() {
+    # shellcheck disable=SC2034
+    local ENABLE_FW="no" ENABLE_PF="no" ENABLE_NPM="yes"
+    run_python_generator "$@"
+}
+
+apply_npm_only() {
+    require_root || return 1
+    ensure_dependencies || return 1
+    load_config || return 1
+
+    if [ "$ENABLE_NPM" != "yes" ]; then
+        log_err "当前未开启 NPM 规则同步（ENABLE_NPM=${ENABLE_NPM}），无法应用 NPM 规则"
+        return 1
+    fi
+
+    local work
+    work="$(mktemp -d)" || {
+        log_err "创建临时工作目录失败"
+        return 1
+    }
+    CLEANUP_DIRS+=("$work")
+    local src_dir="${work}/src"
+    local gen_npm="${work}/npm"
+    local out_nft="${work}/body.nft"
+    local out_pf_nft="${work}/pf_body.nft"
+    local out_meta="${work}/meta.json"
+    local out_pf_dns_state="${work}/pf-dns.json"
+    mkdir -p "$src_dir" "$gen_npm" || return 1
+
+    download_ip_lists "$src_dir" || return 1
+    _run_npm_only_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 0 || return 1
+    deploy_npm_confs "$gen_npm" "${work}/npm_bak" || return 1
+
+    rm -rf -- "$work" 2>/dev/null || true
+    return 0
+}
+
 refresh_pf_dns() {
     require_root || return 1
     load_config || return 1
@@ -3238,6 +3278,10 @@ deploy_npm_confs() {
             if [ "$target_out_dir" = "/opt/npm/data/geoip" ] && [ -n "$DETECTED_NPM_OUT_DIR" ] && [ "$DETECTED_NPM_OUT_DIR" != "$target_out_dir" ]; then
                 target_out_dir="$(strip_trailing_slash "$DETECTED_NPM_OUT_DIR")"
                 NPM_OUT_DIR="$target_out_dir"
+                if [ -n "$DETECTED_NPM_INCLUDE_PREFIX" ]; then
+                    NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
+                fi
+                save_config || true
                 log_info "NPM_RUNTIME=auto 自动检测到规则输出目录: ${target_out_dir}"
             fi
         fi
@@ -3614,6 +3658,8 @@ show_status() {
 
 # ==================== 自更新与完全卸载 ====================
 self_update() {
+    SELF_UPDATE_CHANGED=0
+    SELF_UPDATE_NEW_VER=""
     require_root
     load_config_readonly
     log_info "正在从 ${SETIP_UPDATE_URL} 获取最新版 setip ..."
@@ -3622,7 +3668,7 @@ self_update() {
     CLEANUP_DIRS+=("$work")
     tmp_script="${work}/setip.sh"
 
-    local -a curl_args=(-fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60)
+    local -a curl_args=(-fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
     if [ -n "$PROXY" ]; then
         curl_args+=(-x "$PROXY")
     fi
@@ -3641,13 +3687,34 @@ self_update() {
 
     local new_ver
     new_ver="$(grep -m1 '^SETIP_VERSION=' "$tmp_script" | cut -d'"' -f2)"
-    if ! mkdir -p "$(dirname "$SETIP_BIN_PATH")" || ! install -m 0755 "$tmp_script" "$SETIP_BIN_PATH"; then
+    if [ -f "$SETIP_BIN_PATH" ] && [ "$new_ver" = "$SETIP_VERSION" ] && cmp -s "$tmp_script" "$SETIP_BIN_PATH"; then
+        rm -rf -- "$work"
+        log_ok "当前已是最新版本 v${SETIP_VERSION}，无需更新"
+        return 0
+    fi
+
+    local bin_dir tmp_target
+    bin_dir="$(dirname "$SETIP_BIN_PATH")"
+    if ! mkdir -p "$bin_dir"; then
+        rm -rf -- "$work"
+        log_err "安装更新文件至 ${SETIP_BIN_PATH} 失败"
+        return 1
+    fi
+    if ! tmp_target="$(mktemp "${bin_dir}/.setip.new.XXXXXX")"; then
+        rm -rf -- "$work"
+        log_err "安装更新文件至 ${SETIP_BIN_PATH} 失败"
+        return 1
+    fi
+    if ! cp "$tmp_script" "$tmp_target" || ! chmod 0755 "$tmp_target" || ! mv -f -- "$tmp_target" "$SETIP_BIN_PATH"; then
+        rm -f -- "$tmp_target"
         rm -rf -- "$work"
         log_err "安装更新文件至 ${SETIP_BIN_PATH} 失败"
         return 1
     fi
     rm -rf -- "$work"
-    log_ok "setip 已更新至 v${new_ver}（${SETIP_BIN_PATH}）"
+    SELF_UPDATE_CHANGED=1
+    SELF_UPDATE_NEW_VER="$new_ver"
+    log_ok "setip 已更新: v${SETIP_VERSION} -> v${new_ver}（${SETIP_BIN_PATH}）"
 }
 
 uninstall_setip() {
@@ -4414,7 +4481,7 @@ menu_manage_npm() {
         printf '\n  1) 切换 NPM 规则总开关 (当前: %s)\n' "$ENABLE_NPM"
         printf '  2) 自动检测 NPM 安装方式与目录（或手动修改）\n'
         printf '  3) 一键配置 443 端口限制策略（NPM 按站点 vs 防火墙全局）\n'
-        printf '  4) 添加 NPM 多省合并自定义组（如 gx_hb_gd）\n'
+        printf '  4) 添加 NPM 多省合并自定义组（如 gx_hb_gd，添加后自动拉取应用）\n'
         printf '  5) 删除 NPM 自定义组\n'
         printf '  0) 返回主菜单\n'
         printf '请选择: '
@@ -4588,6 +4655,18 @@ menu_manage_npm() {
                     log_err "组名 '${gname}' 无效（仅允许字母/数字/下划线/横杠，且不能为纯端口或内置保留名）"
                     continue
                 fi
+                local prev_dirty="${CONFIG_DIRTY:-0}"
+                if [ "$ENABLE_NPM" != "yes" ] && [ "$NPM_RUNTIME" = "auto" ]; then
+                    detect_npm
+                    if [ "$DETECTED_NPM_FOUND" = "yes" ] && [ -n "$DETECTED_NPM_OUT_DIR" ]; then
+                        NPM_RUNTIME="$DETECTED_NPM_RUNTIME"
+                        NPM_CONTAINER="$DETECTED_NPM_CONTAINER"
+                        NPM_OUT_DIR="$DETECTED_NPM_OUT_DIR"
+                        if [ -n "$DETECTED_NPM_INCLUDE_PREFIX" ]; then
+                            NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
+                        fi
+                    fi
+                fi
                 # 若同名自定义组已存在则覆盖更新
                 local updated=0
                 for ((i = 0; i < ${#RULES[@]}; i++)); do
@@ -4602,10 +4681,17 @@ menu_manage_npm() {
                     RULES+=("${parsed}|${gname}")
                 fi
                 ENABLE_NPM="yes"
-                CONFIG_DIRTY=1
                 save_config
-                log_ok "已保存 NPM 组合 ${gname}.conf -> $(format_regions_display "$parsed")（返回主菜单选 6 立即生效）"
-                printf '  NPM 面板引用: include %s/%s.conf;\n' "$NPM_INCLUDE_PREFIX" "$gname"
+                log_info "正在自动拉取 IP 库并应用 NPM 规则..."
+                if apply_npm_only; then
+                    CONFIG_DIRTY="$prev_dirty"
+                    log_ok "已自动拉取并应用 NPM 组合 ${gname}.conf -> $(format_regions_display "$parsed")，可直接在 NPM 面板使用："
+                    printf '  include %s/%s.conf;\n' "$NPM_INCLUDE_PREFIX" "$gname"
+                else
+                    CONFIG_DIRTY=1
+                    log_warn "自定义组 ${gname} 已保存至配置，但自动拉取/应用 NPM 失败，请检查网络或 Nginx 状态后返回主菜单选 6 重试"
+                fi
+                pause_if_tty
                 ;;
             5)
                 if [ "${#npm_indices[@]}" -eq 0 ]; then
@@ -4855,6 +4941,15 @@ interactive_menu() {
     require_root
     load_config
 
+    if [ -n "${SETIP_CONFIG_DIRTY:-}" ]; then
+        CONFIG_DIRTY="$SETIP_CONFIG_DIRTY"
+        unset SETIP_CONFIG_DIRTY
+    fi
+    if [ -n "${SETIP_UPDATED_NOTICE:-}" ]; then
+        log_ok "$SETIP_UPDATED_NOTICE"
+        unset SETIP_UPDATED_NOTICE
+    fi
+
     while true; do
         print_status_banner
         printf '  1. 管理端口地区限制（防火墙，仅作用于配置端口）\n'
@@ -4915,10 +5010,18 @@ interactive_menu() {
                 ;;
             9)
                 if self_update; then
-                    if [ -x "$SETIP_BIN_PATH" ]; then
-                        log_info "正在加载最新版 setip ..."
+                    if [ "${SELF_UPDATE_CHANGED:-0}" -eq 1 ]; then
+                        log_info "正在自动热重载最新版 setip v${SELF_UPDATE_NEW_VER} ..."
                         cleanup_temp
-                        exec "$SETIP_BIN_PATH"
+                        if [ -x "$SETIP_BIN_PATH" ]; then
+                            SETIP_CONFIG_DIRTY="${CONFIG_DIRTY:-0}" \
+                            SETIP_UPDATED_NOTICE="已自动热重载至最新版本 v${SELF_UPDATE_NEW_VER}（原版本 v${SETIP_VERSION}）" \
+                            exec "$SETIP_BIN_PATH"
+                        else
+                            SETIP_CONFIG_DIRTY="${CONFIG_DIRTY:-0}" \
+                            SETIP_UPDATED_NOTICE="已自动热重载至最新版本 v${SELF_UPDATE_NEW_VER}（原版本 v${SETIP_VERSION}）" \
+                            exec bash "$SETIP_BIN_PATH"
+                        fi
                     fi
                 fi
                 pause_if_tty
