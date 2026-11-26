@@ -102,8 +102,9 @@ else
     fail "bash -n setip.sh 失败"
 fi
 
+expected_ver="$(grep -m1 '^SETIP_VERSION=' "$SETIP_SH" | cut -d'"' -f2)"
 ver_out="$(NO_COLOR=1 "$SETIP_SH" --version 2>&1)"
-assert_contains "$ver_out" "1.0.0" "--version 返回版本号 1.0.0"
+assert_contains "$ver_out" "$expected_ver" "--version 返回版本号 ${expected_ver}"
 help_out="$(NO_COLOR=1 "$SETIP_SH" --help 2>&1)"
 assert_contains "$help_out" "pf-refresh" "--help 包含 pf-refresh 子命令说明"
 
@@ -632,6 +633,22 @@ if [ -f "${MOCK_STATE}/crontab.txt" ] && grep -q '/update\.sh' "${MOCK_STATE}/cr
 else
     pass "cleanup-legacy 已移除旧版 crontab 任务"
 fi
+
+# 回归测试：allow.conf 存在时应正常检出并清理；不存在时（即使 NPM_OUT_DIR 存在）不应误报残留
+rm -f "${MOCK_NPM_DATA}/geoip/450000.conf" "${MOCK_NPM_DATA}/nginx/proxy_host/1.conf"
+printf 'allow 1.2.3.4/32;\ndeny all;\n' > "${MOCK_NPM_DATA}/geoip/allow.conf"
+status_legacy_out="$("$SETIP_SH" status </dev/null 2>&1)"
+assert_contains "$status_legacy_out" "allow.conf" "allow.conf 真实存在时 status 正确检出"
+clean_allow_out="$("$SETIP_SH" cleanup-legacy </dev/null 2>&1)"
+assert_contains "$clean_allow_out" "allow.conf" "allow.conf 真实存在时 cleanup-legacy 正确清理"
+assert_file_not_exists "${MOCK_NPM_DATA}/geoip/allow.conf" "allow.conf 清理后已删除"
+
+second_clean_out="$("$SETIP_SH" cleanup-legacy </dev/null 2>&1)"
+assert_contains "$second_clean_out" "未发现需要清理的旧版残留" "无旧版残留时 cleanup-legacy 提示未发现残留"
+assert_not_contains "$second_clean_out" "allow.conf" "allow.conf 不存在时 cleanup-legacy 不误报清理 allow.conf"
+status_clean_out="$("$SETIP_SH" status </dev/null 2>&1)"
+assert_not_contains "$status_clean_out" "检测到旧版残留" "无旧版残留时 status 不提示检测到旧版残留"
+assert_not_contains "$status_clean_out" "allow.conf" "allow.conf 不存在时 status 不误报 allow.conf"
 
 # -------------------- 9. 交互式菜单冒烟测试 --------------------
 printf '\n=== 8. 交互式菜单冒烟测试 ===\n'

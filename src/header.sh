@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="1.0.0"
+SETIP_VERSION="1.0.1"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 

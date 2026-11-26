@@ -211,6 +211,7 @@ detect_legacy_items() {
         local f base
         shopt -s nullglob
         for f in "$NPM_OUT_DIR"/[0-9][0-9][0-9][0-9][0-9][0-9].conf "$NPM_OUT_DIR"/allow.conf; do
+            [ -f "$f" ] || continue
             base="$(basename "$f")"
             items+=("旧版 NPM 规则文件: ${NPM_OUT_DIR}/${base}")
         done
@@ -287,6 +288,7 @@ cleanup_legacy() {
         local f base refs
         shopt -s nullglob
         for f in "$NPM_OUT_DIR"/[0-9][0-9][0-9][0-9][0-9][0-9].conf "$NPM_OUT_DIR"/allow.conf; do
+            [ -f "$f" ] || continue
             base="$(basename "$f")"
             if refs="$(find_proxy_host_refs "$base")"; then
                 log_warn "跳过删除旧文件 ${base}：仍被 NPM 站点配置引用 (${refs//$'\n'/, })，请先在 NPM 面板修改为简码文件名！"
