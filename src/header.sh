@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="1.0.1"
+SETIP_VERSION="1.1.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 
@@ -22,6 +22,7 @@ SETIP_SKIP_DEPS="${SETIP_SKIP_DEPS:-0}"
 SETIP_SKIP_CRON="${SETIP_SKIP_CRON:-0}"
 SETIP_SKIP_SYSTEMD="${SETIP_SKIP_SYSTEMD:-0}"
 SETIP_SKIP_SYSCTL="${SETIP_SKIP_SYSCTL:-0}"
+SETIP_SKIP_IPTABLES="${SETIP_SKIP_IPTABLES:-0}"
 SETIP_FORCE="${SETIP_FORCE:-0}"
 
 CONF_FILE="${SETIP_DIR}/geoip.conf"
@@ -34,6 +35,8 @@ PF_LOG_FILE="${SETIP_DIR}/pf-dns.log"
 
 NFT_TABLE="setip_geoip"
 PF_NFT_TABLE="setip_forward"
+PF_CONNMARK="0x5e710000"
+PF_CONNMARK_MASK="0xffff0000"
 SYSTEMD_UNIT="setip-geoip.service"
 SYSCTL_PF_FILE="${SETIP_SYSCTL_DIR}/99-setip-forward.conf"
 CRON_TAG="# setip-geoip-auto-update"
@@ -60,6 +63,7 @@ ENABLE_CRON="yes"
 CRON_SCHEDULE="30 4 * * 2"
 RULES=()
 PF_RULES=()
+CONFIG_DIRTY=0
 
 # NPM 检测结果变量
 DETECTED_NPM_FOUND="no"
@@ -68,14 +72,19 @@ DETECTED_NPM_CONTAINER=""
 DETECTED_NPM_DATA_DIR=""
 DETECTED_NPM_OUT_DIR=""
 DETECTED_NPM_INCLUDE_PREFIX="/data/geoip"
+DETECTED_NPM_STATUS=""
+DETECTED_NPM_MOUNT_TYPE=""
 
 # 临时目录清理列表
 CLEANUP_DIRS=()
 cleanup_temp() {
     local d
     for d in ${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}; do
-        [ -n "$d" ] && rm -rf "$d"
+        if [ -n "$d" ]; then
+            rm -rf -- "$d" || true
+        fi
     done
+    CLEANUP_DIRS=()
 }
 if [ "${SETIP_LIB_ONLY:-0}" != "1" ]; then
     trap 'cleanup_temp' EXIT
@@ -220,7 +229,7 @@ resolve_region_token() {
     stripped="${stripped%自治区}"
     stripped="${stripped%省}"
     stripped="${stripped%市}"
-    if [ -n "${PROV_NAME_TO_SHORT[$stripped]:-}" ]; then
+    if [ -n "$stripped" ] && [ -n "${PROV_NAME_TO_SHORT[$stripped]:-}" ]; then
         printf '%s' "${PROV_NAME_TO_SHORT[$stripped]}"
         return 0
     fi
@@ -237,6 +246,7 @@ parse_regions_input() {
     normalized="${normalized//；/,}"
     normalized="${normalized//;/,}"
     normalized="${normalized//$'\t'/,}"
+    normalized="${normalized//$'\r'/,}"
     normalized="${normalized// /,}"
 
     local -a raw_tokens=()
@@ -374,7 +384,9 @@ ensure_dependencies() {
 
 # ==================== 配置文件读写 ====================
 escape_conf_val() {
-    local v="$1"
+    local v="${1:-}"
+    v="${v//$'\r'/}"
+    v="${v//$'\n'/}"
     v="${v//\\/\\\\}"
     v="${v//\"/\\\"}"
     v="${v//\$/\\\$}"
@@ -383,9 +395,10 @@ escape_conf_val() {
 }
 
 save_config() {
-    mkdir -p "$SETIP_DIR" "$CACHE_DIR"
-    local tmp_conf="${CONF_FILE}.tmp.$$"
-    {
+    mkdir -p "$SETIP_DIR" "$CACHE_DIR" || return 1
+    local tmp_conf
+    tmp_conf="$(mktemp "${CONF_FILE}.tmp.XXXXXX")" || return 1
+    if ! {
         printf '# =====================================================================\n'
         printf '# setip 配置文件（由 setip 自动生成，也可手动编辑）\n'
         printf '# =====================================================================\n'
@@ -430,13 +443,18 @@ save_config() {
             printf '    "%s"\n' "$(escape_conf_val "$r")"
         done
         printf ')\n'
-    } > "$tmp_conf"
-    mv "$tmp_conf" "$CONF_FILE"
-    chmod 0644 "$CONF_FILE"
+    } > "$tmp_conf"; then
+        rm -f -- "$tmp_conf"
+        return 1
+    fi
+    if ! chmod 0600 "$tmp_conf" || ! mv -f -- "$tmp_conf" "$CONF_FILE"; then
+        rm -f -- "$tmp_conf"
+        return 1
+    fi
 }
 
 load_config() {
-    mkdir -p "$SETIP_DIR" "$CACHE_DIR"
+    mkdir -p "$SETIP_DIR" "$CACHE_DIR" || return 1
     if [ -f "$CONF_FILE" ]; then
         RULES=()
         PF_RULES=()
@@ -457,7 +475,22 @@ load_config() {
             NPM_OUT_DIR="/opt/npm/data/geoip"
             NPM_INCLUDE_PREFIX="/data/geoip"
         fi
-        save_config
+        save_config || return 1
+    fi
+
+    if [ -n "${SETIP_BASE_URL:-}" ]; then
+        BASE_URL="$SETIP_BASE_URL"
+    fi
+}
+
+load_config_readonly() {
+    if [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ]; then
+        RULES=()
+        PF_RULES=()
+        # shellcheck source=/dev/null
+        source "$CONF_FILE"
+    elif [ -f "$CONF_FILE" ] && [ ! -r "$CONF_FILE" ]; then
+        log_warn "配置文件 ${CONF_FILE} 不可读（可能需要 root 权限），当前展示默认配置"
     fi
 
     if [ -n "${SETIP_BASE_URL:-}" ]; then
@@ -466,16 +499,98 @@ load_config() {
 }
 
 # ==================== 规则分类、端口与地址校验辅助 ====================
+escape_ere() {
+    printf '%s' "${1:-}" | sed 's/[][\.^$*+?{}()|]/\\&/g'
+}
+
+strip_trailing_slash() {
+    local p="${1:-}"
+    while [ "${#p}" -gt 1 ] && [[ "$p" == */ ]]; do
+        p="${p%/}"
+    done
+    printf '%s' "$p"
+}
+
+normalize_list_input() {
+    local val="${1:-}"
+    val="${val//,/ }"
+    val="${val//，/ }"
+    val="${val//、/ }"
+    val="${val//;/ }"
+    val="${val//；/ }"
+    val="${val//$'\t'/ }"
+    val="${val//$'\r'/ }"
+    val="${val//$'\n'/ }"
+    local IFS=$' \t\n'
+    local -a toks=()
+    read -ra toks <<< "$val" || true
+    printf '%s' "${toks[*]:-}"
+}
+
+validate_cron_schedule() {
+    local sched="${1:-}"
+    case "$sched" in
+        *$'\n'*|*$'\r'*) return 1 ;;
+    esac
+    sched="${sched#"${sched%%[![:space:]]*}"}"
+    sched="${sched%"${sched##*[![:space:]]}"}"
+    [ -n "$sched" ] || return 1
+    [[ "$sched" =~ ^([0-9*/,-]+[[:blank:]]+){4}[0-9*/,-]+$ ]]
+}
+
+validate_npm_runtime() {
+    case "${1:-}" in
+        auto|docker|podman|native) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_npm_container() {
+    local name="${1:-}"
+    local runtime="${2:-${NPM_RUNTIME:-}}"
+    if [ -z "$name" ]; then
+        [ "$runtime" = "native" ] && return 0
+        return 1
+    fi
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]
+}
+
+validate_safe_path() {
+    local raw="${1:-}"
+    [ -n "$raw" ] || return 1
+    case "$raw" in
+        *$'\n'*|*$'\r'*) return 1 ;;
+    esac
+    [[ "$raw" == /* ]] || return 1
+    local p
+    p="$(strip_trailing_slash "$raw")"
+    while [[ "$p" == *//* ]]; do
+        p="${p//\/\//\/}"
+    done
+    p="$(strip_trailing_slash "$p")"
+    case "$p" in
+        */..|*/../*|*/.|*/./*) return 1 ;;
+    esac
+    [[ "$p" =~ ^/.+ ]] || return 1
+    case "$p" in
+        /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 is_valid_port() {
     local p="$1"
     [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ]
 }
 
 is_port_target() {
-    local target="$1"
+    local target
+    target="$(normalize_list_input "${1:-}")"
     local -a toks=()
     local t
-    read -ra toks <<< "$target"
+    IFS=' ' read -ra toks <<< "$target" || true
     [ "${#toks[@]}" -eq 0 ] && return 1
     for t in "${toks[@]}"; do
         if ! is_valid_port "$t"; then
@@ -483,6 +598,13 @@ is_port_target() {
         fi
     done
     return 0
+}
+
+normalize_port_list() {
+    local norm
+    norm="$(normalize_list_input "${1:-}")"
+    is_port_target "$norm" || return 1
+    printf '%s' "$norm"
 }
 
 is_valid_npm_group_name() {
@@ -503,7 +625,8 @@ is_valid_npm_group_name() {
 }
 
 validate_extra_allow() {
-    local val="$1"
+    local val
+    val="$(normalize_list_input "${1:-}")"
     [ -z "$val" ] && return 0
     EXTRA_VAL="$val" python3 - <<'PY'
 import ipaddress, os, sys
@@ -566,15 +689,16 @@ is_valid_pf_host() {
 port_exists_in_rules() {
     local check_port="$1"
     local skip_idx="${2:--1}"
-    local i r target t
+    local i r target norm_target t
     local -a toks=()
     for ((i = 0; i < ${#RULES[@]}; i++)); do
         [ "$i" -eq "$skip_idx" ] && continue
         r="${RULES[$i]}"
         IFS='|' read -r _ target <<< "$r"
         if is_port_target "$target"; then
-            read -ra toks <<< "$target"
-            for t in "${toks[@]}"; do
+            norm_target="$(normalize_list_input "$target")"
+            IFS=' ' read -ra toks <<< "$norm_target" || true
+            for t in ${toks[@]+"${toks[@]}"}; do
                 if [ "$t" = "$check_port" ]; then
                     return 0
                 fi
@@ -588,14 +712,15 @@ port_exists_in_rules() {
 remove_port_from_fw_rules() {
     local rm_port="$1"
     local -a new_rules=()
-    local r codes target t
+    local r codes target norm_target t
     local -a toks=() kept=()
     for r in ${RULES[@]+"${RULES[@]}"}; do
         IFS='|' read -r codes target <<< "$r"
         if is_port_target "$target"; then
-            read -ra toks <<< "$target"
+            norm_target="$(normalize_list_input "$target")"
+            IFS=' ' read -ra toks <<< "$norm_target" || true
             kept=()
-            for t in "${toks[@]}"; do
+            for t in ${toks[@]+"${toks[@]}"}; do
                 if [ "$t" != "$rm_port" ]; then
                     kept+=("$t")
                 fi
@@ -630,15 +755,88 @@ pf_port_exists() {
     return 1
 }
 
+# 检测 SSH 客户端环境变量（当 sudo/su 清除 SSH_CONNECTION/SSH_CLIENT 时从祖先进程只读回溯）
+# 若找到则输出 "SSH_CONNECTION=<val>" 或 "SSH_CLIENT=<val>" 并返回 0，否则返回 1
+detect_ssh_client_env() {
+    if [ -n "${SSH_CONNECTION:-}" ]; then
+        printf 'SSH_CONNECTION=%s\n' "$SSH_CONNECTION"
+        return 0
+    fi
+    if [ -n "${SSH_CLIENT:-}" ]; then
+        printf 'SSH_CLIENT=%s\n' "$SSH_CLIENT"
+        return 0
+    fi
+    if [ "${SETIP_SKIP_PROC_SSH:-0}" = "1" ]; then
+        return 1
+    fi
+
+    local p="${PPID:-}" depth=0 line ppid found_conn="" found_cli=""
+    while [ -n "$p" ] && [[ "$p" =~ ^[1-9][0-9]*$ ]] && [ "$p" -gt 1 ] && [ "$depth" -lt 16 ]; do
+        depth=$((depth + 1))
+        if [ -r "/proc/${p}/environ" ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+                case "$line" in
+                    SSH_CONNECTION=*)
+                        if [ -z "$found_conn" ] && [ -n "${line#SSH_CONNECTION=}" ]; then
+                            found_conn="$line"
+                        fi
+                        ;;
+                    SSH_CLIENT=*)
+                        if [ -z "$found_cli" ] && [ -n "${line#SSH_CLIENT=}" ]; then
+                            found_cli="$line"
+                        fi
+                        ;;
+                esac
+            done < <({ tr '\0' '\n' < "/proc/${p}/environ"; } 2>/dev/null || true)
+            if [ -n "$found_conn" ]; then
+                printf '%s\n' "$found_conn"
+                return 0
+            fi
+            if [ -n "$found_cli" ]; then
+                printf '%s\n' "$found_cli"
+                return 0
+            fi
+        fi
+        ppid=""
+        if [ -r "/proc/${p}/status" ]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+                case "$line" in
+                    PPid:*)
+                        ppid="${line#PPid:}"
+                        ppid="${ppid//[[:space:]]/}"
+                        break
+                        ;;
+                esac
+            done 2>/dev/null < "/proc/${p}/status" || true
+        fi
+        if [ -z "$ppid" ] || [ "$ppid" = "$p" ]; then
+            break
+        fi
+        p="$ppid"
+    done
+    return 1
+}
+
 # 检测当前活跃/配置的 SSH 端口（空格分隔输出，默认回退 22）
 detect_ssh_ports() {
     local -a ports=()
     local -A seen=()
     local p line cfg
+    local ssh_conn="${SSH_CONNECTION:-}"
+    local ssh_cli="${SSH_CLIENT:-}"
 
-    if [ -n "${SSH_CONNECTION:-}" ]; then
+    if [ -z "$ssh_conn" ] && [ -z "$ssh_cli" ]; then
+        local env_line=""
+        env_line="$(detect_ssh_client_env 2>/dev/null || true)"
+        case "$env_line" in
+            SSH_CONNECTION=*) ssh_conn="${env_line#SSH_CONNECTION=}" ;;
+            SSH_CLIENT=*) ssh_cli="${env_line#SSH_CLIENT=}" ;;
+        esac
+    fi
+
+    if [ -n "$ssh_conn" ]; then
         local -a conn_parts=()
-        read -ra conn_parts <<< "$SSH_CONNECTION"
+        read -ra conn_parts <<< "$ssh_conn" || true
         if [ "${#conn_parts[@]}" -ge 4 ]; then
             p="${conn_parts[3]}"
             if is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
@@ -648,9 +846,9 @@ detect_ssh_ports() {
         fi
     fi
 
-    if [ -n "${SSH_CLIENT:-}" ]; then
+    if [ -n "$ssh_cli" ]; then
         local -a client_parts=()
-        read -ra client_parts <<< "$SSH_CLIENT"
+        read -ra client_parts <<< "$ssh_cli" || true
         if [ "${#client_parts[@]}" -ge 3 ]; then
             p="${client_parts[2]}"
             if is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
@@ -660,17 +858,75 @@ detect_ssh_ports() {
         fi
     fi
 
+    # 检查 systemd socket 激活模式（Ubuntu 22.10+/Debian ssh.socket）
+    if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+        local sock_unit sock_out sock_line
+        for sock_unit in ssh.socket sshd.socket; do
+            if systemctl is-active -q "$sock_unit" 2>/dev/null; then
+                sock_out="$(systemctl show -p Listen --value "$sock_unit" 2>/dev/null || true)"
+                if [ -n "$sock_out" ]; then
+                    while IFS= read -r sock_line || [ -n "$sock_line" ]; do
+                        sock_line="${sock_line#Listen=}"
+                        sock_line="${sock_line%% *}"
+                        p=""
+                        if [[ "$sock_line" =~ ^([0-9]+)$ ]]; then
+                            p="${BASH_REMATCH[1]}"
+                        elif [[ "$sock_line" =~ :([0-9]+)$ ]]; then
+                            p="${BASH_REMATCH[1]}"
+                        fi
+                        if [ -n "$p" ] && is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
+                            seen[$p]=1
+                            ports+=("$p")
+                        fi
+                    done <<< "$sock_out"
+                fi
+            fi
+        done
+    fi
+
+    # 检查当前活跃监听的 sshd 套接字（ss -tlnp）
+    if command -v ss >/dev/null 2>&1; then
+        local ss_out ss_line addr
+        ss_out="$(ss -tlnp 2>/dev/null || true)"
+        if [ -n "$ss_out" ]; then
+            while IFS= read -r ss_line || [ -n "$ss_line" ]; do
+                if [[ "$ss_line" == *'"sshd"'* ]] || [[ "$ss_line" == *'"sshd-session"'* ]]; then
+                    local -a ss_cols=()
+                    read -ra ss_cols <<< "$ss_line" || true
+                    case "${ss_cols[0]:-}" in
+                        LISTEN) addr="${ss_cols[3]:-}" ;;
+                        tcp|tcp6) addr="${ss_cols[4]:-}" ;;
+                        *) addr="" ;;
+                    esac
+                    if [[ "$addr" =~ :([0-9]+)$ ]]; then
+                        p="${BASH_REMATCH[1]}"
+                        if is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
+                            seen[$p]=1
+                            ports+=("$p")
+                        fi
+                    fi
+                fi
+            done <<< "$ss_out"
+        fi
+    fi
+
     local sshd_out=""
-    if command -v sshd >/dev/null 2>&1; then
+    if [ -z "${SETIP_SSHD_CONFIG:-}" ] && command -v sshd >/dev/null 2>&1; then
         sshd_out="$(sshd -T 2>/dev/null || true)"
         if [ -n "$sshd_out" ]; then
-            while IFS= read -r line; do
+            while IFS= read -r line || [ -n "$line" ]; do
+                line="${line%$'\r'}"
+                p=""
                 if [[ "$line" =~ ^[Pp]ort[[:space:]]+([0-9]+)$ ]]; then
                     p="${BASH_REMATCH[1]}"
-                    if is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
-                        seen[$p]=1
-                        ports+=("$p")
-                    fi
+                elif [[ "$line" =~ ^[Ll]isten[Aa]ddress[[:space:]]+\[[0-9A-Za-z:.%_-]+\]:([0-9]+)$ ]]; then
+                    p="${BASH_REMATCH[1]}"
+                elif [[ "$line" =~ ^[Ll]isten[Aa]ddress[[:space:]]+([0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]+)$ ]]; then
+                    p="${BASH_REMATCH[2]}"
+                fi
+                if [ -n "$p" ] && is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
+                    seen[$p]=1
+                    ports+=("$p")
                 fi
             done <<< "$sshd_out"
         fi
@@ -683,22 +939,33 @@ detect_ssh_ports() {
             cfg_files+=("$sshd_cfg")
         fi
         if [ -d "${sshd_cfg}.d" ]; then
-            local subcfg
+            local subcfg ng_was_set=0
+            if shopt -q nullglob; then
+                ng_was_set=1
+            fi
             shopt -s nullglob
             for subcfg in "${sshd_cfg}.d"/*.conf; do
                 [ -r "$subcfg" ] && cfg_files+=("$subcfg")
             done
-            shopt -u nullglob
+            if [ "$ng_was_set" -eq 0 ]; then
+                shopt -u nullglob
+            fi
         fi
         for cfg in ${cfg_files[@]+"${cfg_files[@]}"}; do
-            while IFS= read -r line; do
+            while IFS= read -r line || [ -n "$line" ]; do
+                line="${line%$'\r'}"
                 line="${line%%#*}"
+                p=""
                 if [[ "$line" =~ ^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]=]+([0-9]+)[[:space:]]*$ ]]; then
                     p="${BASH_REMATCH[1]}"
-                    if is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
-                        seen[$p]=1
-                        ports+=("$p")
-                    fi
+                elif [[ "$line" =~ ^[[:space:]]*[Ll][Ii][Ss][Tt][Ee][Nn][Aa][Dd][Dd][Rr][Ee][Ss][Ss][[:space:]=]+\[[0-9A-Za-z:.%_-]+\]:([0-9]+)[[:space:]]*$ ]]; then
+                    p="${BASH_REMATCH[1]}"
+                elif [[ "$line" =~ ^[[:space:]]*[Ll][Ii][Ss][Tt][Ee][Nn][Aa][Dd][Dd][Rr][Ee][Ss][Ss][[:space:]=]+([0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]+)[[:space:]]*$ ]]; then
+                    p="${BASH_REMATCH[2]}"
+                fi
+                if [ -n "$p" ] && is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
+                    seen[$p]=1
+                    ports+=("$p")
                 fi
             done < "$cfg"
         done
