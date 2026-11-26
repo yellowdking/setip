@@ -1,0 +1,105 @@
+name: CI and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Build, Lint & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build single-file setip.sh
+        run: python3 scripts/build.py
+
+      - name: Verify LF line endings
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          bad = []
+          for p in Path('.').rglob('*'):
+              if p.is_file() and p.suffix in {'.sh', '.py', '.yml', '.yaml', '.md'} and '.git' not in p.parts:
+                  if b'\r' in p.read_bytes():
+                      bad.append(str(p))
+          if bad:
+              sys.exit(f"CRLF detected in: {bad}")
+          print("All text files use LF line endings.")
+          PY
+
+      - name: Ensure shellcheck is installed
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq shellcheck
+          fi
+          shellcheck --version
+
+      - name: Syntax check, ShellCheck & Python compile
+        run: |
+          bash -n setip.sh tests/test_setip.sh
+          shellcheck -S warning setip.sh tests/test_setip.sh
+          python3 -m py_compile scripts/build.py src/engine.py
+
+      - name: Run automated test suite
+        run: bash tests/test_setip.sh
+
+  release:
+    name: Build Sync & Auto Release
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build setip.sh and sync to main if changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/build.py
+          VERSION="$(grep -m1 '^SETIP_VERSION=' setip.sh | cut -d'"' -f2)"
+          if [ -z "$VERSION" ]; then
+            echo "Failed to extract SETIP_VERSION from setip.sh" >&2
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          echo "Detected version: ${TAG}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -n "$(git status --porcelain setip.sh)" ]; then
+            git add setip.sh
+            git commit -m "chore: build setip.sh v${VERSION} [skip ci]"
+            git push origin HEAD:main
+          else
+            echo "setip.sh is already up-to-date with HEAD."
+          fi
+
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
+            echo "Tag ${TAG} already exists on origin, skipping release."
+            exit 0
+          fi
+
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "${TAG}"
+
+          gh release create "${TAG}" setip.sh \
+            --title "${TAG}" \
+            --generate-notes
