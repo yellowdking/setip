@@ -36,7 +36,7 @@ assert_contains() {
     local haystack="$1"
     local needle="$2"
     local msg="$3"
-    if printf '%s' "$haystack" | grep -qF "$needle"; then
+    if [[ "$haystack" == *"$needle"* ]]; then
         pass "$msg"
     else
         fail "${msg} (missing '${needle}')"
@@ -47,7 +47,7 @@ assert_not_contains() {
     local haystack="$1"
     local needle="$2"
     local msg="$3"
-    if printf '%s' "$haystack" | grep -qF "$needle"; then
+    if [[ "$haystack" == *"$needle"* ]]; then
         fail "${msg} (unexpected '${needle}')"
     else
         pass "$msg"
@@ -107,9 +107,11 @@ ver_out="$(NO_COLOR=1 "$SETIP_SH" --version 2>&1)"
 assert_contains "$ver_out" "$expected_ver" "--version 返回版本号 ${expected_ver}"
 help_out="$(NO_COLOR=1 "$SETIP_SH" --help 2>&1)"
 assert_contains "$help_out" "pf-refresh" "--help 包含 pf-refresh 子命令说明"
+assert_contains "$help_out" "--force" "--help 包含 --force 参数说明（同时验证 - 开头匹配安全）"
+assert_contains "$help_out" "self-update" "--help 包含 self-update 子命令说明"
 
-# -------------------- 2. 省份与地区解析器测试 --------------------
-printf '\n=== 2. 省份与地区解析器测试 ===\n'
+# -------------------- 2. 省份与地区解析器及输入规范化测试 --------------------
+printf '\n=== 2. 省份与地区解析器及输入规范化测试 ===\n'
 # shellcheck disable=SC2034
 SETIP_LIB_ONLY=1
 # shellcheck source=/dev/null
@@ -144,6 +146,29 @@ if parse_regions_input "000000" >/dev/null 2>&1; then
     fail "非法 6 位代码 000000 应被拒绝"
 else
     pass "非法 6 位代码 000000 已拒绝"
+fi
+
+# 回归测试：空下标防护（纯后缀 "省" / "市" / "自治区" 不应触发 bad array subscript 崩溃）
+err_suffix="$( (resolve_region_token "省") 2>&1 || true )"
+if (resolve_region_token "省") >/dev/null 2>&1; then
+    fail 'resolve_region_token "省" 应返回非零'
+elif [[ "$err_suffix" == *"bad array subscript"* ]]; then
+    fail 'resolve_region_token "省" 不应触发 bad array subscript 崩溃'
+else
+    pass 'resolve_region_token "省" 安全返回非零且无空下标崩溃'
+fi
+
+# 回归测试：逗号分隔端口与 EXTRA_ALLOW 规范化
+if is_port_target "55822,8096"; then
+    pass "is_port_target 接受逗号分隔端口 55822,8096"
+else
+    fail "is_port_target 应接受逗号分隔端口 55822,8096"
+fi
+assert_eq "55822 8096" "$(normalize_port_list "55822,8096")" "normalize_port_list 规范化 55822,8096 -> '55822 8096'"
+if validate_extra_allow "1.2.3.4,203.0.113.0/24"; then
+    pass "validate_extra_allow 接受逗号分隔白名单 1.2.3.4,203.0.113.0/24"
+else
+    fail "validate_extra_allow 应接受逗号分隔白名单 1.2.3.4,203.0.113.0/24"
 fi
 
 # -------------------- 3. 准备 Fixture IP 列表与 Mock 工具 --------------------
@@ -185,6 +210,7 @@ cat > "${MOCK_BIN}/curl" <<EOF
 #!/bin/bash
 set -Eeuo pipefail
 FIXTURE_DIR="${FIXTURE_DIR}"
+MOCK_STATE="${MOCK_STATE}"
 args=("\$@")
 i=0
 while [ "\$i" -lt "\${#args[@]}" ]; do
@@ -192,6 +218,10 @@ while [ "\$i" -lt "\${#args[@]}" ]; do
     if [ "\$a" = "-o" ]; then
         out="\${args[\$((i + 1))]}"
         base="\$(basename "\$out")"
+        if [ -f "\${MOCK_STATE}/curl_fail_partial" ] && [ "\$base" = "440000.txt" ]; then
+            printf 'partial_corrupt_line\n' > "\$out"
+            exit 22
+        fi
         if [ -f "\${FIXTURE_DIR}/\${base}" ]; then
             cp "\${FIXTURE_DIR}/\${base}" "\$out"
         else
@@ -251,20 +281,118 @@ fi
 exit 0
 EOF
 
+cat > "${MOCK_BIN}/iptables" <<EOF
+#!/bin/bash
+set -Eeuo pipefail
+STATE_FILE="${MOCK_STATE}/iptables_docker_user.txt"
+while [ "\$#" -gt 0 ] && [ "\$1" = "-w" ]; do
+    shift
+    if [ "\$#" -gt 0 ] && [[ "\$1" =~ ^[0-9]+\$ ]]; then
+        shift
+    fi
+done
+cmd="\${1:-}"
+if [ "\$cmd" = "-n" ] && [ "\${2:-}" = "-L" ]; then
+    cmd="-nL"
+    shift
+fi
+chain="\${2:-}"
+case "\$cmd" in
+    -nL)
+        if [ "\$chain" = "DOCKER-USER" ]; then
+            printf 'Chain DOCKER-USER (1 references)\n'
+            if [ -f "\$STATE_FILE" ]; then
+                cat "\$STATE_FILE"
+            fi
+            exit 0
+        fi
+        exit 1
+        ;;
+    -S)
+        if [ "\$chain" = "FORWARD" ]; then
+            printf '%s\n' '-P FORWARD DROP'
+            exit 0
+        elif [ "\$chain" = "DOCKER-USER" ]; then
+            printf '%s\n' '-N DOCKER-USER'
+            if [ -f "\$STATE_FILE" ]; then
+                cat "\$STATE_FILE"
+            fi
+            exit 0
+        fi
+        exit 1
+        ;;
+    -C)
+        shift 2
+        rule="\${chain} \$*"
+        if [ -f "\$STATE_FILE" ] && grep -qxF -- "\$rule" "\$STATE_FILE"; then
+            exit 0
+        fi
+        exit 1
+        ;;
+    -I)
+        shift 2
+        if [ "\$#" -gt 0 ] && [[ "\$1" =~ ^[0-9]+\$ ]]; then
+            shift
+        fi
+        rule="\${chain} \$*"
+        touch "\$STATE_FILE"
+        printf '%s\n' "\$rule" >> "\$STATE_FILE"
+        exit 0
+        ;;
+    -D)
+        shift 2
+        rule="\${chain} \$*"
+        if [ -f "\$STATE_FILE" ] && grep -qxF -- "\$rule" "\$STATE_FILE"; then
+            tmp="\${STATE_FILE}.tmp"
+            grep -vxF -- "\$rule" "\$STATE_FILE" > "\$tmp" || true
+            mv "\$tmp" "\$STATE_FILE"
+            exit 0
+        fi
+        exit 1
+        ;;
+esac
+exit 0
+EOF
+
 cat > "${MOCK_BIN}/docker" <<EOF
 #!/bin/bash
 set -Eeuo pipefail
 MOCK_NPM_DATA="${MOCK_NPM_DATA}"
 MOCK_STATE="${MOCK_STATE}"
 if [ "\${1:-}" = "ps" ]; then
+    # 伴生数据库容器 npm-db 故意排在 npm 之前，验证 detect-npm 不会误选数据库容器
+    printf 'npm-db|jc21/mariadb-aria:latest|Up 3 days\n'
     printf 'npm|jc21/nginx-proxy-manager:latest|Up 3 days\n'
     exit 0
 elif [ "\${1:-}" = "inspect" ]; then
+    ct="\${!#}"
     if [[ "\$*" == *".State.Running"* ]]; then
         printf 'true\n'
         exit 0
     elif [[ "\$*" == *".Mounts"* ]]; then
-        printf '%s\n' "\$MOCK_NPM_DATA"
+        if [ "\$ct" != "npm" ]; then
+            exit 0
+        fi
+        if [[ "\$*" == *'eq .Destination "/data/geoip"'* ]] && [[ "\$*" != *'eq .Destination "/data"'* ]]; then
+            exit 0
+        fi
+        if [[ "\$*" == *'{{.Destination}}'* ]]; then
+            if [[ "\$*" == *'{{.Source}}'*'{{.Type}}'* ]]; then
+                printf '/data|%s|bind\n' "\$MOCK_NPM_DATA"
+            elif [[ "\$*" == *'{{.Type}}'*'{{.Source}}'* ]]; then
+                printf '/data|bind|%s\n' "\$MOCK_NPM_DATA"
+            else
+                printf '/data|%s\n' "\$MOCK_NPM_DATA"
+            fi
+        elif [[ "\$*" == *'{{.Source}}'*'{{.Type}}'* ]]; then
+            printf '%s|bind\n' "\$MOCK_NPM_DATA"
+        elif [[ "\$*" == *'{{.Type}}'*'{{.Source}}'* ]]; then
+            printf 'bind|%s\n' "\$MOCK_NPM_DATA"
+        elif [[ "\$*" == *'{{.Type}}'* ]]; then
+            printf 'bind\n'
+        else
+            printf '%s\n' "\$MOCK_NPM_DATA"
+        fi
         exit 0
     fi
 elif [ "\${1:-}" = "exec" ]; then
@@ -287,6 +415,9 @@ EOF
 cat > "${MOCK_BIN}/systemctl" <<EOF
 #!/bin/bash
 printf '%s\n' "\$*" >> "${MOCK_STATE}/systemctl.log"
+if [ "\${1:-}" = "is-active" ]; then
+    exit 1
+fi
 exit 0
 EOF
 
@@ -316,8 +447,8 @@ printf 'Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port\n'
 exit 0
 EOF
 
-chmod +x "${MOCK_BIN}/curl" "${MOCK_BIN}/nft" "${MOCK_BIN}/docker" \
-    "${MOCK_BIN}/systemctl" "${MOCK_BIN}/crontab" "${MOCK_BIN}/ss"
+chmod +x "${MOCK_BIN}/curl" "${MOCK_BIN}/nft" "${MOCK_BIN}/iptables" \
+    "${MOCK_BIN}/docker" "${MOCK_BIN}/systemctl" "${MOCK_BIN}/crontab" "${MOCK_BIN}/ss"
 
 export PATH="${MOCK_BIN}:${PATH}"
 export SETIP_DIR="$MOCK_SETIP_DIR"
@@ -332,15 +463,51 @@ export SETIP_BASE_URL="https://mock.local/iplist/data"
 export NO_COLOR=1
 unset SSH_CONNECTION SSH_CLIENT
 
+write_conf() {
+    local enable_npm="$1"
+    local enable_fw="$2"
+    local enable_pf="$3"
+    local extra_allow="$4"
+    local rules_block="$5"
+    local pf_rules_block="$6"
+    cat > "${MOCK_SETIP_DIR}/geoip.conf" <<EOF
+PROXY=""
+BASE_URL="https://mock.local/iplist/data"
+ENABLE_NPM="${enable_npm}"
+NPM_RUNTIME="docker"
+NPM_CONTAINER="npm"
+NPM_OUT_DIR="${MOCK_NPM_DATA}/geoip"
+NPM_INCLUDE_PREFIX="/data/geoip"
+NPM_ALL_PROVINCES="no"
+ENABLE_FW="${enable_fw}"
+LOCAL_ALLOW="yes"
+IPV6_MODE="drop"
+EXTRA_ALLOW="${extra_allow}"
+ENABLE_SSH_ROLLBACK="yes"
+SSH_ROLLBACK_TIMEOUT="60"
+ENABLE_PF="${enable_pf}"
+PF_DNS_CRON="yes"
+ENABLE_CRON="yes"
+CRON_SCHEDULE="30 4 * * 2"
+RULES=(
+${rules_block}
+)
+PF_RULES=(
+${pf_rules_block}
+)
+EOF
+}
+
 # -------------------- 4. NPM 自动检测测试 --------------------
 printf '\n=== 3. NPM 自动检测测试 ===\n'
 det_out="$("$SETIP_SH" detect-npm)"
 assert_contains "$det_out" "docker" "detect-npm 识别 Docker 运行方式"
 assert_contains "$det_out" "npm" "detect-npm 识别容器名 npm"
+assert_not_contains "$det_out" "npm-db" "detect-npm 排除伴生数据库容器 npm-db"
 assert_contains "$det_out" "${MOCK_NPM_DATA}/geoip" "detect-npm 解析宿主机 /data 挂载路径"
 
-# -------------------- 5. GeoIP 防火墙 + 端口转发 + NPM 生成与 pf-refresh 测试 --------------------
-printf '\n=== 4. GeoIP 防火墙、端口转发加速、pf-refresh 与 NPM 生成测试 ===\n'
+# -------------------- 5. GeoIP 防火墙 + 端口转发 + DOCKER-USER + NPM 生成与 pf-refresh 测试 --------------------
+printf '\n=== 4. GeoIP 防火墙、端口转发加速、DOCKER-USER 兼容、pf-refresh 与 NPM 生成测试 ===\n'
 cat > "${MOCK_SETIP_DIR}/geoip.conf" <<EOF
 PROXY=""
 BASE_URL="https://mock.local/iplist/data"
@@ -353,7 +520,7 @@ NPM_ALL_PROVINCES="yes"
 ENABLE_FW="yes"
 LOCAL_ALLOW="yes"
 IPV6_MODE="drop"
-EXTRA_ALLOW="1.2.3.4 203.0.113.0/24"
+EXTRA_ALLOW="1.2.3.4,203.0.113.0/24"
 ENABLE_SSH_ROLLBACK="yes"
 SSH_ROLLBACK_TIMEOUT="60"
 ENABLE_PF="yes"
@@ -365,7 +532,7 @@ RULES=(
     "gx,hb,gd|gx_hb_gd"
 )
 PF_RULES=(
-    "8096|emby.example.com|8096|tcp|emby"
+    "8096|Emby.Example.COM.|8096|tcp|emby"
     "9000|198.51.100.10|9000|both|game"
 )
 EOF
@@ -386,14 +553,21 @@ assert_file_exists "${MOCK_SETIP_DIR}/fw-rules.nft" "fw-rules.nft 已生成"
 assert_file_exists "${MOCK_SETIP_DIR}/pf-rules.nft" "pf-rules.nft 已生成"
 assert_file_exists "${MOCK_SYSTEMD_DIR}/setip-geoip.service" "setip-geoip.service 已生成"
 
-# 验证 GeoIP nftables 内容与规则顺序（零误伤未配置端口 + 防断连）
-nft_content="$(cat "${MOCK_SETIP_DIR}/fw-rules.nft")"
+systemd_content="$(< "${MOCK_SYSTEMD_DIR}/setip-geoip.service")"
+assert_contains "$systemd_content" "nftables.service" "setip-geoip.service 在 After= 中包含 nftables.service"
+assert_contains "$systemd_content" "DOCKER-USER" "setip-geoip.service 开机加载时同步 DOCKER-USER 兼容规则"
+
+# 验证 GeoIP nftables 内容与规则顺序（零误伤未配置端口 + 不影响 Docker 容器出站）
+nft_content="$(< "${MOCK_SETIP_DIR}/fw-rules.nft")"
 assert_contains "$nft_content" "table inet setip_geoip" "GeoIP nft 表名正确"
 assert_contains "$nft_content" "policy accept;" "GeoIP chain 使用 policy accept 不干扰未配置端口"
 assert_contains "$nft_content" "ct state established,related accept" "GeoIP 首条放行 established,related"
 assert_contains "$nft_content" 'iifname "lo" accept' "GeoIP 放行 loopback"
+assert_contains "$nft_content" "fib daddr type != local accept" "GeoIP 放行非本机目标流量（零干扰 Docker 容器出站）"
 assert_contains "$nft_content" "116.10.0.0/22" "广西 4 个相邻 /24 网段折叠为 116.10.0.0/22"
-assert_contains "$nft_content" "set extra" "EXTRA_ALLOW 生成 set extra"
+assert_contains "$nft_content" "set extra" "逗号分隔 EXTRA_ALLOW 生成 set extra"
+assert_contains "$nft_content" "1.2.3.4" "逗号分隔 EXTRA_ALLOW 包含 1.2.3.4"
+assert_contains "$nft_content" "203.0.113.0/24" "逗号分隔 EXTRA_ALLOW 包含 203.0.113.0/24"
 assert_contains "$nft_content" "ip saddr @extra accept" "GeoIP chain 引用 @extra"
 assert_contains "$nft_content" "tcp dport 55822 ip saddr != @fw_1 drop" "TCP 55822 规则正确"
 assert_contains "$nft_content" "udp dport 55822 ip saddr != @fw_1 drop" "UDP 55822 规则正确"
@@ -402,35 +576,47 @@ assert_contains "$nft_content" "meta nfproto ipv6 udp dport 55822 drop" "IPv6 UD
 assert_not_contains "$nft_content" "dport 80" "未配置端口 80 未被拦截"
 assert_not_contains "$nft_content" "dport 443" "未配置端口 443 未被拦截"
 
-line_ct="$(grep -nF 'ct state established,related accept' "${MOCK_SETIP_DIR}/fw-rules.nft" | head -n1 | cut -d: -f1)"
-line_lo="$(grep -nF 'iifname "lo" accept' "${MOCK_SETIP_DIR}/fw-rules.nft" | head -n1 | cut -d: -f1)"
-line_drop="$(grep -nF 'drop' "${MOCK_SETIP_DIR}/fw-rules.nft" | head -n1 | cut -d: -f1)"
-if [ -n "$line_ct" ] && [ -n "$line_lo" ] && [ -n "$line_drop" ] && [ "$line_ct" -lt "$line_lo" ] && [ "$line_lo" -lt "$line_drop" ]; then
-    pass "GeoIP 规则顺序正确: established,related -> lo -> drop"
+line_ct="$(grep -m1 -nF -- 'ct state established,related accept' "${MOCK_SETIP_DIR}/fw-rules.nft" | cut -d: -f1 || true)"
+line_lo="$(grep -m1 -nF -- 'iifname "lo" accept' "${MOCK_SETIP_DIR}/fw-rules.nft" | cut -d: -f1 || true)"
+line_nonlocal="$(grep -m1 -nF -- 'fib daddr type != local accept' "${MOCK_SETIP_DIR}/fw-rules.nft" | cut -d: -f1 || true)"
+line_drop="$(grep -m1 -nF -- ' drop' "${MOCK_SETIP_DIR}/fw-rules.nft" | cut -d: -f1 || true)"
+if [ -n "$line_ct" ] && [ -n "$line_lo" ] && [ -n "$line_nonlocal" ] && [ -n "$line_drop" ] \
+    && [ "$line_ct" -lt "$line_lo" ] && [ "$line_lo" -lt "$line_nonlocal" ] && [ "$line_nonlocal" -lt "$line_drop" ]; then
+    pass "GeoIP 规则顺序正确: established,related -> lo -> fib daddr type != local -> drop"
 else
-    fail "GeoIP 规则顺序异常 (ct=${line_ct}, lo=${line_lo}, drop=${line_drop})"
+    fail "GeoIP 规则顺序异常 (ct=${line_ct}, lo=${line_lo}, nonlocal=${line_nonlocal}, drop=${line_drop})"
 fi
 
-# 验证 Port Forwarding nftables 内容
-pf_content="$(cat "${MOCK_SETIP_DIR}/pf-rules.nft")"
+# 验证 Port Forwarding nftables 内容（fib daddr type local + ct mark + 无无效 chain forward）
+pf_content="$(< "${MOCK_SETIP_DIR}/pf-rules.nft")"
 assert_contains "$pf_content" "table ip setip_forward" "端口转发 nft 表名正确"
 assert_contains "$pf_content" "priority -110" "端口转发 prerouting 优先级为 -110"
 assert_contains "$pf_content" "priority 110" "端口转发 postrouting 优先级为 110"
-assert_contains "$pf_content" "priority -10" "端口转发 forward 优先级为 -10"
-assert_contains "$pf_content" "tcp dport 8096 dnat to 203.0.113.50:8096" "Emby TCP 8096 DNAT 规则正确"
-assert_contains "$pf_content" "ip daddr 203.0.113.50 tcp dport 8096 masquerade" "Emby 定向 masquerade 规则正确"
-assert_contains "$pf_content" "ct state established,related accept" "端口转发 forward 链放行 established,related"
-assert_contains "$pf_content" "ip daddr 203.0.113.50 tcp dport 8096 accept" "Emby forward 链定向 accept 规则正确"
-assert_contains "$pf_content" "tcp dport 9000 dnat to 198.51.100.10:9000" "both 协议 TCP DNAT 规则正确"
-assert_contains "$pf_content" "udp dport 9000 dnat to 198.51.100.10:9000" "both 协议 UDP DNAT 规则正确"
-assert_contains "$pf_content" "ip daddr 198.51.100.10 tcp dport 9000 masquerade" "both 协议 TCP masquerade 规则正确"
-assert_contains "$pf_content" "ip daddr 198.51.100.10 udp dport 9000 masquerade" "both 协议 UDP masquerade 规则正确"
-assert_contains "$pf_content" "ip daddr 198.51.100.10 tcp dport 9000 accept" "both 协议 TCP forward accept 规则正确"
-assert_contains "$pf_content" "ip daddr 198.51.100.10 udp dport 9000 accept" "both 协议 UDP forward accept 规则正确"
+assert_not_contains "$pf_content" "chain forward" "pf-rules.nft 不再包含无效的 chain forward"
+assert_contains "$pf_content" "fib daddr type local tcp dport 8096 ct mark set ct mark | 0x5e710000 dnat to 203.0.113.50:8096" "Emby TCP 8096 fib+ct-mark DNAT 规则正确"
+assert_contains "$pf_content" "ct mark & 0xffff0000 == 0x5e710000 ip daddr 203.0.113.50 tcp dport 8096 masquerade" "Emby ct-mark 定向 masquerade 规则正确"
+assert_contains "$pf_content" "fib daddr type local tcp dport 9000 ct mark set ct mark | 0x5e710000 dnat to 198.51.100.10:9000" "both 协议 TCP fib+ct-mark DNAT 规则正确"
+assert_contains "$pf_content" "fib daddr type local udp dport 9000 ct mark set ct mark | 0x5e710000 dnat to 198.51.100.10:9000" "both 协议 UDP fib+ct-mark DNAT 规则正确"
+assert_contains "$pf_content" "ct mark & 0xffff0000 == 0x5e710000 ip daddr 198.51.100.10 tcp dport 9000 masquerade" "both 协议 TCP ct-mark masquerade 规则正确"
+assert_contains "$pf_content" "ct mark & 0xffff0000 == 0x5e710000 ip daddr 198.51.100.10 udp dport 9000 masquerade" "both 协议 UDP ct-mark masquerade 规则正确"
+
+# 验证域名大小写与末尾点号已规范化写入 pf-dns.json
+assert_file_exists "${MOCK_SETIP_DIR}/pf-dns.json" "pf-dns.json 已写入"
+pf_dns_json="$(< "${MOCK_SETIP_DIR}/pf-dns.json")"
+assert_contains "$pf_dns_json" '"emby.example.com"' "域名 Emby.Example.COM. 规范化为小写无尾点 emby.example.com"
+assert_not_contains "$pf_dns_json" 'Emby.Example.COM.' "pf-dns.json 不保留未规范化域名"
+
+# 验证 mock iptables DOCKER-USER 兼容规则已写入
+assert_file_exists "${MOCK_STATE}/iptables_docker_user.txt" "iptables DOCKER-USER 状态文件已创建"
+ipt_state="$(< "${MOCK_STATE}/iptables_docker_user.txt")"
+assert_contains "$ipt_state" "DOCKER-USER" "iptables 已向 DOCKER-USER 链插入规则"
+assert_contains "$ipt_state" "0x5e710000/0xffff0000" "DOCKER-USER 规则匹配 connmark 0x5e710000/0xffff0000"
+assert_contains "$ipt_state" "setip-forward" "DOCKER-USER 规则包含 setip-forward 注释标记"
+assert_contains "$ipt_state" "ACCEPT" "DOCKER-USER 规则动作为 ACCEPT"
 
 # 验证 crontab 同时包含自动更新与域名转发刷新
 assert_file_exists "${MOCK_STATE}/crontab.txt" "crontab 已写入"
-cron_content="$(cat "${MOCK_STATE}/crontab.txt")"
+cron_content="$(< "${MOCK_STATE}/crontab.txt")"
 assert_contains "$cron_content" "# setip-geoip-auto-update" "crontab 包含 GeoIP 自动更新任务"
 assert_contains "$cron_content" "# setip-pf-dns-refresh" "存在域名转发规则时 crontab 包含 pf-refresh 任务"
 
@@ -447,22 +633,21 @@ if [ "$apply_count_changed" -gt "$apply_count_same" ]; then
 else
     fail "pf-refresh 在域名 IP 变化时未触发 nft 重载"
 fi
-pf_updated="$(cat "${MOCK_STATE}/nft_tables/ip_setip_forward")"
-assert_contains "$pf_updated" "tcp dport 8096 dnat to 203.0.113.99:8096" "pf-refresh 已将 DNAT 目标更新为 203.0.113.99"
-assert_contains "$pf_updated" "ip daddr 203.0.113.99 tcp dport 8096 masquerade" "pf-refresh 已将 masquerade 更新为 203.0.113.99"
-assert_contains "$pf_updated" "ip daddr 203.0.113.99 tcp dport 8096 accept" "pf-refresh 已将 forward accept 更新为 203.0.113.99"
+pf_updated="$(< "${MOCK_STATE}/nft_tables/ip_setip_forward")"
+assert_contains "$pf_updated" "fib daddr type local tcp dport 8096 ct mark set ct mark | 0x5e710000 dnat to 203.0.113.99:8096" "pf-refresh 已将 DNAT 目标更新为 203.0.113.99"
+assert_contains "$pf_updated" "ct mark & 0xffff0000 == 0x5e710000 ip daddr 203.0.113.99 tcp dport 8096 masquerade" "pf-refresh 已将 ct-mark masquerade 更新为 203.0.113.99"
 
-# -------------------- 6. NPM 规则文件与回滚测试 --------------------
-printf '\n=== 5. NPM .conf 生成、残留保护与 nginx -t 失败回滚测试 ===\n'
+# -------------------- 6. NPM 规则文件、回滚与空 proxy_host 不阻塞测试 --------------------
+printf '\n=== 5. NPM .conf 生成、残留保护、回滚与空 proxy_host 非阻塞测试 ===\n'
 for f in china.conf cn.conf gx.conf hb.conf gd.conf bj.conf mo.conf gx_hb_gd.conf; do
     assert_file_exists "${MOCK_NPM_DATA}/geoip/${f}" "NPM 规则文件 ${f} 已生成"
 done
-gx_conf="$(cat "${MOCK_NPM_DATA}/geoip/gx.conf")"
+gx_conf="$(< "${MOCK_NPM_DATA}/geoip/gx.conf")"
 assert_contains "$gx_conf" "allow 1.2.3.4/32;" "gx.conf 包含 EXTRA_ALLOW"
 assert_contains "$gx_conf" "allow 116.10.0.0/22;" "gx.conf 包含折叠后的广西网段"
 assert_contains "$gx_conf" "deny all;" "gx.conf 以 deny all; 结尾"
 
-combo_conf="$(cat "${MOCK_NPM_DATA}/geoip/gx_hb_gd.conf")"
+combo_conf="$(< "${MOCK_NPM_DATA}/geoip/gx_hb_gd.conf")"
 assert_contains "$combo_conf" "广西(gx)+湖北(hb)+广东(gd)" "gx_hb_gd.conf 注释含多省信息"
 assert_contains "$combo_conf" "deny all;" "gx_hb_gd.conf 以 deny all; 结尾"
 
@@ -479,11 +664,39 @@ else
     pass "nginx -t 失败时 apply 正确报错"
 fi
 rm -f "${MOCK_STATE}/nginx_fail"
-gx_after_rb="$(cat "${MOCK_NPM_DATA}/geoip/gx.conf")"
+gx_after_rb="$(< "${MOCK_NPM_DATA}/geoip/gx.conf")"
 assert_contains "$gx_after_rb" "SENTINEL_BEFORE_ROLLBACK" "nginx -t 失败后 gx.conf 已自动回滚"
 
-# -------------------- 7. 安全护栏测试 --------------------
-printf '\n=== 6. 安全校验护栏测试（IPv6 白名单 / 重复端口 / SSH 防锁死） ===\n'
+# 回归测试：空 proxy_host/ 目录 + 启用 nullglob + 开放 stdin（无 </dev/null）时 find_proxy_host_refs 不得挂起
+empty_npm_dir="${TEST_ROOT}/empty_npm_test"
+mkdir -p "${empty_npm_dir}/geoip" "${empty_npm_dir}/nginx/proxy_host"
+fphr_fifo="${TEST_ROOT}/fphr_stdin.fifo"
+mkfifo "$fphr_fifo"
+exec 3<>"$fphr_fifo"
+set +e
+timeout 3 bash -c '
+    SETIP_LIB_ONLY=1
+    source "$1"
+    unset SETIP_NPM_PROXY_HOST_DIR
+    NPM_OUT_DIR="$2"
+    NPM_RUNTIME="docker"
+    shopt -s nullglob
+    find_proxy_host_refs "450000.conf"
+' _ "$SETIP_SH" "${empty_npm_dir}/geoip" <&3 >/dev/null 2>&1
+fphr_rc=$?
+set -e
+exec 3>&-
+rm -f "$fphr_fifo"
+if [ "$fphr_rc" -eq 124 ]; then
+    fail "空 proxy_host/ 目录调用 find_proxy_host_refs 发生 stdin 阻塞超时"
+elif [ "$fphr_rc" -eq 1 ]; then
+    pass "空 proxy_host/ 目录（无 </dev/null）调用 find_proxy_host_refs 立即返回 1 且不阻塞"
+else
+    fail "空 proxy_host/ 目录调用 find_proxy_host_refs 返回异常状态码 (${fphr_rc})"
+fi
+
+# -------------------- 7. 安全护栏与 P0/P1 回归测试 --------------------
+printf '\n=== 6. 安全校验护栏与 P0/P1 回归测试 ===\n'
 
 # EXTRA_ALLOW 拒绝 IPv6
 sed -i 's/^EXTRA_ALLOW=.*/EXTRA_ALLOW="2001:db8::1"/' "${MOCK_SETIP_DIR}/geoip.conf"
@@ -492,93 +705,186 @@ if SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.99"}' "$SETIP_SH" apply </
 else
     pass "EXTRA_ALLOW 拒绝 IPv6 生效"
 fi
-sed -i 's/^EXTRA_ALLOW=.*/EXTRA_ALLOW="1.2.3.4"/' "${MOCK_SETIP_DIR}/geoip.conf"
 
 # 重复端口拒绝
-cat > "${MOCK_SETIP_DIR}/geoip.conf" <<EOF
-PROXY=""
-BASE_URL="https://mock.local/iplist/data"
-ENABLE_NPM="no"
-NPM_RUNTIME="docker"
-NPM_CONTAINER="npm"
-NPM_OUT_DIR="${MOCK_NPM_DATA}/geoip"
-NPM_INCLUDE_PREFIX="/data/geoip"
-NPM_ALL_PROVINCES="no"
-ENABLE_FW="yes"
-LOCAL_ALLOW="yes"
-IPV6_MODE="drop"
-EXTRA_ALLOW=""
-ENABLE_SSH_ROLLBACK="yes"
-SSH_ROLLBACK_TIMEOUT="60"
-ENABLE_PF="no"
-PF_DNS_CRON="yes"
-ENABLE_CRON="yes"
-CRON_SCHEDULE="30 4 * * 2"
-RULES=(
-    "gx|55822"
-    "gd|55822 8080"
-)
-PF_RULES=()
-EOF
+write_conf "no" "yes" "no" "" '    "gx|55822"
+    "gd|55822 8080"' ""
 if "$SETIP_SH" apply </dev/null >/dev/null 2>&1; then
     fail "重复端口配置应被拒绝"
 else
     pass "重复端口冲突已拒绝"
 fi
 
-# SSH 防锁死拦截
-cat > "${MOCK_SETIP_DIR}/geoip.conf" <<EOF
-PROXY=""
-BASE_URL="https://mock.local/iplist/data"
-ENABLE_NPM="no"
-NPM_RUNTIME="docker"
-NPM_CONTAINER="npm"
-NPM_OUT_DIR="${MOCK_NPM_DATA}/geoip"
-NPM_INCLUDE_PREFIX="/data/geoip"
-NPM_ALL_PROVINCES="no"
-ENABLE_FW="yes"
-LOCAL_ALLOW="yes"
-IPV6_MODE="drop"
-EXTRA_ALLOW=""
-ENABLE_SSH_ROLLBACK="yes"
-SSH_ROLLBACK_TIMEOUT="60"
-ENABLE_PF="yes"
-PF_DNS_CRON="yes"
-ENABLE_CRON="yes"
-CRON_SCHEDULE="30 4 * * 2"
-RULES=(
-    "gx|55822"
-)
-PF_RULES=(
-    "8096|emby.example.com|8096|tcp|emby"
-)
-EOF
+# 保留 NPM 组名 (gd|china) 拒绝
+write_conf "yes" "no" "no" "" '    "gd|china"' ""
+if "$SETIP_SH" apply </dev/null >/dev/null 2>&1; then
+    fail "保留 NPM 组名 gd|china 应被拒绝"
+else
+    pass "保留 NPM 组名 gd|china 已拒绝"
+fi
+
+# 重复 NPM 组名拒绝
+write_conf "yes" "no" "no" "" '    "gx|dupgrp"
+    "gd|dupgrp"' ""
+if "$SETIP_SH" apply </dev/null >/dev/null 2>&1; then
+    fail "重复 NPM 组名应被拒绝"
+else
+    pass "重复 NPM 组名已拒绝"
+fi
+
+# 前导零端口 (gx|08096) 拒绝
+write_conf "no" "yes" "no" "" '    "gx|08096"' ""
+if "$SETIP_SH" apply </dev/null >/dev/null 2>&1; then
+    fail "前导零端口 gx|08096 应被拒绝"
+else
+    pass "前导零端口 gx|08096 已拒绝"
+fi
+
+# 越界端口 (gx|99999) 拒绝
+write_conf "no" "yes" "no" "" '    "gx|99999"' ""
+if "$SETIP_SH" apply </dev/null >/dev/null 2>&1; then
+    fail "越界端口 gx|99999 应被拒绝"
+else
+    pass "越界端口 gx|99999 已拒绝"
+fi
+
+# 回环地址 PF 目标 (127.0.0.1) 拒绝
+write_conf "no" "no" "yes" "" "" '    "8097|127.0.0.1|8097|tcp|bad"'
+if "$SETIP_SH" apply </dev/null >/dev/null 2>&1; then
+    fail "回环地址 PF 目标 8097|127.0.0.1|8097|tcp|bad 应被拒绝"
+else
+    pass "回环地址 PF 目标 127.0.0.1 已拒绝"
+fi
+
+# SSH 端口 PF 转发 (55822) 拒绝
+write_conf "no" "no" "yes" "" "" '    "55822|198.51.100.10|55822|tcp|bad"'
+if SSH_CONNECTION="116.10.0.1 54321 1.1.1.1 55822" "$SETIP_SH" apply </dev/null >/dev/null 2>&1; then
+    fail "转发 SSH 端口 55822 应被拒绝"
+else
+    pass "转发 SSH 端口 55822 已拒绝"
+fi
+
+# 容忍 .txt 中的 UTF-8 BOM + 行内 # 注释 + 单条畸形 CIDR（告警但不崩溃）
+cp "${FIXTURE_DIR}/450000.txt" "${TEST_ROOT}/450000.txt.bak"
+FIXTURE_DIR="$FIXTURE_DIR" python3 - <<'PY'
+import os
+from pathlib import Path
+
+p = Path(os.environ["FIXTURE_DIR"]) / "450000.txt"
+orig = p.read_text(encoding="utf-8").splitlines()
+orig[0] = orig[0] + " # inline comment"
+content = "\ufeff" + "\n".join([orig[0], "not-a-valid-cidr", *orig[1:]]) + "\n"
+p.write_text(content, encoding="utf-8")
+PY
+write_conf "no" "yes" "no" "" '    "gx|55822"' ""
+set +e
+bom_out="$("$SETIP_SH" apply </dev/null 2>&1)"
+bom_rc=$?
+set -e
+mv "${TEST_ROOT}/450000.txt.bak" "${FIXTURE_DIR}/450000.txt"
+assert_eq "0" "$bom_rc" "含 BOM / 行内 # 注释 / 畸形 CIDR 的 .txt 容错 apply 成功"
+assert_contains "$bom_out" "[WARN]" "畸形 CIDR 行输出 [WARN] 告警"
+bom_nft="$(< "${MOCK_SETIP_DIR}/fw-rules.nft")"
+assert_contains "$bom_nft" "116.10.0.0/22" "含 BOM 与行内注释的 450000.txt 仍正确折叠 116.10.0.0/22"
+
+# 部分 curl 失败自动回退 $CACHE_DIR（需先确保缓存包含 440000.txt）
+write_conf "no" "yes" "no" "" '    "gx,gd|55822"' ""
+"$SETIP_SH" apply </dev/null >/dev/null
+touch "${MOCK_STATE}/curl_fail_partial"
+set +e
+cache_fb_out="$("$SETIP_SH" apply </dev/null 2>&1)"
+cache_fb_rc=$?
+set -e
+rm -f "${MOCK_STATE}/curl_fail_partial"
+assert_eq "0" "$cache_fb_rc" "部分 curl 下载失败时成功回退本地缓存"
+assert_contains "$cache_fb_out" "缓存" "部分 curl 失败回退缓存时输出告警提示"
+
+# 域名大小写/尾点规范化 + DNS 解析失败回退 pf-dns.json 缓存
+write_conf "no" "no" "yes" "" "" '    "8096|Emby.Fallback.INVALID.|8096|tcp|emby"'
+SETIP_MOCK_DNS_MAP='{"emby.fallback.invalid":"203.0.113.55"}' "$SETIP_SH" apply </dev/null >/dev/null
+set +e
+dns_fb_out="$(env -u SETIP_MOCK_DNS_MAP "$SETIP_SH" apply </dev/null 2>&1)"
+dns_fb_rc=$?
+set -e
+assert_eq "0" "$dns_fb_rc" "DNS 解析失败时成功回退 pf-dns.json 缓存 IP"
+assert_contains "$dns_fb_out" "203.0.113.55" "DNS 解析失败回退日志包含缓存 IP 203.0.113.55"
+pf_fb_content="$(< "${MOCK_SETIP_DIR}/pf-rules.nft")"
+assert_contains "$pf_fb_content" "dnat to 203.0.113.55:8096" "DNS 缓存回退后 pf-rules.nft 保持 203.0.113.55:8096"
+
+# SSH 防锁死拦截（标准 IPv4 与 IPv4-mapped IPv6 ::ffff:8.8.8.8）
+write_conf "no" "yes" "yes" "" '    "gx|55822"' '    "8096|emby.example.com|8096|tcp|emby"'
 if SSH_CONNECTION="8.8.8.8 54321 1.1.1.1 55822" SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null >/dev/null 2>&1; then
     fail "非白名单 SSH 客户端访问受限端口应触发防锁死中止"
 else
     pass "SSH 防锁死在非交互模式下成功拦截"
 fi
 
-# -------------------- 8. 及时清理与旧版残留清理测试 --------------------
-printf '\n=== 7. 关闭/清空规则及时删除 nft 表与旧版残留清理测试 ===\n'
+set +e
+mapped_ssh_out="$(env -u SSH_CONNECTION SSH_CLIENT="::ffff:8.8.8.8 54321 55822" SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null 2>&1)"
+mapped_ssh_rc=$?
+set -e
+if [ "$mapped_ssh_rc" -ne 0 ]; then
+    pass "SSH_CLIENT=::ffff:8.8.8.8 触发防锁死中止"
+else
+    fail "SSH_CLIENT=::ffff:8.8.8.8 应触发防锁死中止"
+fi
+assert_contains "$mapped_ssh_out" "IPv4 (8.8.8.8)" "IPv4-mapped IPv6 识别为 ipv4_blocked 并解包为 8.8.8.8"
+assert_not_contains "$mapped_ssh_out" "::ffff:8.8.8.8" "防锁死输出不再残留 ::ffff:8.8.8.8"
 
-# 先同时开启 FW 与 PF，确认两张表存在
+# 回归测试：交互/条件上下文 (apply_all || rc=$?) 中发生错误时绝不删除线上已生效表
+SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null >/dev/null
+assert_file_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "条件上下文故障测试前 inet_setip_geoip 存在"
+assert_file_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "条件上下文故障测试前 ip_setip_forward 存在"
+sed -i 's/^EXTRA_ALLOW=.*/EXTRA_ALLOW="2001:db8::1"/' "${MOCK_SETIP_DIR}/geoip.conf"
+set +e
+(
+    # shellcheck disable=SC2034
+    SETIP_LIB_ONLY=1
+    # shellcheck source=/dev/null
+    source "$SETIP_SH"
+    load_config
+    rc=0
+    apply_all || rc=$?
+    exit "$rc"
+) </dev/null >/dev/null 2>&1
+cond_apply_rc=$?
+set -e
+if [ "$cond_apply_rc" -ne 0 ]; then
+    pass "apply_all || rc=\$? 在配置非法时显式返回非零"
+else
+    fail "apply_all || rc=\$? 在配置非法时应返回非零"
+fi
+assert_file_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "apply_all 失败后未误删线上 table inet setip_geoip"
+assert_file_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "apply_all 失败后未误删线上 table ip setip_forward"
+sed -i 's/^EXTRA_ALLOW=.*/EXTRA_ALLOW=""/' "${MOCK_SETIP_DIR}/geoip.conf"
+
+# -------------------- 8. 及时清理与旧版残留清理测试 --------------------
+printf '\n=== 7. 关闭/清空规则及时删除 nft 表、DOCKER-USER 规则与旧版残留清理测试 ===\n'
+
+# 先同时开启 FW 与 PF，确认两张表及 DOCKER-USER 规则存在
 SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null >/dev/null
 assert_file_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "应用后 table inet setip_geoip 存在"
 assert_file_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "应用后 table ip setip_forward 存在"
+assert_contains "$(< "${MOCK_STATE}/iptables_docker_user.txt")" "setip-forward" "应用后 DOCKER-USER 包含 setip-forward 规则"
 
-# 关闭 ENABLE_FW -> 删除 inet setip_geoip，不影响 ip setip_forward
+# 关闭 ENABLE_FW -> 删除 inet setip_geoip，不影响 ip setip_forward 与 DOCKER-USER
 sed -i 's/^ENABLE_FW=.*/ENABLE_FW="no"/' "${MOCK_SETIP_DIR}/geoip.conf"
 SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null >/dev/null
 assert_file_not_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "ENABLE_FW=no 时立即删除 table inet setip_geoip"
 assert_file_not_exists "${MOCK_SETIP_DIR}/fw-rules.nft" "ENABLE_FW=no 时立即移除 fw-rules.nft"
 assert_file_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "仅关闭 FW 时 table ip setip_forward 仍保持生效"
+assert_contains "$(< "${MOCK_STATE}/iptables_docker_user.txt")" "setip-forward" "仅关闭 FW 时 DOCKER-USER setip-forward 规则仍保留"
 
-# 关闭 ENABLE_PF -> 删除 ip setip_forward
+# 关闭 ENABLE_PF -> 删除 ip setip_forward 与 DOCKER-USER 规则
 sed -i 's/^ENABLE_PF=.*/ENABLE_PF="no"/' "${MOCK_SETIP_DIR}/geoip.conf"
 "$SETIP_SH" apply </dev/null >/dev/null
 assert_file_not_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "ENABLE_PF=no 时立即删除 table ip setip_forward"
 assert_file_not_exists "${MOCK_SETIP_DIR}/pf-rules.nft" "ENABLE_PF=no 时立即移除 pf-rules.nft"
+ipt_after_pf_off=""
+if [ -f "${MOCK_STATE}/iptables_docker_user.txt" ]; then
+    ipt_after_pf_off="$(< "${MOCK_STATE}/iptables_docker_user.txt")"
+fi
+assert_not_contains "$ipt_after_pf_off" "setip-forward" "ENABLE_PF=no 时立即清理 DOCKER-USER setip-forward 规则"
 
 # 重新开启并应用，再将 RULES=() 和 PF_RULES=() 清空
 sed -i 's/^ENABLE_FW=.*/ENABLE_FW="yes"/' "${MOCK_SETIP_DIR}/geoip.conf"
@@ -587,31 +893,15 @@ SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev
 assert_file_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "重新开启后 table inet setip_geoip 存在"
 assert_file_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "重新开启后 table ip setip_forward 存在"
 
-cat > "${MOCK_SETIP_DIR}/geoip.conf" <<EOF
-PROXY=""
-BASE_URL="https://mock.local/iplist/data"
-ENABLE_NPM="no"
-NPM_RUNTIME="docker"
-NPM_CONTAINER="npm"
-NPM_OUT_DIR="${MOCK_NPM_DATA}/geoip"
-NPM_INCLUDE_PREFIX="/data/geoip"
-NPM_ALL_PROVINCES="no"
-ENABLE_FW="yes"
-LOCAL_ALLOW="yes"
-IPV6_MODE="drop"
-EXTRA_ALLOW=""
-ENABLE_SSH_ROLLBACK="yes"
-SSH_ROLLBACK_TIMEOUT="60"
-ENABLE_PF="yes"
-PF_DNS_CRON="yes"
-ENABLE_CRON="yes"
-CRON_SCHEDULE="30 4 * * 2"
-RULES=()
-PF_RULES=()
-EOF
+write_conf "no" "yes" "yes" "" "" ""
 "$SETIP_SH" apply </dev/null >/dev/null
 assert_file_not_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "空 RULES=() 时立即删除 table inet setip_geoip"
 assert_file_not_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "空 PF_RULES=() 时立即删除 table ip setip_forward"
+ipt_after_empty=""
+if [ -f "${MOCK_STATE}/iptables_docker_user.txt" ]; then
+    ipt_after_empty="$(< "${MOCK_STATE}/iptables_docker_user.txt")"
+fi
+assert_not_contains "$ipt_after_empty" "setip-forward" "空 PF_RULES=() 时立即清理 DOCKER-USER setip-forward 规则"
 
 # cleanup-legacy 测试
 printf 'table inet geoip_region {}\n' > "${MOCK_STATE}/nft_tables/inet_geoip_region"
@@ -650,8 +940,8 @@ status_clean_out="$("$SETIP_SH" status </dev/null 2>&1)"
 assert_not_contains "$status_clean_out" "检测到旧版残留" "无旧版残留时 status 不提示检测到旧版残留"
 assert_not_contains "$status_clean_out" "allow.conf" "allow.conf 不存在时 status 不误报 allow.conf"
 
-# -------------------- 9. 交互式菜单冒烟测试 --------------------
-printf '\n=== 8. 交互式菜单冒烟测试 ===\n'
+# -------------------- 9. 交互式菜单冒烟测试与配置文件权限校验 --------------------
+printf '\n=== 8. 交互式菜单冒烟测试与 geoip.conf 权限检查 ===\n'
 rm -f "${MOCK_SETIP_DIR}/geoip.conf"
 menu_input="$(printf '%s\n' \
     1 1 55822 '广西' \
@@ -664,32 +954,48 @@ menu_input="$(printf '%s\n' \
     4 \
     0)"
 menu_out="$(printf '%s\n' "$menu_input" | "$SETIP_SH" 2>&1)"
-conf_after_menu="$(cat "${MOCK_SETIP_DIR}/geoip.conf")"
+conf_after_menu="$(< "${MOCK_SETIP_DIR}/geoip.conf")"
 
 assert_contains "$conf_after_menu" '"gx|55822"' "菜单 1->1 成功写入防火墙规则 gx|55822"
-if printf '%s' "$conf_after_menu" | grep -qF '|443"'; then
-    fail "NPM 护栏取消确认后不应保存 443 防火墙规则"
-else
-    pass "NPM 护栏取消确认后未写入 443 防火墙规则"
-fi
+assert_not_contains "$conf_after_menu" '|443"' "NPM 护栏取消确认后未写入 443 防火墙规则"
 assert_contains "$conf_after_menu" '"8096|emby.example.com|8096|tcp|emby"' "菜单 2->1 成功写入 Emby 端口转发规则"
 assert_contains "$conf_after_menu" '"gx|8096"' "菜单 2->1 联动写入转发端口 8096 的 GeoIP 规则"
 assert_contains "$conf_after_menu" '"gx,hb,gd|gx_hb_gd"' "菜单 3->4 成功写入多省合并组 gx,hb,gd|gx_hb_gd"
 assert_contains "$menu_out" "include /data/geoip/gx.conf;" "菜单 4 正确打印单省简码引用清单"
 assert_contains "$menu_out" "include /data/geoip/gx_hb_gd.conf;" "菜单 4 正确打印自定义组引用清单"
 
-# -------------------- 10. 完全卸载测试 --------------------
-printf '\n=== 9. 完全卸载测试 ===\n'
+conf_perm="$(stat -c '%a' "${MOCK_SETIP_DIR}/geoip.conf")"
+assert_eq "600" "$conf_perm" "save_config 写入的 geoip.conf 权限为 600"
+
+# -------------------- 10. 完全卸载与非交互保护测试 --------------------
+printf '\n=== 9. 非交互卸载保护与完全卸载测试 ===\n'
 SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null >/dev/null
 cp "$SETIP_SH" "$MOCK_SETIP_BIN"
 chmod +x "$MOCK_SETIP_BIN"
 
 assert_file_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "卸载前 table inet setip_geoip 已就绪"
 assert_file_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "卸载前 table ip setip_forward 已就绪"
+assert_contains "$(< "${MOCK_STATE}/iptables_docker_user.txt")" "setip-forward" "卸载前 DOCKER-USER setip-forward 规则已就绪"
+
+# 回归测试：非交互模式未传 --yes 执行 uninstall 应拒绝且不删除任何内容
+if "$SETIP_SH" uninstall </dev/null >/dev/null 2>&1; then
+    fail "非交互模式未传 --yes 执行 uninstall 应返回非零"
+else
+    pass "非交互模式未传 --yes 执行 uninstall 已安全中止"
+fi
+assert_file_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "非交互 uninstall 中止后未删除 table inet setip_geoip"
+assert_file_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "非交互 uninstall 中止后未删除 table ip setip_forward"
+assert_file_exists "${MOCK_SETIP_DIR}/geoip.conf" "非交互 uninstall 中止后未删除 geoip.conf"
+assert_contains "$(< "${MOCK_STATE}/iptables_docker_user.txt")" "setip-forward" "非交互 uninstall 中止后未删除 DOCKER-USER 规则"
 
 "$SETIP_SH" uninstall --yes </dev/null >/dev/null
 assert_file_not_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "卸载后删除 table inet setip_geoip"
 assert_file_not_exists "${MOCK_STATE}/nft_tables/ip_setip_forward" "卸载后删除 table ip setip_forward"
+ipt_after_uninst=""
+if [ -f "${MOCK_STATE}/iptables_docker_user.txt" ]; then
+    ipt_after_uninst="$(< "${MOCK_STATE}/iptables_docker_user.txt")"
+fi
+assert_not_contains "$ipt_after_uninst" "setip-forward" "卸载后清理 DOCKER-USER setip-forward 规则"
 assert_file_not_exists "${MOCK_SYSTEMD_DIR}/setip-geoip.service" "卸载后删除 systemd 服务"
 assert_file_not_exists "$MOCK_SETIP_DIR" "卸载后删除配置目录"
 assert_file_not_exists "$MOCK_SETIP_BIN" "卸载后删除命令文件"

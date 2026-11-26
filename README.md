@@ -25,7 +25,7 @@
 - 自动去重保序并生成可读的合并组名（如 `gx_hb_gd`），所有 CIDR 网段在生成规则前自动合并折叠以提升匹配效率。
 
 ### 2. 端口转发加速（Emby TCP/UDP + 域名 DDNS 自动刷新 + GeoIP 联动）
-- 使用独立内核表 `table ip setip_forward`，精准处理 DNAT (`prerouting priority -110`)、定向 SNAT/Masquerade (`postrouting priority 110`) 与 `forward` 放行链 (`priority -10`)，即使 Docker 将 `FORWARD` 默认策略设为 `DROP` 也能稳定转发。
+- 使用独立内核表 `table ip setip_forward`，精准处理 `fib daddr type local` DNAT（`prerouting priority -110`，为转发流打上专属连接标记 `ct mark` `0x5e710000`）与定向 SNAT/Masquerade（`postrouting priority 110`，仅匹配 `ct mark & 0xffff0000 == 0x5e710000`）；同时在 Docker 环境下自动向 `iptables` 的 `DOCKER-USER` 链（或默认策略为 `DROP` 的 `FORWARD` 链）写入单条 `connmark 0x5e710000/0xffff0000` 双向放行规则，即使 Docker 将 `FORWARD` 默认策略设为 `DROP` 也能稳定转发，且对容器自身出站流量零干扰。
 - 支持填写 **IPv4 或域名目标**（如 `emby.example.com:8096`）：自动创建每 5 分钟执行一次的 `setip pf-refresh` 定时任务，仅在域名解析 IP 实际变更时才原子重载 `table ip setip_forward`，零无效抖动。
 - 添加端口转发规则时支持 **一键联动 GeoIP 地区限制**（GeoIP 链位于 `priority -150`，先于转发 DNAT `-110` 执行，可直接将中转 Emby 端口限制为仅广西或中国大陆访问）。
 
@@ -35,9 +35,9 @@
 - **60 秒失联自动回滚（Dead-Man Switch）**：当交互应用修改了覆盖当前 SSH 端口的规则时，自动启动 60 秒倒计时回滚保护；您需新开 SSH 窗口验证连通后输入 `ok` 确认，超时未确认则自动恢复旧规则或清空防火墙表，彻底杜绝失联锁机。
 
 ### 4. 零干扰已部署业务与 Docker 端口
-- `table inet setip_geoip` 始终采用 `policy accept`，前两条规则为 `ct state established,related accept` 与 `iifname "lo" accept`，**仅对您显式配置的端口生效**，未配置的 Web / 面板 / Docker 容器端口完全不受影响。
-- 端口转发采用定向 `ip daddr <目标IP> <协议> dport <目标端口> masquerade`，绝不使用全局泛匹配 masquerade，与 Docker 虚拟网络和平共存。
-- 禁用开关或清空规则时**立即删除对应的 nftables 表**，绝不留僵死规则。
+- `table inet setip_geoip` 始终采用 `policy accept`，前三条规则为 `ct state established,related accept`、`iifname "lo" accept` 与 `fib daddr type != local accept`，**仅对访问本机的显式配置端口生效**，Docker 容器出站流量及未配置的 Web / 面板 / 容器端口完全不受影响。
+- 端口转发 DNAT 规则强制限定 `fib daddr type local`（绝不劫持 Docker 容器主动访问外部同端口的出站连接），并采用 `ct mark & 0xffff0000 == 0x5e710000` 定向 `masquerade` 与 `DOCKER-USER` 专属 `connmark` 兼容规则，绝不使用全局泛匹配 masquerade，与 Docker 虚拟网络和平共存。
+- 禁用开关或清空规则时**立即删除对应的 nftables 表及 `DOCKER-USER` 兼容规则**，绝不留僵死规则。
 
 ### 5. NPM 自动检测与短路径引用
 - 自动识别 Docker / Podman 的 NPM 容器及其宿主机 `/data` 挂载目录（或原生 Nginx 目录），生成简洁易记的 `.conf` 文件（`china.conf`、`cn.conf`、`gx.conf`、`gx_hb_gd.conf`）。
@@ -54,11 +54,11 @@
 
 直接运行 `setip` 进入 10 项中文主菜单：
 
-1. **管理端口地区限制（防火墙）**：添加 / 修改 / 删除端口地区规则（明确标注当前 SSH 端口，未配置端口零干扰）
+1. **管理端口地区限制（防火墙）**：添加 / 修改 / 删除端口地区规则（支持空格或逗号分隔多端口，如 `55822,8096`，明确标注当前 SSH 端口，未配置端口零干扰）
 2. **管理端口转发加速**：添加 / 修改 / 删除端口转发（TCP / UDP / TCP+UDP、域名目标、一键联动 GeoIP、手动触发 `pf-refresh`）
 3. **管理 NPM 地区规则**：开关 NPM、自动检测安装目录、一键切换 443 策略（NPM 按站点 vs 防火墙全局）、添加 / 删除多省合并组
 4. **查看 NPM 引用清单**：直接列出可复制粘贴的 `include /data/geoip/xxx.conf;` 语句
-5. **高级设置**：额外 IPv4 白名单 (`EXTRA_ALLOW`)、IPv6 策略 (`drop`/`ignore`)、内网放行 (`LOCAL_ALLOW`)、SSH 60 秒自动回滚开关、下载代理 (`PROXY`)、全 34 省生成开关、定时更新与域名转发 5 分钟刷新开关
+5. **高级设置**：额外 IPv4 白名单 (`EXTRA_ALLOW`，支持空格或逗号分隔)、IPv6 策略 (`drop`/`ignore`)、内网放行 (`LOCAL_ALLOW`)、SSH 60 秒自动回滚开关、下载代理 (`PROXY`)、全 34 省生成开关、定时更新与域名转发 5 分钟刷新开关
 6. **立即应用所有规则**：更新 IP 库并同步防火墙、端口转发与 NPM
 7. **清理旧规则与历史残留**：清理 `geoip-region` / `geoip-all` / 孤立 `.conf`
 8. **查看当前详细状态与日志**：查看规则汇总、两张 nftables 实时状态与最近日志
@@ -76,6 +76,7 @@ setip pf-refresh       # 仅刷新端口转发域名 DNS 解析（IP 变化时�
 setip status           # 查看当前规则、两张 nftables 表状态与最近日志
 setip detect-npm       # 自动检测 NPM 容器与宿主机挂载路径
 setip cleanup-legacy   # 一键清理旧版 geoip_region / geoip_all 残留
+setip self-update      # 检查并更新 setip 到最新版本
 setip uninstall --yes  # 无确认完全卸载 setip
 setip --version        # 查看当前版本号
 setip --help           # 查看帮助信息
@@ -97,12 +98,12 @@ setip --help           # 查看帮助信息
    - 输入 `y`，地区输入 `gx`（或 `20` / `广西`），自动联动添加 GeoIP 规则 `gx|8096`。
 3. 返回主菜单选择 **6. 立即应用所有规则**：
    - 自动开启内核 `net.ipv4.ip_forward = 1`（写入独立 `/etc/sysctl.d/99-setip-forward.conf`，绝不覆盖系统其他 sysctl 配置）。
-   - 加载 `table inet setip_geoip`（`-150` 过滤非广西来源）与 `table ip setip_forward`（`-110` DNAT + `-10` forward 放行 + `110` 定向 masquerade）。
+   - 加载 `table inet setip_geoip`（`-150` 过滤非广西来源）与 `table ip setip_forward`（`-110` `fib daddr type local` + `ct mark` DNAT 与 `110` 定向 masquerade），并在 Docker 主机自动同步 `DOCKER-USER` `connmark` 放行规则。
    - 自动配置开机自启服务 `setip-geoip.service` 与每 5 分钟执行一次的 `setip pf-refresh` 域名 IP 监测任务。
 
 流量处理顺序：
 ```text
-客户端 -> [GeoIP prerouting -150] -> [PF DNAT prerouting -110] -> [PF forward -10] -> [PF masquerade postrouting 110] -> 远端 Emby
+客户端 -> [GeoIP prerouting -150] -> [PF DNAT + ct mark prerouting -110] -> [DOCKER-USER connmark ACCEPT] -> [PF masquerade postrouting 110] -> 远端 Emby
 ```
 
 ---
@@ -176,7 +177,7 @@ setip cleanup-legacy
 setip uninstall
 ```
 
-（自动化场景可使用 `setip uninstall --yes`）。卸载将清空 `table inet setip_geoip` 与 `table ip setip_forward`、移除 `/etc/sysctl.d/99-setip-forward.conf`、停止并删除 `setip-geoip.service`、移除全部 `setip` 定时任务、删除 `/opt/geoip` 与 `/usr/local/bin/setip`。NPM 数据目录中的 `.conf` 文件默认保留以防影响正在引用的反代站点，不再需要时可手动删除。
+（自动化场景可使用 `setip uninstall --yes`；非交互模式下未传入 `--yes` 会安全中止）。卸载将清空 `table inet setip_geoip` 与 `table ip setip_forward`（含 `DOCKER-USER` 中的 `setip-forward` 兼容规则）、移除 `/etc/sysctl.d/99-setip-forward.conf`、停止并删除 `setip-geoip.service`、移除全部 `setip` 定时任务、删除 `/opt/geoip` 与 `/usr/local/bin/setip`。NPM 数据目录中的 `.conf` 文件默认保留以防影响正在引用的反代站点，不再需要时可手动删除；若主机仍存在旧版 `geoip_region` / `geoip_all` nftables 表，卸载时会发出提醒（请通过 `setip cleanup-legacy` 清理）。
 
 ### 开发者源码构建
 
@@ -184,5 +185,6 @@ setip uninstall
 
 ```bash
 python3 scripts/build.py
+python3 scripts/build.py --check
 bash tests/test_setip.sh
 ```

@@ -11,8 +11,12 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ci-release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -61,6 +65,8 @@ jobs:
     name: Build Sync & Auto Release
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main repository
@@ -92,14 +98,13 @@ jobs:
             echo "setip.sh is already up-to-date with HEAD."
           fi
 
-          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
-            echo "Tag ${TAG} already exists on origin, skipping release."
-            exit 0
+          if [ -z "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+          else
+            echo "Tag ${TAG} already exists on origin."
           fi
 
-          git tag -a "${TAG}" -m "Release ${TAG}"
-          git push origin "${TAG}"
-
-          gh release create "${TAG}" setip.sh \
+          gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" setip.sh \
             --title "${TAG}" \
             --generate-notes
