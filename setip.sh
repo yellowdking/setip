@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="1.2.0"
+SETIP_VERSION="1.3.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 
@@ -32,6 +32,11 @@ PF_NFT="${SETIP_DIR}/pf-rules.nft"
 PF_DNS_STATE="${SETIP_DIR}/pf-dns.json"
 LOG_FILE="${SETIP_DIR}/update.log"
 PF_LOG_FILE="${SETIP_DIR}/pf-dns.log"
+APPLIED_STATE_FILE="${SETIP_DIR}/.applied_state"
+FW_UNCONFIRMED_FILE="${SETIP_DIR}/.fw_unconfirmed"
+FW_LAST_GOOD_FILE="${SETIP_DIR}/.fw_last_good.json"
+LOCK_FILE="${SETIP_DIR}/.setip.lock"
+IP_CACHE_TTL="${SETIP_IP_CACHE_TTL:-604800}"
 
 NFT_TABLE="setip_geoip"
 PF_NFT_TABLE="setip_forward"
@@ -44,7 +49,8 @@ PF_CRON_TAG="# setip-pf-dns-refresh"
 
 # 运行时配置默认值（加载 geoip.conf 前初始化，避免 set -u 与 ShellCheck 告警）
 PROXY=""
-BASE_URL="${SETIP_BASE_URL:-https://metowolf.github.io/iplist/data}"
+BASE_URL="https://metowolf.github.io/iplist/data"
+RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
 ENABLE_NPM="no"
 NPM_RUNTIME="auto"
 NPM_CONTAINER="npm"
@@ -66,6 +72,19 @@ PF_RULES=()
 CONFIG_DIRTY=0
 SELF_UPDATE_CHANGED=0
 SELF_UPDATE_NEW_VER=""
+LAST_NOTICE=""
+LAST_NOTICE_LEVEL=""
+CACHED_SSH_PORTS=""
+CACHED_LEGACY_CHECKED=0
+CACHED_LEGACY_OUT=""
+PROXY_HOST_DIR_FOUND=1
+
+# 已生效模块状态缓存（由 read_applied_state 加载）
+APPLIED_FW_HASH=""
+APPLIED_PF_HASH=""
+APPLIED_NPM_HASH=""
+APPLIED_SSH_POLICY_HASH=""
+APPLIED_AT=""
 
 # NPM 检测结果变量
 DETECTED_NPM_FOUND="no"
@@ -310,8 +329,19 @@ format_regions_display() {
     printf '%s' "$out"
 }
 
-# 显示美观的多列中文 34 省菜单
+# 显示美观的多列中文 34 省菜单（支持 compact 紧凑提示与 full 完整列表）
 print_province_table() {
+    local mode="${1:-full}"
+    if [ "$mode" = "compact" ]; then
+        printf '\n%s=== 地区快捷提示（支持序号 1-34 / 简码 / 中文省名 / 6位代码，逗号或空格分隔）===%s\n' "$C_CYAN" "$C_RESET"
+        printf '  常用: %schina%s(中国大陆)  %scn%s(含港澳台)  %sbj%s(北京)  %ssh%s(上海)  %sgd%s(广东)  %szj%s(浙江)  %sjs%s(江苏)\n' \
+            "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+        printf '        %ssc%s(四川)  %shb%s(湖北)  %sgx%s(广西)  %sfj%s(福建)  %ssd%s(山东)  %shk%s(香港)  %stw%s(台湾)\n' \
+            "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+        printf '  示例: gx  |  20,17,19  |  广西,湖北,广东  |  450000  |  china\n'
+        printf '  %s提示: 输入 ? 展开全部 34 省列表，输入 q 取消%s\n\n' "$C_DIM" "$C_RESET"
+        return 0
+    fi
     printf '\n%s=== 中国 34 省级地区列表（可混用序号 / 简码 / 中文名 / 6位代码，逗号或空格分隔）===%s\n' "$C_CYAN" "$C_RESET"
     local rows=9 r c idx item num name short cell pad
     for ((r = 0; r < rows; r++)); do
@@ -480,9 +510,7 @@ load_config() {
         save_config || return 1
     fi
 
-    if [ -n "${SETIP_BASE_URL:-}" ]; then
-        BASE_URL="$SETIP_BASE_URL"
-    fi
+    RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
 }
 
 load_config_readonly() {
@@ -495,9 +523,124 @@ load_config_readonly() {
         log_warn "配置文件 ${CONF_FILE} 不可读（可能需要 root 权限），当前展示默认配置"
     fi
 
-    if [ -n "${SETIP_BASE_URL:-}" ]; then
-        BASE_URL="$SETIP_BASE_URL"
+    RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
+}
+
+# ==================== 公共输入、提示与会话状态辅助 ====================
+trim_str() {
+    local v="${1:-}"
+    v="${v//$'\r'/}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+
+set_last_notice() {
+    local level="${1:-info}"
+    local msg="${2:-}"
+    if [ -z "$msg" ]; then
+        LAST_NOTICE_LEVEL=""
+        LAST_NOTICE=""
+        return 0
     fi
+    case "$level" in
+        ok|warn|err|info) ;;
+        *) level="info" ;;
+    esac
+    LAST_NOTICE_LEVEL="$level"
+    LAST_NOTICE="$msg"
+}
+
+invalidate_session_caches() {
+    CACHED_SSH_PORTS=""
+    CACHED_LEGACY_CHECKED=0
+    CACHED_LEGACY_OUT=""
+}
+
+# 读取一行并做 trim_str；EOF 返回 2，allow_cancel=1 且输入 q/Q 返回 1，否则写入 $var_name 返回 0
+prompt_read() {
+    local _pr_var="$1"
+    local _pr_prompt="${2:-}"
+    local _pr_default="${3:-}"
+    local _pr_allow_cancel="${4:-1}"
+    [[ "$_pr_var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    if [ -n "$_pr_prompt" ]; then
+        printf '%s' "$_pr_prompt"
+    fi
+    local _pr_raw=""
+    if ! IFS= read -r _pr_raw; then
+        [ -n "$_pr_raw" ] || return 2
+    fi
+    local _pr_val
+    _pr_val="$(trim_str "$_pr_raw")"
+    if [ "$_pr_allow_cancel" = "1" ]; then
+        case "${_pr_val,,}" in
+            q) return 1 ;;
+        esac
+    fi
+    if [ -z "$_pr_val" ]; then
+        _pr_val="$_pr_default"
+    fi
+    printf -v "$_pr_var" '%s' "$_pr_val"
+    return 0
+}
+
+# 二次确认读取并做 trim_str；default_yn=y 仅 n/no 返回 1，其余非 EOF 返回 0；default_yn=n 仅 y/yes 返回 0；EOF 返回 1
+prompt_confirm() {
+    local _pc_prompt="${1:-}"
+    local _pc_def="${2:-n}"
+    if [ -n "$_pc_prompt" ]; then
+        printf '%s' "$_pc_prompt"
+    fi
+    local _pc_raw=""
+    if ! IFS= read -r _pc_raw; then
+        [ -n "$_pc_raw" ] || return 1
+    fi
+    local _pc_ans
+    _pc_ans="$(trim_str "$_pc_raw")"
+    _pc_ans="${_pc_ans,,}"
+    if [ "${_pc_def,,}" = "y" ] || [ "${_pc_def,,}" = "yes" ]; then
+        case "$_pc_ans" in
+            n|no) return 1 ;;
+            *) return 0 ;;
+        esac
+    else
+        case "$_pc_ans" in
+            y|yes) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
+# 校验 1..max 序号输入；支持 q 取消（返回 1）、EOF 返回 2，合法时输出十进制编号到 $var_name 返回 0
+prompt_select_index() {
+    local _psi_var="$1"
+    local _psi_prompt="${2:-}"
+    local _psi_max="${3:-0}"
+    [[ "$_psi_var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$_psi_max" =~ ^[1-9][0-9]*$ ]] || return 1
+
+    local _psi_raw="" _psi_rc=0 _psi_num=0 _psi_clean=""
+    while true; do
+        _psi_rc=0
+        prompt_read _psi_raw "$_psi_prompt" "" 1 || _psi_rc=$?
+        if [ "$_psi_rc" -eq 2 ]; then
+            return 2
+        elif [ "$_psi_rc" -eq 1 ]; then
+            return 1
+        fi
+        if [[ "$_psi_raw" =~ ^0*([1-9][0-9]*)$ ]]; then
+            _psi_clean="${BASH_REMATCH[1]}"
+            if [ "${#_psi_clean}" -le 9 ]; then
+                _psi_num=$((10#$_psi_clean))
+                if [ "$_psi_num" -ge 1 ] && [ "$_psi_num" -le "$_psi_max" ]; then
+                    printf -v "$_psi_var" '%d' "$_psi_num"
+                    return 0
+                fi
+            fi
+        fi
+        log_err "编号无效，请输入 1-${_psi_max} 之间的数字（输入 q 取消）"
+    done
 }
 
 # ==================== 规则分类、端口与地址校验辅助 ====================
@@ -582,6 +725,19 @@ validate_safe_path() {
     return 0
 }
 
+validate_include_prefix() {
+    local p="${1:-}"
+    [ -n "$p" ] || return 1
+    [[ "$p" == /* ]] || return 1
+    [ "$p" != "/" ] || return 1
+    case "$p" in
+        *[[:space:]]*|*$'\r'*|*$'\n'*|*'"'*|*"'"*|*";"*|*..*)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 is_valid_port() {
     local p="$1"
     [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ]
@@ -610,8 +766,11 @@ normalize_port_list() {
 }
 
 is_valid_npm_group_name() {
-    local name="$1"
+    local name="${1:-}"
     [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    if [[ "$name" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
     if is_port_target "$name"; then
         return 1
     fi
@@ -665,9 +824,12 @@ is_ipv4_addr() {
 }
 
 is_valid_pf_host() {
-    local host="$1"
+    local host="${1:-}"
     [ -n "$host" ] || return 1
     if is_ipv4_addr "$host"; then
+        if [ "$host" = "0.0.0.0" ] || [[ "$host" == 127.* ]]; then
+            return 1
+        fi
         return 0
     fi
     [ "${#host}" -le 253 ] || return 1
@@ -741,20 +903,47 @@ remove_port_from_fw_rules() {
     return 0
 }
 
-# 检查监听端口是否已在现有端口转发规则中存在（可选跳过索引 skip_idx）
-pf_port_exists() {
-    local check_port="$1"
-    local skip_idx="${2:--1}"
-    local i r lport
+# 按监听端口与协议检查端口转发规则冲突（可选跳过索引 skip_idx）
+# tcp 与 tcp/both 冲突；udp 与 udp/both 冲突；both 与任意同端口规则冲突
+pf_port_proto_exists() {
+    local check_port="${1:-}"
+    local check_proto="${2:-both}"
+    local skip_idx="${3:--1}"
+    check_proto="${check_proto,,}"
+    local i r lport proto
     for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
         [ "$i" -eq "$skip_idx" ] && continue
         r="${PF_RULES[$i]}"
-        IFS='|' read -r lport _ <<< "$r"
-        if [ "$lport" = "$check_port" ]; then
-            return 0
+        [ -z "$r" ] && continue
+        IFS='|' read -r lport _ _ proto _ <<< "$r"
+        lport="$(trim_str "$lport")"
+        proto="$(trim_str "${proto:-both}")"
+        proto="${proto,,}"
+        if [ "$lport" != "$check_port" ]; then
+            continue
         fi
+        case "$check_proto" in
+            tcp)
+                if [ "$proto" = "tcp" ] || [ "$proto" = "both" ]; then
+                    return 0
+                fi
+                ;;
+            udp)
+                if [ "$proto" = "udp" ] || [ "$proto" = "both" ]; then
+                    return 0
+                fi
+                ;;
+            both|*)
+                return 0
+                ;;
+        esac
     done
     return 1
+}
+
+# 检查监听端口是否已在现有端口转发规则中存在（可选跳过索引 skip_idx，兼容保留）
+pf_port_exists() {
+    pf_port_proto_exists "${1:-}" "both" "${2:--1}"
 }
 
 # 检测 SSH 客户端环境变量（当 sudo/su 清除 SSH_CONNECTION/SSH_CLIENT 时从祖先进程只读回溯）
@@ -980,17 +1169,356 @@ detect_ssh_ports() {
     printf '%s\n' "${ports[*]}"
 }
 
+# 会话级缓存 SSH 端口检测结果（可通过 invalidate_session_caches 清空）
+detect_ssh_ports_cached() {
+    if [ -z "${CACHED_SSH_PORTS:-}" ]; then
+        CACHED_SSH_PORTS="$(detect_ssh_ports 2>/dev/null || printf '22')"
+        [ -n "$CACHED_SSH_PORTS" ] || CACHED_SSH_PORTS="22"
+    fi
+    printf '%s\n' "$CACHED_SSH_PORTS"
+}
+
+# ==================== 模块配置指纹与跨会话生效状态 ====================
+_hash_stdin_sha256() {
+    local out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out="$(sha256sum)" || return 1
+        printf '%s\n' "${out%% *}"
+    elif command -v shasum >/dev/null 2>&1; then
+        out="$(shasum -a 256)" || return 1
+        printf '%s\n' "${out%% *}"
+    else
+        python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+    fi
+}
+
+_header_nft_table_exists() {
+    local fam="$1"
+    local tbl="$2"
+    if declare -F _nft_table_exists >/dev/null 2>&1; then
+        _nft_table_exists "$fam" "$tbl"
+        return $?
+    fi
+    command -v nft >/dev/null 2>&1 || return 1
+    nft list tables 2>/dev/null | grep -qx "table ${fam} ${tbl}"
+}
+
+_has_fw_port_rules() {
+    local r target
+    for r in ${RULES[@]+"${RULES[@]}"}; do
+        [ -z "$r" ] && continue
+        IFS='|' read -r _ target <<< "$r"
+        if is_port_target "$target"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+_has_pf_rules() {
+    local r trimmed
+    for r in ${PF_RULES[@]+"${PF_RULES[@]}"}; do
+        trimmed="$(trim_str "$r")"
+        [ -n "$trimmed" ] && return 0
+    done
+    return 1
+}
+
+compute_module_hash() {
+    local mod="${1:-}"
+    local payload="" r codes target norm_extra
+    norm_extra="$(normalize_list_input "${EXTRA_ALLOW:-}")"
+    case "$mod" in
+        fw)
+            payload="$(
+                printf 'v1|fw\n'
+                printf 'ENABLE_FW=%s\n' "${ENABLE_FW:-}"
+                printf 'LOCAL_ALLOW=%s\n' "${LOCAL_ALLOW:-}"
+                printf 'IPV6_MODE=%s\n' "${IPV6_MODE:-}"
+                printf 'EXTRA_ALLOW=%s\n' "$norm_extra"
+                for r in ${RULES[@]+"${RULES[@]}"}; do
+                    [ -z "$r" ] && continue
+                    IFS='|' read -r codes target <<< "$r"
+                    if is_port_target "$target"; then
+                        printf 'RULE=%s|%s\n' "$(trim_str "$codes")" "$(normalize_list_input "$target")"
+                    fi
+                done
+            )"
+            ;;
+        pf)
+            payload="$(
+                printf 'v1|pf\n'
+                printf 'ENABLE_PF=%s\n' "${ENABLE_PF:-}"
+                for r in ${PF_RULES[@]+"${PF_RULES[@]}"}; do
+                    [ -z "$r" ] && continue
+                    printf 'PF=%s\n' "$(trim_str "$r")"
+                done
+            )"
+            ;;
+        npm)
+            payload="$(
+                printf 'v1|npm\n'
+                printf 'ENABLE_NPM=%s\n' "${ENABLE_NPM:-}"
+                printf 'NPM_RUNTIME=%s\n' "${NPM_RUNTIME:-}"
+                printf 'NPM_CONTAINER=%s\n' "${NPM_CONTAINER:-}"
+                printf 'NPM_OUT_DIR=%s\n' "$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
+                printf 'NPM_INCLUDE_PREFIX=%s\n' "$(strip_trailing_slash "${NPM_INCLUDE_PREFIX:-}")"
+                printf 'NPM_ALL_PROVINCES=%s\n' "${NPM_ALL_PROVINCES:-}"
+                printf 'EXTRA_ALLOW=%s\n' "$norm_extra"
+                for r in ${RULES[@]+"${RULES[@]}"}; do
+                    [ -z "$r" ] && continue
+                    IFS='|' read -r codes target <<< "$r"
+                    if ! is_port_target "$target"; then
+                        printf 'NPM=%s|%s\n' "$(trim_str "$codes")" "$(trim_str "$target")"
+                    fi
+                done
+            )"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$payload" | _hash_stdin_sha256
+}
+
+read_applied_state() {
+    APPLIED_FW_HASH=""
+    APPLIED_PF_HASH=""
+    APPLIED_NPM_HASH=""
+    APPLIED_SSH_POLICY_HASH=""
+    APPLIED_AT=""
+    if [ ! -f "$APPLIED_STATE_FILE" ] || [ ! -r "$APPLIED_STATE_FILE" ]; then
+        return 0
+    fi
+    local line key val
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            ""|\#*) continue ;;
+            *=*)
+                key="${line%%=*}"
+                val="${line#*=}"
+                key="$(trim_str "$key")"
+                val="$(trim_str "$val")"
+                if [[ "$val" == \"*\" ]] && [ "${#val}" -ge 2 ]; then
+                    val="${val#\"}"
+                    val="${val%\"}"
+                fi
+                case "$key" in
+                    APPLIED_FW_HASH) APPLIED_FW_HASH="$val" ;;
+                    APPLIED_PF_HASH) APPLIED_PF_HASH="$val" ;;
+                    APPLIED_NPM_HASH) APPLIED_NPM_HASH="$val" ;;
+                    APPLIED_SSH_POLICY_HASH) APPLIED_SSH_POLICY_HASH="$val" ;;
+                    APPLIED_AT) APPLIED_AT="$val" ;;
+                esac
+                ;;
+        esac
+    done < "$APPLIED_STATE_FILE"
+    return 0
+}
+
+write_applied_state_field() {
+    local key="${1:-}"
+    local val="${2:-}"
+    read_applied_state
+    case "$key" in
+        APPLIED_FW_HASH|fw) APPLIED_FW_HASH="$val" ;;
+        APPLIED_PF_HASH|pf) APPLIED_PF_HASH="$val" ;;
+        APPLIED_NPM_HASH|npm) APPLIED_NPM_HASH="$val" ;;
+        APPLIED_SSH_POLICY_HASH|ssh_policy_hash) APPLIED_SSH_POLICY_HASH="$val" ;;
+        APPLIED_AT|applied_at) APPLIED_AT="$val" ;;
+        *) return 1 ;;
+    esac
+    if [ "$key" != "APPLIED_AT" ] && [ "$key" != "applied_at" ]; then
+        APPLIED_AT="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+    fi
+
+    mkdir -p "$SETIP_DIR" || return 1
+    local tmp_state
+    tmp_state="$(mktemp "${APPLIED_STATE_FILE}.tmp.XXXXXX")" || return 1
+    if ! {
+        printf 'APPLIED_FW_HASH="%s"\n' "$(escape_conf_val "$APPLIED_FW_HASH")"
+        printf 'APPLIED_PF_HASH="%s"\n' "$(escape_conf_val "$APPLIED_PF_HASH")"
+        printf 'APPLIED_NPM_HASH="%s"\n' "$(escape_conf_val "$APPLIED_NPM_HASH")"
+        printf 'APPLIED_SSH_POLICY_HASH="%s"\n' "$(escape_conf_val "$APPLIED_SSH_POLICY_HASH")"
+        printf 'APPLIED_AT="%s"\n' "$(escape_conf_val "$APPLIED_AT")"
+    } > "$tmp_state"; then
+        rm -f -- "$tmp_state"
+        return 1
+    fi
+    if ! chmod 0600 "$tmp_state" || ! mv -f -- "$tmp_state" "$APPLIED_STATE_FILE"; then
+        rm -f -- "$tmp_state"
+        return 1
+    fi
+    return 0
+}
+
+# 对比当前模块配置与已生效状态，返回 0=有待应用改动，1=已同步
+module_is_dirty() {
+    local mod="${1:-}"
+    read_applied_state
+    local cur_hash=""
+    case "$mod" in
+        fw)
+            local table_loaded=0 has_rules=0
+            if _header_nft_table_exists inet "$NFT_TABLE"; then
+                table_loaded=1
+            fi
+            if _has_fw_port_rules; then
+                has_rules=1
+            fi
+            if [ "$ENABLE_FW" != "yes" ] || [ "$has_rules" -eq 0 ]; then
+                [ "$table_loaded" -eq 1 ] && return 0
+                return 1
+            fi
+            [ "$table_loaded" -eq 0 ] && return 0
+            cur_hash="$(compute_module_hash fw)" || return 0
+            if [ -n "$APPLIED_FW_HASH" ] && [ "$cur_hash" = "$APPLIED_FW_HASH" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+        pf)
+            local table_loaded=0 has_rules=0
+            if _header_nft_table_exists ip "$PF_NFT_TABLE"; then
+                table_loaded=1
+            fi
+            if _has_pf_rules; then
+                has_rules=1
+            fi
+            if [ "$ENABLE_PF" != "yes" ] || [ "$has_rules" -eq 0 ]; then
+                [ "$table_loaded" -eq 1 ] && return 0
+                return 1
+            fi
+            [ "$table_loaded" -eq 0 ] && return 0
+            cur_hash="$(compute_module_hash pf)" || return 0
+            if [ -n "$APPLIED_PF_HASH" ] && [ "$cur_hash" = "$APPLIED_PF_HASH" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+        npm)
+            if [ "$ENABLE_NPM" != "yes" ]; then
+                return 1
+            fi
+            local out_dir
+            out_dir="$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
+            if [ -z "$out_dir" ] || [ ! -f "${out_dir}/china.conf" ]; then
+                return 0
+            fi
+            cur_hash="$(compute_module_hash npm)" || return 0
+            if [ -n "$APPLIED_NPM_HASH" ] && [ "$cur_hash" = "$APPLIED_NPM_HASH" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+get_dirty_modules() {
+    local -a dirty=()
+    if module_is_dirty fw; then
+        dirty+=("FW")
+    fi
+    if module_is_dirty pf; then
+        dirty+=("PF")
+    fi
+    if module_is_dirty npm; then
+        dirty+=("NPM")
+    fi
+    printf '%s' "${dirty[*]:-}"
+}
+
 # ==================== 防火墙、端口转发、回滚、Systemd/Cron 与旧版清理 ====================
 
-clear_firewall_table() {
-    if command -v nft >/dev/null 2>&1; then
-        if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
-            nft delete table inet "$NFT_TABLE" || {
-                log_err "清空 nftables 表失败: table inet ${NFT_TABLE}"
-                return 1
-            }
-            log_ok "已清空 nftables 表: table inet ${NFT_TABLE}"
+_SETIP_LOCK_DEPTH=0
+
+# 轻量化 nftables 表存在性检查（仅用 nft list tables，避免全表序列化导出与 pipefail SIGPIPE）
+_nft_table_exists() {
+    local family="${1:-}"
+    local table_name="${2:-}"
+    if [ -z "$family" ] || [ -z "$table_name" ]; then
+        return 1
+    fi
+    command -v nft >/dev/null 2>&1 || return 1
+    local tables_out=""
+    tables_out="$(nft list tables 2>/dev/null || true)"
+    [ -n "$tables_out" ] || return 1
+    grep -qxF -- "table ${family} ${table_name}" <<< "$tables_out"
+}
+
+# 并发操作 flock 锁（支持同进程重入计数，无 flock 时安全降级跳过）
+_acquire_setip_lock() {
+    if ! command -v flock >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ "${_SETIP_LOCK_DEPTH:-0}" -gt 0 ]; then
+        _SETIP_LOCK_DEPTH=$((_SETIP_LOCK_DEPTH + 1))
+        return 0
+    fi
+    local lock_file="${LOCK_FILE:-${SETIP_DIR}/.setip.lock}"
+    local lock_dir
+    lock_dir="$(dirname "$lock_file")"
+    mkdir -p "$lock_dir" || {
+        log_err "创建并发锁目录失败: ${lock_dir}"
+        return 1
+    }
+    if ! exec 9>"$lock_file"; then
+        log_err "无法打开并发锁文件: ${lock_file}"
+        return 1
+    fi
+    if ! flock -w 30 9; then
+        exec 9>&- 2>/dev/null || true
+        log_err "等待 setip 并发锁超时 (30s): ${lock_file}（可能有其他 setip 进程正在运行）"
+        return 1
+    fi
+    _SETIP_LOCK_DEPTH=1
+    return 0
+}
+
+_release_setip_lock() {
+    if [ "${_SETIP_LOCK_DEPTH:-0}" -le 0 ]; then
+        _SETIP_LOCK_DEPTH=0
+        return 0
+    fi
+    _SETIP_LOCK_DEPTH=$((_SETIP_LOCK_DEPTH - 1))
+    if [ "$_SETIP_LOCK_DEPTH" -eq 0 ]; then
+        flock -u 9 2>/dev/null || true
+        exec 9>&- 2>/dev/null || true
+    fi
+    return 0
+}
+
+# 日志行数安全截断（原地覆写保持 inode 不变，兼容 cron >> 追加重定向）
+_truncate_log_file() {
+    local log_path="${1:-}"
+    local max_lines="${2:-500}"
+    if [ -z "$log_path" ] || [ ! -f "$log_path" ]; then
+        return 0
+    fi
+    local line_count=""
+    line_count="$(wc -l < "$log_path" 2>/dev/null || printf '0')"
+    line_count="${line_count//[[:space:]]/}"
+    if [[ "$line_count" =~ ^[0-9]+$ ]] && [ "$line_count" -gt "$max_lines" ]; then
+        local tmp_log
+        tmp_log="$(mktemp "${log_path}.tmp.XXXXXX" 2>/dev/null)" || return 0
+        if tail -n "$max_lines" "$log_path" > "$tmp_log" 2>/dev/null; then
+            cat "$tmp_log" > "$log_path" 2>/dev/null || true
         fi
+        rm -f -- "$tmp_log" 2>/dev/null || true
+    fi
+}
+
+clear_firewall_table() {
+    if _nft_table_exists inet "$NFT_TABLE"; then
+        nft delete table inet "$NFT_TABLE" || {
+            log_err "清空 nftables 表失败: table inet ${NFT_TABLE}"
+            return 1
+        }
+        log_ok "已清空 nftables 表: table inet ${NFT_TABLE}"
     fi
     if [ -f "$RULES_NFT" ]; then
         rm -f -- "$RULES_NFT" || return 1
@@ -1012,7 +1540,28 @@ net.ipv4.ip_forward = 1
 EOF
         chmod 0644 "$SYSCTL_PF_FILE" || return 1
         if command -v sysctl >/dev/null 2>&1; then
-            sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+            if ! sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1; then
+                log_warn "执行 sysctl -w net.ipv4.ip_forward=1 失败，正在核验内核转发状态..."
+            fi
+        fi
+        local ip_fwd_file="/proc/sys/net/ipv4/ip_forward"
+        if [ -r "$ip_fwd_file" ]; then
+            local fwd_val=""
+            IFS= read -r fwd_val < "$ip_fwd_file" || true
+            fwd_val="$(trim_str "$fwd_val")"
+            if [ "$fwd_val" != "1" ]; then
+                if [ -w "$ip_fwd_file" ]; then
+                    printf '1\n' > "$ip_fwd_file" 2>/dev/null || true
+                    IFS= read -r fwd_val < "$ip_fwd_file" || true
+                    fwd_val="$(trim_str "$fwd_val")"
+                fi
+                if [ "$fwd_val" != "1" ]; then
+                    log_err "内核 IPv4 转发未启用（${ip_fwd_file}=${fwd_val:-unknown}），端口转发无法正常工作！请检查宿主机或容器内核参数 net.ipv4.ip_forward=1"
+                    return 1
+                fi
+            fi
+        else
+            log_warn "无法读取 ${ip_fwd_file}，请手动确认系统已开启 net.ipv4.ip_forward=1"
         fi
     else
         if [ -f "$SYSCTL_PF_FILE" ]; then
@@ -1076,14 +1625,12 @@ sync_pf_forward_compat() {
 }
 
 clear_forward_table() {
-    if command -v nft >/dev/null 2>&1; then
-        if nft list table ip "$PF_NFT_TABLE" >/dev/null 2>&1; then
-            nft delete table ip "$PF_NFT_TABLE" || {
-                log_err "清空 nftables 端口转发表失败: table ip ${PF_NFT_TABLE}"
-                return 1
-            }
-            log_ok "已清空 nftables 端口转发表: table ip ${PF_NFT_TABLE}"
-        fi
+    if _nft_table_exists ip "$PF_NFT_TABLE"; then
+        nft delete table ip "$PF_NFT_TABLE" || {
+            log_err "清空 nftables 端口转发表失败: table ip ${PF_NFT_TABLE}"
+            return 1
+        }
+        log_ok "已清空 nftables 端口转发表: table ip ${PF_NFT_TABLE}"
     fi
     if [ -f "$PF_NFT" ]; then
         rm -f -- "$PF_NFT" || return 1
@@ -1120,7 +1667,7 @@ ConditionPathExists=|${esc_pf}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -ec 'if [ -f "${esc_rules}" ]; then "${esc_nft}" -f "${esc_rules}"; fi; if [ -f "${esc_pf}" ]; then "${esc_nft}" -f "${esc_pf}"; if command -v iptables >/dev/null 2>&1; then if iptables -nL DOCKER-USER >/dev/null 2>&1; then iptables -C DOCKER-USER -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT; elif iptables -S FORWARD 2>/dev/null | grep -qx -- "-P FORWARD DROP"; then iptables -C FORWARD -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT; fi; fi; fi'
+ExecStart=/bin/sh -c 'rc=0; if [ -f "${esc_rules}" ]; then "${esc_nft}" -f "${esc_rules}" || rc=1; fi; if [ -f "${esc_pf}" ]; then if "${esc_nft}" -f "${esc_pf}"; then if command -v iptables >/dev/null 2>&1; then if iptables -nL DOCKER-USER >/dev/null 2>&1; then iptables -C DOCKER-USER -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT || rc=1; elif iptables -S FORWARD 2>/dev/null | grep -qx -- "-P FORWARD DROP"; then iptables -C FORWARD -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT || rc=1; fi; fi; else rc=1; fi; fi; exit \$rc'
 
 [Install]
 WantedBy=multi-user.target
@@ -1139,8 +1686,7 @@ has_pf_domain_rules() {
     for r in ${PF_RULES[@]+"${PF_RULES[@]}"}; do
         [ -z "$r" ] && continue
         IFS='|' read -r _ thost _ <<< "$r"
-        thost="${thost#"${thost%%[![:space:]]*}"}"
-        thost="${thost%"${thost##*[![:space:]]}"}"
+        thost="$(trim_str "$thost")"
         [ -z "$thost" ] && continue
         if ! is_ipv4_addr "$thost"; then
             return 0
@@ -1265,7 +1811,7 @@ sync_cron() {
     fi
 }
 
-# ==================== 旧版残留检测与清理 ====================
+# ==================== 旧版残留检测、单次引用全扫与清理 ====================
 
 get_npm_proxy_host_dir() {
     if [ -n "${SETIP_NPM_PROXY_HOST_DIR:-}" ]; then
@@ -1277,9 +1823,9 @@ get_npm_proxy_host_dir() {
     printf '%s/nginx/proxy_host' "$data_dir"
 }
 
-find_proxy_host_refs() {
-    local fname="$1"
-    [ -n "$fname" ] || return 1
+# 单次全扫 NPM/Nginx 站点配置目录，每行输出 "<basename>\t<filepath>"，并设置 PROXY_HOST_DIR_FOUND=1|0
+collect_proxy_host_ref_map() {
+    PROXY_HOST_DIR_FOUND=0
 
     local -a ph_files=()
     local ng_was_set=0
@@ -1289,6 +1835,7 @@ find_proxy_host_refs() {
     local f d
     if [ -n "${SETIP_NPM_PROXY_HOST_DIR:-}" ]; then
         if [ -d "$SETIP_NPM_PROXY_HOST_DIR" ]; then
+            PROXY_HOST_DIR_FOUND=1
             for f in "${SETIP_NPM_PROXY_HOST_DIR%/}"/*.conf; do
                 [ -f "$f" ] && ph_files+=("$f")
             done
@@ -1299,6 +1846,7 @@ find_proxy_host_refs() {
         data_dir="$(dirname "$out_dir")"
         for d in proxy_host redirection_host dead_host stream custom; do
             if [ -d "${data_dir}/nginx/${d}" ]; then
+                PROXY_HOST_DIR_FOUND=1
                 for f in "${data_dir}/nginx/${d}"/*.conf; do
                     [ -f "$f" ] && ph_files+=("$f")
                 done
@@ -1306,14 +1854,17 @@ find_proxy_host_refs() {
         done
         if [ "${NPM_RUNTIME:-auto}" = "native" ] || [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]]; then
             if [ -f "/etc/nginx/nginx.conf" ]; then
+                PROXY_HOST_DIR_FOUND=1
                 ph_files+=("/etc/nginx/nginx.conf")
             fi
             if [ -d "/etc/nginx/conf.d" ]; then
+                PROXY_HOST_DIR_FOUND=1
                 for f in /etc/nginx/conf.d/*.conf; do
                     [ -f "$f" ] && ph_files+=("$f")
                 done
             fi
             if [ -d "/etc/nginx/sites-enabled" ]; then
+                PROXY_HOST_DIR_FOUND=1
                 for f in /etc/nginx/sites-enabled/*; do
                     [ -f "$f" ] && ph_files+=("$f")
                 done
@@ -1326,15 +1877,58 @@ find_proxy_host_refs() {
     fi
 
     if [ "${#ph_files[@]}" -eq 0 ]; then
-        return 1
+        return 0
     fi
 
-    local escaped
-    escaped="$(escape_ere "$fname")"
-    local matches=""
-    matches="$(grep -lE -- "^[[:space:]]*include[[:space:]]+['\"]?([^'\";]*/)?${escaped}['\"]?[[:space:]]*;" "${ph_files[@]}" </dev/null 2>/dev/null || true)"
-    if [ -n "$matches" ]; then
-        printf '%s' "$matches"
+    awk '
+    {
+        line = $0
+        sub(/\r$/, "", line)
+        sub(/^[ \t]+/, "", line)
+        if (line == "" || substr(line, 1, 1) == "#") next
+        if (line !~ /^include[ \t]+/) next
+        sub(/^include[ \t]+/, "", line)
+        semi = index(line, ";")
+        if (semi == 0) next
+        val = substr(line, 1, semi - 1)
+        sub(/[ \t]+$/, "", val)
+        if (length(val) >= 2) {
+            c1 = substr(val, 1, 1)
+            c2 = substr(val, length(val), 1)
+            if ((c1 == "\"" && c2 == "\"") || (c1 == "\x27" && c2 == "\x27")) {
+                val = substr(val, 2, length(val) - 2)
+            }
+        }
+        if (val == "") next
+        n = split(val, parts, "/")
+        base = parts[n]
+        if (base != "" && !seen[base "\t" FILENAME]++) {
+            printf "%s\t%s\n", base, FILENAME
+        }
+    }
+    ' "${ph_files[@]}" </dev/null 2>/dev/null || true
+    return 0
+}
+
+find_proxy_host_refs() {
+    local fname="${1:-}"
+    [ -n "$fname" ] || return 1
+
+    local ref_tmp=""
+    ref_tmp="$(mktemp "${TMPDIR:-/tmp}/setip-refs.XXXXXX" 2>/dev/null)" || return 1
+    collect_proxy_host_ref_map > "$ref_tmp" || true
+
+    local -a matches=()
+    local ref_base ref_path
+    while IFS=$'\t' read -r ref_base ref_path || [ -n "${ref_base:-}" ]; do
+        if [ "$ref_base" = "$fname" ] && [ -n "$ref_path" ]; then
+            matches+=("$ref_path")
+        fi
+    done < "$ref_tmp"
+    rm -f -- "$ref_tmp" 2>/dev/null || true
+
+    if [ "${#matches[@]}" -gt 0 ]; then
+        printf '%s\n' "${matches[@]}"
         return 0
     fi
     return 1
@@ -1360,13 +1954,11 @@ _build_legacy_cron_re() {
 
 detect_legacy_items() {
     local -a items=()
-    if command -v nft >/dev/null 2>&1; then
-        if nft list table inet geoip_region >/dev/null 2>&1; then
-            items+=("nftables 旧表: table inet geoip_region")
-        fi
-        if nft list table inet geoip_all >/dev/null 2>&1; then
-            items+=("nftables 旧表: table inet geoip_all")
-        fi
+    if _nft_table_exists inet geoip_region; then
+        items+=("nftables 旧表: table inet geoip_region")
+    fi
+    if _nft_table_exists inet geoip_all; then
+        items+=("nftables 旧表: table inet geoip_all")
     fi
     if [ -f "${SETIP_SYSTEMD_DIR}/geoip-region.service" ]; then
         items+=("systemd 旧服务: ${SETIP_SYSTEMD_DIR}/geoip-region.service")
@@ -1411,19 +2003,17 @@ detect_legacy_items() {
 
 cleanup_legacy() {
     local cleaned=0
-    if command -v nft >/dev/null 2>&1; then
-        local tbl
-        for tbl in geoip_region geoip_all; do
-            if nft list table inet "$tbl" >/dev/null 2>&1; then
-                nft delete table inet "$tbl" || {
-                    log_err "删除旧 nftables 表失败: table inet ${tbl}"
-                    return 1
-                }
-                log_ok "已删除旧 nftables 表: table inet ${tbl}"
-                cleaned=$((cleaned + 1))
-            fi
-        done
-    fi
+    local tbl
+    for tbl in geoip_region geoip_all; do
+        if _nft_table_exists inet "$tbl"; then
+            nft delete table inet "$tbl" || {
+                log_err "删除旧 nftables 表失败: table inet ${tbl}"
+                return 1
+            }
+            log_ok "已删除旧 nftables 表: table inet ${tbl}"
+            cleaned=$((cleaned + 1))
+        fi
+    done
 
     local svc svc_path
     for svc in geoip-region.service geoip-all.service; do
@@ -1478,7 +2068,7 @@ cleanup_legacy() {
 
     if [ -d "$NPM_OUT_DIR" ]; then
         local -a legacy_confs=()
-        local ng_was_set=0 f base refs
+        local ng_was_set=0 f base
         shopt -q nullglob && ng_was_set=1
         shopt -s nullglob
         for f in "${NPM_OUT_DIR%/}"/[0-9][0-9][0-9][0-9][0-9][0-9].conf "${NPM_OUT_DIR%/}"/allow.conf; do
@@ -1488,29 +2078,131 @@ cleanup_legacy() {
             shopt -u nullglob
         fi
 
-        for f in ${legacy_confs[@]+"${legacy_confs[@]}"}; do
-            base="$(basename "$f")"
-            if refs="$(find_proxy_host_refs "$base")"; then
-                log_warn "跳过删除旧文件 ${base}：仍被 NPM 站点配置引用 (${refs//$'\n'/, })，请先在 NPM 面板修改为简码文件名！"
-            else
-                rm -f -- "$f"
-                log_ok "已清理未被引用的旧版 NPM 规则文件: ${base}"
-                cleaned=$((cleaned + 1))
+        if [ "${#legacy_confs[@]}" -gt 0 ]; then
+            local -A ref_map=()
+            local -A ref_seen=()
+            local ref_tmp=""
+            if ! ref_tmp="$(mktemp "${TMPDIR:-/tmp}/setip-legacy-refs.XXXXXX")"; then
+                log_err "创建站点引用扫描临时文件失败"
+                return 1
             fi
-        done
+            # 在当前 shell 中执行单次扫描，确保 PROXY_HOST_DIR_FOUND 状态完整回传
+            collect_proxy_host_ref_map > "$ref_tmp" || true
+            local ref_base ref_path ref_key
+            while IFS=$'\t' read -r ref_base ref_path || [ -n "${ref_base:-}" ]; do
+                [ -z "${ref_base:-}" ] && continue
+                [ -z "${ref_path:-}" ] && continue
+                ref_key="${ref_base}"$'\t'"${ref_path}"
+                if [ -z "${ref_seen[$ref_key]:-}" ]; then
+                    ref_seen[$ref_key]=1
+                    if [ -n "${ref_map[$ref_base]:-}" ]; then
+                        ref_map[$ref_base]="${ref_map[$ref_base]}, ${ref_path}"
+                    else
+                        ref_map[$ref_base]="$ref_path"
+                    fi
+                fi
+            done < "$ref_tmp"
+            rm -f -- "$ref_tmp"
+
+            if [ "${PROXY_HOST_DIR_FOUND:-1}" -eq 0 ] && [ -z "${SETIP_NPM_PROXY_HOST_DIR:-}" ]; then
+                local -a kept_names=()
+                for f in "${legacy_confs[@]}"; do
+                    kept_names+=("$(basename "$f")")
+                done
+                log_warn "未检测到 NPM/Nginx 站点配置目录，为防误删已保守跳过删除旧版 NPM 规则文件: ${kept_names[*]}（请确认宿主机挂载完整 /data 目录或显式设置 SETIP_NPM_PROXY_HOST_DIR 后再清理）"
+            else
+                local refs
+                for f in "${legacy_confs[@]}"; do
+                    base="$(basename "$f")"
+                    refs="${ref_map[$base]:-}"
+                    if [ -n "$refs" ]; then
+                        log_warn "跳过删除旧文件 ${base}：仍被 NPM 站点配置引用 (${refs})，请先在 NPM 面板修改为简码文件名！"
+                    else
+                        rm -f -- "$f"
+                        log_ok "已清理未被引用的旧版 NPM 规则文件: ${base}"
+                        cleaned=$((cleaned + 1))
+                    fi
+                done
+            fi
+        fi
     fi
 
     if [ "$cleaned" -eq 0 ]; then
         log_info "未发现需要清理的旧版残留"
     else
+        invalidate_session_caches || true
         log_ok "旧版残留清理完成（共处理 ${cleaned} 项）"
     fi
 }
 
-# ==================== 核心下载、生成、回滚与应用逻辑 ====================
+# ==================== 缓存优先 IP 同步、统一引擎入口与元数据解析 ====================
 
-download_ip_lists() {
+_file_mtime_epoch() {
+    local f="${1:-}"
+    [ -e "$f" ] || return 1
+    local mt=""
+    mt="$(stat -c '%Y' "$f" 2>/dev/null || stat -f '%m' "$f" 2>/dev/null || true)"
+    if [[ "$mt" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$mt"
+        return 0
+    fi
+    return 1
+}
+
+_curl_supports_parallel() {
+    local help_out=""
+    help_out="$(curl --help 2>/dev/null || true)"
+    if [[ "$help_out" == *"--parallel"* ]]; then
+        return 0
+    fi
+    help_out="$(curl --help all 2>/dev/null || true)"
+    [[ "$help_out" == *"--parallel"* ]]
+}
+
+_ip_list_url_for_file() {
+    local base_url="${1%/}"
+    local fname="$2"
+    case "$fname" in
+        china.txt) printf '%s/special/china.txt' "$base_url" ;;
+        cn.txt)    printf '%s/country/CN.txt' "$base_url" ;;
+        *)         printf '%s/cncity/%s' "$base_url" "$fname" ;;
+    esac
+}
+
+_warn_if_cache_stale() {
+    local ttl="${IP_CACHE_TTL:-604800}"
+    if ! [[ "$ttl" =~ ^[0-9]+$ ]]; then
+        ttl=604800
+    fi
+    local now_ts="" oldest_ts="" mt="" rf
+    now_ts="$(date +%s 2>/dev/null || printf '0')"
+    if ! [[ "$now_ts" =~ ^[0-9]+$ ]] || [ "$now_ts" -le 0 ]; then
+        return 0
+    fi
+    for rf in "$@"; do
+        if mt="$(_file_mtime_epoch "${CACHE_DIR}/${rf}")"; then
+            if [ -z "$oldest_ts" ] || [ "$mt" -lt "$oldest_ts" ]; then
+                oldest_ts="$mt"
+            fi
+        fi
+    done
+    if [ -n "$oldest_ts" ]; then
+        local age=$((now_ts - oldest_ts))
+        if [ "$age" -gt "$ttl" ]; then
+            local age_days=$((age / 86400))
+            local ttl_days=$((ttl / 86400))
+            log_warn "本地 IP 缓存已超过 ${age_days} 天（TTL ${ttl_days} 天），本次已优先复用旧缓存以保障秒级生效；建议稍后在主菜单选 5 或执行 'setip apply --refresh' 更新 IP 库"
+        fi
+    fi
+}
+
+# 缓存优先同步 IP 名单：sync_ip_lists <src_dir> [prefer_cache|force_refresh]
+sync_ip_lists() {
     local src_dir="$1"
+    local mode="${2:-prefer_cache}"
+    local eff_base_url="${RUNTIME_BASE_URL:-$BASE_URL}"
+    eff_base_url="${eff_base_url%/}"
+
     local -A need_codes=()
     local item code
 
@@ -1521,13 +2213,20 @@ download_ip_lists() {
         done
     fi
 
-    local r codes_str tok resolved mapped
+    local r codes_str target norm_codes tok resolved mapped
     local -a carr=()
     for r in ${RULES[@]+"${RULES[@]}"}; do
-        IFS='|' read -r codes_str _ <<< "$r"
-        IFS=',' read -ra carr <<< "$codes_str"
+        [ -z "$r" ] && continue
+        IFS='|' read -r codes_str target <<< "$r"
+        if is_port_target "$target"; then
+            [ "$ENABLE_FW" = "yes" ] || continue
+        else
+            [ "$ENABLE_NPM" = "yes" ] || continue
+        fi
+        norm_codes="$(normalize_list_input "$codes_str")"
+        IFS=' ' read -ra carr <<< "$norm_codes" || true
         for tok in ${carr[@]+"${carr[@]}"}; do
-            tok="${tok// /}"
+            tok="$(trim_str "$tok")"
             [ -z "$tok" ] && continue
             if resolved="$(resolve_region_token "$tok" 2>/dev/null)"; then
                 mapped="${PROV_SHORT_TO_CODE[$resolved]:-}"
@@ -1538,125 +2237,167 @@ download_ip_lists() {
         done
     done
 
-    local -a curl_args=(-fsSL -Z --parallel-max 8 --retry 2 --connect-timeout 10 --max-time 180)
-    if [ -n "$PROXY" ]; then
-        curl_args+=(-x "$PROXY")
-    fi
-
-    local -a dl_args=(
-        "${BASE_URL}/special/china.txt" -o "${src_dir}/china.txt"
-        "${BASE_URL}/country/CN.txt" -o "${src_dir}/cn.txt"
-    )
+    local -a req_files=("china.txt" "cn.txt")
     local c
     if [ "${#need_codes[@]}" -gt 0 ]; then
-        for c in "${!need_codes[@]}"; do
-            dl_args+=("${BASE_URL}/cncity/${c}.txt" -o "${src_dir}/${c}.txt")
+        local -a sorted_codes=()
+        mapfile -t sorted_codes < <(printf '%s\n' "${!need_codes[@]}" | LC_ALL=C sort)
+        for c in "${sorted_codes[@]}"; do
+            [ -n "$c" ] && req_files+=("${c}.txt")
         done
     fi
 
-    log_info "正在并发下载 IP 名单（数据源: ${BASE_URL}）..."
-    if curl "${curl_args[@]}" "${dl_args[@]}"; then
-        mkdir -p "$CACHE_DIR" || return 1
-        cp -a "${src_dir}"/*.txt "${CACHE_DIR}/" || return 1
-        log_ok "IP 名单下载成功并已更新缓存"
-        return 0
-    else
-        log_warn "IP 名单下载不完整，清理残缺文件并回退使用本地缓存: ${CACHE_DIR}"
-        rm -f -- "${src_dir}"/*.txt
-        if [ -s "${CACHE_DIR}/china.txt" ]; then
-            cp -a "${CACHE_DIR}"/*.txt "${src_dir}/" 2>/dev/null || {
-                log_err "从本地缓存复制 IP 名单失败！"
+    local -a missing_in_cache=()
+    local rf
+    for rf in "${req_files[@]}"; do
+        if [ ! -s "${CACHE_DIR}/${rf}" ]; then
+            missing_in_cache+=("$rf")
+        fi
+    done
+
+    # 缓存优先模式：全部所需文件均非空命中本地缓存时，零网络等待直接复用
+    if [ "$mode" != "force_refresh" ] && [ "${#missing_in_cache[@]}" -eq 0 ]; then
+        for rf in "${req_files[@]}"; do
+            cp -a "${CACHE_DIR}/${rf}" "${src_dir}/${rf}" || {
+                log_err "从本地缓存复制 IP 名单失败: ${rf}"
                 return 1
             }
-            return 0
+        done
+        _warn_if_cache_stale "${req_files[@]}"
+        log_info "已复用本地 IP 缓存（${#req_files[@]} 个名单文件，零网络等待）"
+        return 0
+    fi
+
+    local -a download_files=()
+    if [ "$mode" != "force_refresh" ] && [ "${#missing_in_cache[@]}" -gt 0 ]; then
+        download_files=("${missing_in_cache[@]}")
+        log_info "本地缓存缺少 ${#download_files[@]} 个必需 IP 名单，正在按需补拉（数据源: ${eff_base_url}）..."
+    else
+        download_files=("${req_files[@]}")
+        log_info "正在联网下载 IP 名单（共 ${#download_files[@]} 个，数据源: ${eff_base_url}）..."
+    fi
+
+    local dl_dir="${src_dir}/.dl_staging"
+    rm -rf -- "$dl_dir" 2>/dev/null || true
+    mkdir -p "$dl_dir" || return 1
+
+    local dl_ok=1 url
+    if [ "${#download_files[@]}" -gt 1 ] && _curl_supports_parallel; then
+        local -a curl_args=(-fsSL -Z --parallel-max 8 --retry 2 --connect-timeout 10 --max-time 180)
+        if [ -n "$PROXY" ]; then
+            curl_args+=(-x "$PROXY")
         fi
-        log_err "本地缓存中无可用名单文件，无法继续！"
+        local -a dl_args=()
+        for rf in "${download_files[@]}"; do
+            url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
+            dl_args+=("$url" -o "${dl_dir}/${rf}")
+        done
+        if ! curl "${curl_args[@]}" "${dl_args[@]}"; then
+            dl_ok=0
+        fi
+    else
+        local -a curl_args=(-fsSL --retry 2 --connect-timeout 10 --max-time 60)
+        if [ -n "$PROXY" ]; then
+            curl_args+=(-x "$PROXY")
+        fi
+        for rf in "${download_files[@]}"; do
+            url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
+            if ! curl "${curl_args[@]}" "$url" -o "${dl_dir}/${rf}"; then
+                dl_ok=0
+                break
+            fi
+        done
+    fi
+
+    if [ "$dl_ok" -eq 1 ]; then
+        for rf in "${download_files[@]}"; do
+            if [ ! -s "${dl_dir}/${rf}" ]; then
+                log_warn "下载的 IP 名单文件为空或缺失: ${rf}"
+                dl_ok=0
+                break
+            fi
+        done
+    fi
+
+    if [ "$dl_ok" -eq 1 ]; then
+        mkdir -p "$CACHE_DIR" || {
+            rm -rf -- "$dl_dir"
+            return 1
+        }
+        local tmp_cache=""
+        for rf in "${download_files[@]}"; do
+            tmp_cache="$(mktemp "${CACHE_DIR}/.${rf}.tmp.XXXXXX")" || {
+                rm -rf -- "$dl_dir"
+                return 1
+            }
+            if ! cp -a "${dl_dir}/${rf}" "$tmp_cache" || ! mv -f -- "$tmp_cache" "${CACHE_DIR}/${rf}"; then
+                rm -f -- "$tmp_cache"
+                rm -rf -- "$dl_dir"
+                log_err "原子更新 IP 缓存文件失败: ${rf}"
+                return 1
+            fi
+        done
+        rm -rf -- "$dl_dir"
+
+        for rf in "${req_files[@]}"; do
+            if [ ! -s "${CACHE_DIR}/${rf}" ]; then
+                log_err "本地缓存缺少必需名单文件: ${rf}"
+                return 1
+            fi
+            cp -a "${CACHE_DIR}/${rf}" "${src_dir}/${rf}" || {
+                log_err "从本地缓存复制 IP 名单失败: ${rf}"
+                return 1
+            }
+        done
+        if [ "$mode" != "force_refresh" ]; then
+            _warn_if_cache_stale "${req_files[@]}"
+        fi
+        log_ok "IP 名单下载成功并已原子更新缓存"
+        return 0
+    fi
+
+    rm -rf -- "$dl_dir"
+    rm -f -- "${src_dir}"/*.txt
+    log_warn "IP 名单下载不完整，清理残缺文件并尝试回退使用本地缓存: ${CACHE_DIR}"
+
+    local -a fallback_missing=()
+    for rf in "${req_files[@]}"; do
+        if [ ! -s "${CACHE_DIR}/${rf}" ]; then
+            fallback_missing+=("$rf")
+        fi
+    done
+    if [ "${#fallback_missing[@]}" -gt 0 ]; then
+        log_err "本地缓存缺少必需名单文件，无法回退继续: ${fallback_missing[*]}"
         return 1
     fi
+    for rf in "${req_files[@]}"; do
+        cp -a "${CACHE_DIR}/${rf}" "${src_dir}/${rf}" || {
+            log_err "从本地缓存复制 IP 名单失败: ${rf}"
+            return 1
+        }
+    done
+    _warn_if_cache_stale "${req_files[@]}"
+    log_warn "已完整回退使用本地缓存中的 ${#req_files[@]} 个 IP 名单文件"
+    return 0
 }
 
-run_python_generator() {
-    local src_dir="$1"
-    local gen_npm="$2"
-    local out_nft="$3"
-    local out_pf_nft="$4"
-    local out_meta="$5"
-    local out_pf_dns_state="$6"
-    local pf_only="${7:-0}"
-    local rules_str=""
-    local pf_rules_str=""
-    local detected_ssh_ports=""
-    local eff_ssh_conn="${SSH_CONNECTION:-}"
-    local eff_ssh_client="${SSH_CLIENT:-}"
+# 兼容包装：默认强制联网刷新
+download_ip_lists() {
+    sync_ip_lists "$1" "force_refresh"
+}
 
-    if [ "${#RULES[@]}" -gt 0 ]; then
-        rules_str="$(printf '%s\n' "${RULES[@]}")"
-    fi
-    if [ "${#PF_RULES[@]}" -gt 0 ]; then
-        pf_rules_str="$(printf '%s\n' "${PF_RULES[@]}")"
-    fi
-    detected_ssh_ports="$(detect_ssh_ports 2>/dev/null || true)"
-
-    if [ -z "$eff_ssh_conn" ] && [ -z "$eff_ssh_client" ]; then
-        local detected_ssh_env=""
-        if detected_ssh_env="$(detect_ssh_client_env 2>/dev/null || true)" && [ -n "$detected_ssh_env" ]; then
-            local sline=""
-            local -a ssh_toks=()
-            while IFS= read -r sline || [ -n "$sline" ]; do
-                case "$sline" in
-                    SSH_CONNECTION=*)
-                        eff_ssh_conn="${sline#SSH_CONNECTION=}"
-                        ;;
-                    SSH_CLIENT=*)
-                        eff_ssh_client="${sline#SSH_CLIENT=}"
-                        ;;
-                    *)
-                        ssh_toks=()
-                        read -ra ssh_toks <<< "$sline"
-                        if [ "${#ssh_toks[@]}" -ge 4 ] && [ -z "$eff_ssh_conn" ]; then
-                            eff_ssh_conn="$sline"
-                        elif [ "${#ssh_toks[@]}" -ge 3 ] && [ -z "$eff_ssh_client" ]; then
-                            eff_ssh_client="$sline"
-                        fi
-                        ;;
-                esac
-            done <<< "$detected_ssh_env"
-        fi
-    fi
-
-    RULES_STR="$rules_str" \
-    PF_RULES_STR="$pf_rules_str" \
-    SRC_DIR="$src_dir" \
-    GEN_NPM="$gen_npm" \
-    OUT_NFT="$out_nft" \
-    OUT_PF_NFT="$out_pf_nft" \
-    OUT_META="$out_meta" \
-    OUT_PF_DNS_STATE="$out_pf_dns_state" \
-    PF_DNS_CACHE_FILE="$PF_DNS_STATE" \
-    EXTRA_ALLOW="$EXTRA_ALLOW" \
-    LOCAL_ALLOW="$LOCAL_ALLOW" \
-    IPV6_MODE="$IPV6_MODE" \
-    ENABLE_NPM="$ENABLE_NPM" \
-    NPM_ALL_PROVINCES="$NPM_ALL_PROVINCES" \
-    ENABLE_FW="$ENABLE_FW" \
-    ENABLE_PF="$ENABLE_PF" \
-    NFT_TABLE="$NFT_TABLE" \
-    PF_NFT_TABLE="$PF_NFT_TABLE" \
-    PF_CONNMARK="${PF_CONNMARK:-0x5e710000}" \
-    PF_CONNMARK_MASK="${PF_CONNMARK_MASK:-0xffff0000}" \
-    SETIP_FORCE="${SETIP_FORCE:-0}" \
-    SSH_CONNECTION="$eff_ssh_conn" \
-    SSH_CLIENT="$eff_ssh_client" \
-    DETECTED_SSH_PORTS="$detected_ssh_ports" \
-    PF_ONLY="$pf_only" \
-    SETIP_MOCK_DNS_MAP="${SETIP_MOCK_DNS_MAP:-}" \
-    python3 - <<'PY'
+# 唯一嵌入式 Python 引擎入口（@@EMBED_ENGINE_PY@@ 仅允许出现一次）
+run_engine_mode() {
+    local mode="${1:-generate}"
+    SETIP_ENGINE_MODE="$mode" python3 - <<'PY'
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import socket
 import sys
+import threading
 from pathlib import Path
 
 PROVINCES = [
@@ -1753,6 +2494,23 @@ LOCAL_V6_NETS = [
     ipaddress.ip_network("fc00::/7"),
 ]
 
+META_TSV_FIELDS = (
+    "fw_rule_count",
+    "npm_rule_count",
+    "npm_file_count",
+    "pf_rule_count",
+    "pf_domain_count",
+    "pf_dns_changed",
+    "ssh_port_covered",
+    "ssh_risk",
+    "ssh_client_ip",
+    "ssh_server_port",
+    "ssh_client_unknown",
+    "ssh_policy_hash",
+)
+
+_FILE_NETS_CACHE = {}
+
 
 def validate_nft_table_name(name: str, env_key: str) -> str:
     val = name.strip()
@@ -1808,6 +2566,35 @@ def normalize_region(tok: str) -> str:
     raise SystemExit(f"未知的地区代码: {tok}")
 
 
+def load_file_nets(p: Path, warn_invalid: bool = True):
+    stat_res = p.stat()
+    cache_key = (str(p.resolve()), stat_res.st_mtime_ns)
+    cached = _FILE_NETS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    region_nets = []
+    with open(p, encoding="utf-8-sig") as f:
+        for lineno, line in enumerate(f, start=1):
+            v = line.split("#", 1)[0].strip()
+            if not v:
+                continue
+            try:
+                n = ipaddress.ip_network(v, strict=False)
+            except ValueError:
+                if warn_invalid:
+                    print(
+                        f"[WARN] 名单文件 {p.name} 第 {lineno} 行存在无效网段，已跳过: {v}",
+                        file=sys.stderr,
+                    )
+                continue
+            if n.version == 4:
+                region_nets.append(n)
+    result = tuple(region_nets)
+    _FILE_NETS_CACHE[cache_key] = result
+    return result
+
+
 def load_and_collapse(src: Path, shorts):
     nets = []
     for s in shorts:
@@ -1815,22 +2602,7 @@ def load_and_collapse(src: Path, shorts):
         p = src / f"{file_key}.txt"
         if not p.exists():
             raise SystemExit(f"缺少名单文件：{p}")
-        region_nets = []
-        with open(p, encoding="utf-8-sig") as f:
-            for lineno, line in enumerate(f, start=1):
-                v = line.split("#", 1)[0].strip()
-                if not v:
-                    continue
-                try:
-                    n = ipaddress.ip_network(v, strict=False)
-                except ValueError:
-                    print(
-                        f"[WARN] 名单文件 {p.name} 第 {lineno} 行存在无效网段，已跳过: {v}",
-                        file=sys.stderr,
-                    )
-                    continue
-                if n.version == 4:
-                    region_nets.append(n)
+        region_nets = load_file_nets(p, warn_invalid=True)
         if len(region_nets) < 5:
             raise SystemExit(
                 f"地区 {s} ({p.name}) 有效 IPv4 网段数异常（仅 {len(region_nets)} 条，小于安全阈值 5），中止更新"
@@ -1860,6 +2632,63 @@ def parse_extra_allow(extra_str: str):
             raise SystemExit(f"EXTRA_ALLOW 仅支持 IPv4 地址/CIDR，不支持 IPv6: {tok}")
         extra_v4.append(net)
     return list(ipaddress.collapse_addresses(extra_v4))
+
+
+def parse_rules_entries(rules_str: str):
+    parsed_fw_entries = []
+    parsed_npm_entries = []
+    used_ports = {}
+    used_npm_groups = {}
+
+    for idx, line in enumerate(rules_str.splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise SystemExit(
+                f"规则格式错误（应为 '地区|端口或文件名'）：{line}"
+            )
+
+        raw_codes = [c for c in LIST_SPLIT_RE.split(parts[0]) if c]
+        shorts = []
+        for rc in raw_codes:
+            s = normalize_region(rc)
+            if s not in shorts:
+                shorts.append(s)
+        if not shorts:
+            raise SystemExit(f"规则缺少有效地区：{line}")
+
+        target = parts[1]
+        tokens = [t for t in LIST_SPLIT_RE.split(target) if t]
+
+        if tokens and all(ASCII_DIGITS_RE.fullmatch(t) for t in tokens):
+            norm_ports = []
+            for t in tokens:
+                p = parse_port(t, "防火墙端口")
+                if p in used_ports:
+                    raise SystemExit(f"端口冲突：端口 {p} 被重复配置！")
+                used_ports[p] = line
+                norm_ports.append(p)
+            parsed_fw_entries.append((idx, norm_ports, shorts))
+        else:
+            if not NPM_GROUP_RE.fullmatch(target):
+                raise SystemExit(
+                    f"无效的 NPM 组名 '{target}'（仅支持字母、数字、下划线、横杠）"
+                )
+            target_key = target.lower()
+            if target_key in RESERVED_NPM_NAMES:
+                raise SystemExit(
+                    f"NPM 组名 '{target}' 为内置保留名称（china/cn/allow/省简码/6位代码），禁止覆盖！"
+                )
+            if target_key in used_npm_groups:
+                raise SystemExit(
+                    f"NPM 组名冲突：'{target}' 被重复配置（不区分大小写）！"
+                )
+            used_npm_groups[target_key] = line
+            parsed_npm_entries.append((target, shorts))
+
+    return parsed_fw_entries, parsed_npm_entries
 
 
 def write_nginx_conf(gen_npm: Path, name: str, nets, extra_v4, desc: str = ""):
@@ -1931,17 +2760,17 @@ def write_geoip_nft(
             if ipv6_drop:
                 f.write("        ip6 saddr { ::1/128, fe80::/10, fc00::/7 } accept\n")
         if extra_v4:
-            f.write("        ip saddr @extra accept\n")
+            f.write("        ip saddr @extra counter accept\n")
         for proto in ("tcp", "udp"):
             for set_name, nets, ports, _ in fw_rules:
                 if not nets:
                     continue
                 f.write(
-                    f"        {proto} dport {port_expr(ports)} ip saddr != @{set_name} drop\n"
+                    f"        {proto} dport {port_expr(ports)} ip saddr != @{set_name} counter drop\n"
                 )
             if ipv6_drop and all_ports:
                 f.write(
-                    f"        meta nfproto ipv6 {proto} dport {port_expr(all_ports)} drop\n"
+                    f"        meta nfproto ipv6 {proto} dport {port_expr(all_ports)} counter drop\n"
                 )
         f.write("    }\n")
         f.write("}\n")
@@ -2001,6 +2830,10 @@ def validate_ipv4_str(ip_str: str, context: str) -> str:
         raise SystemExit(
             f"{context} 不允许使用回环地址 127.0.0.0/8 ({addr})：内核 route_localnet=0 时 DNAT 会被静默丢弃"
         )
+    if addr.is_unspecified:
+        raise SystemExit(
+            f"{context} 不允许使用未指定地址 0.0.0.0 ({addr})：无法作为有效的端口转发目标"
+        )
     return str(addr)
 
 
@@ -2023,6 +2856,10 @@ def resolve_pf_host(host: str, mock_dns_map, cached_dns_map, run_dns_cache=None)
         if addr.is_loopback:
             raise SystemExit(
                 f"端口转发目标不允许使用回环地址 127.0.0.0/8 ({addr})：内核 route_localnet=0 时 DNAT 会被静默丢弃"
+            )
+        if addr.is_unspecified:
+            raise SystemExit(
+                f"端口转发目标不允许使用未指定地址 0.0.0.0 ({addr})：无法作为有效的端口转发目标"
             )
         return str(addr), False, str(addr)
 
@@ -2155,7 +2992,7 @@ def write_pf_nft(
                 f.write(
                     f"        fib daddr type local {p} dport {r['lport']} "
                     f"ct mark set ct mark | {pf_connmark} "
-                    f"dnat to {r['resolved_ip']}:{r['tport']}\n"
+                    f"counter dnat to {r['resolved_ip']}:{r['tport']}\n"
                 )
         f.write("    }\n")
         f.write("    chain postrouting {\n")
@@ -2163,7 +3000,7 @@ def write_pf_nft(
         for resolved_ip, p, tport in unique_targets:
             f.write(
                 f"        ct mark & {pf_connmark_mask} == {pf_connmark} "
-                f"ip daddr {resolved_ip} {p} dport {tport} masquerade\n"
+                f"ip daddr {resolved_ip} {p} dport {tport} counter masquerade\n"
             )
         f.write("    }\n")
         f.write("}\n")
@@ -2270,8 +3107,437 @@ def analyze_ssh_lockout(
     return ssh_port_covered, ssh_risk, ssh_client_ip, ssh_server_port
 
 
-def main():
+def compute_ssh_policy_hash(
+    fw_enabled: bool,
+    fw_rules,
+    detected_ports,
+    extra_v4,
+    local_allow: bool,
+    ipv6_drop: bool,
+) -> str:
+    if not fw_enabled or not fw_rules or not detected_ports:
+        return ""
+
+    covered_rules = []
+    for _, nets, ports, _ in fw_rules:
+        ssh_ports_in_rule = sorted(
+            (p for p in set(ports) if p in detected_ports),
+            key=int,
+        )
+        if ssh_ports_in_rule:
+            collapsed_cidrs = [str(n) for n in ipaddress.collapse_addresses(nets)]
+            covered_rules.append(
+                {
+                    "ports": ssh_ports_in_rule,
+                    "cidrs": collapsed_cidrs,
+                }
+            )
+
+    if not covered_rules:
+        return ""
+
+    covered_rules.sort(
+        key=lambda item: ([int(p) for p in item["ports"]], item["cidrs"])
+    )
+    payload = {
+        "fw_enabled": bool(fw_enabled),
+        "local_allow": bool(local_allow),
+        "ipv6_drop": bool(ipv6_drop),
+        "extra_v4": sorted(str(n) for n in extra_v4),
+        "rules": covered_rules,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def write_meta_tsv(out_meta_tsv: Path, meta: dict):
+    out_meta_tsv.parent.mkdir(parents=True, exist_ok=True)
+    cols = []
+    for key in META_TSV_FIELDS:
+        val = meta.get(key, "")
+        text = "" if val is None else str(val)
+        text = text.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+        cols.append(text)
+    with open(out_meta_tsv, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\t".join(cols) + "\n")
+
+
+def parse_ip_unwrap(raw_ip: str):
+    addr = ipaddress.ip_address(raw_ip.strip())
+    mapped_from = ""
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        mapped_from = str(addr)
+        addr = addr.ipv4_mapped
+    return addr, mapped_from
+
+
+def is_local_ip(addr) -> bool:
+    if addr.version == 4:
+        return any(addr in n for n in LOCAL_V4_NETS)
+    return any(addr in n for n in LOCAL_V6_NETS)
+
+
+def check_ip_in_shorts(addr, src: Path, shorts):
+    if addr.version != 4:
+        return False, [], []
+    matched_shorts = []
+    missing_files = []
+    for s in shorts:
+        file_key = SHORT_TO_CODE[s]
+        p = src / f"{file_key}.txt"
+        if not p.is_file():
+            missing_files.append(f"{file_key}.txt")
+            continue
+        nets = load_file_nets(p, warn_invalid=False)
+        if any(addr in n for n in nets):
+            matched_shorts.append(s)
+    return bool(matched_shorts), matched_shorts, missing_files
+
+
+def run_lookup_ip_province_mode():
+    raw_ip = os.environ.get("TEST_IP", "").strip()
+    if not raw_ip:
+        return
+    try:
+        addr, _ = parse_ip_unwrap(raw_ip)
+    except ValueError:
+        return
+
+    if is_local_ip(addr):
+        print("内网")
+        return
+
+    if addr.version == 6:
+        print("IPv6")
+        return
+
+    src_str = os.environ.get("SRC_DIR", "").strip()
+    if not src_str:
+        return
+    src = Path(src_str)
+    if not src.is_dir():
+        return
+
+    found_any_file = False
+    for code, name, short in PROVINCES:
+        p = src / f"{code}.txt"
+        if not p.is_file():
+            continue
+        found_any_file = True
+        try:
+            nets = load_file_nets(p, warn_invalid=False)
+        except OSError:
+            continue
+        if any(addr in n for n in nets):
+            print(f"{name}({short})")
+            return
+
+    p_china = src / "china.txt"
+    if p_china.is_file():
+        found_any_file = True
+        try:
+            if any(addr in n for n in load_file_nets(p_china, warn_invalid=False)):
+                print("中国大陆")
+                return
+        except OSError:
+            pass
+
+    p_cn = src / "cn.txt"
+    if p_cn.is_file():
+        found_any_file = True
+        try:
+            if any(addr in n for n in load_file_nets(p_cn, warn_invalid=False)):
+                print("中国含港澳台")
+                return
+        except OSError:
+            pass
+
+    if found_any_file:
+        print("海外")
+
+
+def run_test_ip_mode():
+    raw_ip = os.environ.get("TEST_IP", "").strip()
+    if not raw_ip:
+        raise SystemExit("请提供要测试的 IP 地址 (TEST_IP)")
+    try:
+        addr, mapped_from = parse_ip_unwrap(raw_ip)
+    except ValueError:
+        raise SystemExit(f"无效的 IP 地址: {raw_ip}")
+
+    raw_port = os.environ.get("TEST_PORT", "").strip()
+    test_port = parse_port(raw_port, "测试端口") if raw_port else ""
+
+    src_str = os.environ.get("SRC_DIR", "").strip()
+    src = Path(src_str) if src_str else Path(".")
+    fw_enabled = os.environ.get("ENABLE_FW", "yes").strip().lower() == "yes"
+    npm_enabled = os.environ.get("ENABLE_NPM", "no").strip().lower() == "yes"
+    npm_all_provinces = (
+        os.environ.get("NPM_ALL_PROVINCES", "yes").strip().lower() == "yes"
+    )
+    local_allow = os.environ.get("LOCAL_ALLOW", "yes").strip().lower() == "yes"
+    ipv6_drop = os.environ.get("IPV6_MODE", "drop").strip().lower() == "drop"
+
+    extra_v4 = parse_extra_allow(os.environ.get("EXTRA_ALLOW", ""))
+    parsed_fw_entries, parsed_npm_entries = parse_rules_entries(
+        os.environ.get("RULES_STR", "")
+    )
+    detected_ssh_ports = get_detected_ssh_ports()
+
+    in_local = is_local_ip(addr)
+    in_extra = (addr.version == 4) and any(addr in n for n in extra_v4)
+
+    matched_provinces = []
+    in_china = False
+    in_cn = False
+    scanned_files = 0
+
+    if addr.version == 4 and src.is_dir():
+        for code, name, short in PROVINCES:
+            p = src / f"{code}.txt"
+            if not p.is_file():
+                continue
+            scanned_files += 1
+            nets = load_file_nets(p, warn_invalid=False)
+            if any(addr in n for n in nets):
+                matched_provinces.append((name, short))
+        p_china = src / "china.txt"
+        if p_china.is_file():
+            scanned_files += 1
+            in_china = any(
+                addr in n for n in load_file_nets(p_china, warn_invalid=False)
+            )
+        p_cn = src / "cn.txt"
+        if p_cn.is_file():
+            scanned_files += 1
+            in_cn = any(addr in n for n in load_file_nets(p_cn, warn_invalid=False))
+
+    if in_local:
+        geo_label = "内网/本地地址"
+    elif addr.version == 6:
+        geo_label = "公网 IPv6（GeoIP 名单仅含 IPv4）"
+    else:
+        geo_parts = []
+        if matched_provinces:
+            geo_parts.append(
+                " / ".join(f"{name}({short})" for name, short in matched_provinces)
+            )
+        if in_china:
+            geo_parts.append("中国大陆(china)")
+        elif in_cn:
+            geo_parts.append("中国含港澳台(cn)")
+        if geo_parts:
+            geo_label = "，".join(geo_parts)
+        elif scanned_files > 0:
+            geo_label = "海外"
+        else:
+            geo_label = "未知（未在本地缓存目录找到 IP 名单文件）"
+
+    port_to_rule = {}
+    for _, norm_ports, shorts in parsed_fw_entries:
+        for p in norm_ports:
+            port_to_rule[p] = shorts
+
+    def eval_fw_port(port: str):
+        if not fw_enabled:
+            return "ALLOW", "防火墙已关闭 (ENABLE_FW=no)"
+        shorts = port_to_rule.get(port)
+        if shorts is None:
+            return "ALLOW", "端口未配置防火墙地区限制（默认放行）"
+        if local_allow and in_local:
+            return "ALLOW", "命中内网放行规则 (LOCAL_ALLOW=yes)"
+        if addr.version == 6:
+            if ipv6_drop:
+                return "DROP", "IPv6 拦截策略生效 (IPV6_MODE=drop)"
+            return "ALLOW", "IPv6 未拦截 (IPV6_MODE=ignore)"
+        if in_extra:
+            return "ALLOW", "命中额外白名单 (EXTRA_ALLOW)"
+        region_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
+        matched, matched_shorts, missing_files = check_ip_in_shorts(addr, src, shorts)
+        if matched:
+            hit_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in matched_shorts)
+            return "ALLOW", f"命中允许地区 {hit_desc}（规则: {region_desc}）"
+        if missing_files:
+            return (
+                "DROP",
+                f"未命中允许地区 {region_desc}（缺少名单文件: {', '.join(missing_files)}）",
+            )
+        return "DROP", f"不在允许地区 {region_desc} 内"
+
+    def eval_npm_group(shorts):
+        if addr.version == 6:
+            return "DROP", "NPM GeoIP 规则仅放行 IPv4，匹配 deny all"
+        if in_extra:
+            return "ALLOW", "命中额外白名单 (EXTRA_ALLOW)"
+        region_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
+        matched, matched_shorts, missing_files = check_ip_in_shorts(addr, src, shorts)
+        if matched:
+            hit_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in matched_shorts)
+            return "ALLOW", f"命中 {hit_desc}（规则: {region_desc}）"
+        if missing_files:
+            return (
+                "DROP",
+                f"未命中 {region_desc}（缺少名单文件: {', '.join(missing_files)}）",
+            )
+        return "DROP", f"未命中 {region_desc}，匹配 deny all"
+
+    ip_display = f"{addr} (由 {mapped_from} 解包)" if mapped_from else str(addr)
+    print(f"测试 IP    : {ip_display}")
+    print(f"归属地区   : {geo_label}")
+    print(
+        f"内网/本地  : {'是' if in_local else '否'} (LOCAL_ALLOW={'yes' if local_allow else 'no'})"
+    )
+    print(f"额外白名单 : {'命中' if in_extra else '未命中'}")
+
+    print("\n[防火墙端口判定]")
+    if test_port:
+        verdict, reason = eval_fw_port(test_port)
+        ssh_tag = " [SSH]" if test_port in detected_ssh_ports else ""
+        print(f"  端口 {test_port}{ssh_tag}: {verdict} — {reason}")
+    else:
+        if not fw_enabled:
+            print("  防火墙已关闭 (ENABLE_FW=no)，所有端口默认 ALLOW")
+        elif not parsed_fw_entries:
+            print("  未配置防火墙端口规则，所有端口默认 ALLOW")
+        else:
+            for _, norm_ports, _ in parsed_fw_entries:
+                for p in norm_ports:
+                    verdict, reason = eval_fw_port(p)
+                    ssh_tag = " [SSH]" if p in detected_ssh_ports else ""
+                    print(f"  端口 {p}{ssh_tag}: {verdict} — {reason}")
+            print("  其余未配置端口: ALLOW — 默认放行 (policy accept)")
+
+    print("\n[NPM 地区规则判定]")
+    if not npm_enabled:
+        if parsed_npm_entries:
+            print(
+                f"  NPM 规则未启用 (ENABLE_NPM=no，已配置 {len(parsed_npm_entries)} 个自定义组)"
+            )
+        else:
+            print("  NPM 规则未启用 (ENABLE_NPM=no)")
+    else:
+        for builtin_name, builtin_shorts in (("china", ["china"]), ("cn", ["cn"])):
+            verdict, reason = eval_npm_group(builtin_shorts)
+            print(f"  {builtin_name}.conf: {verdict} — {reason}")
+        for conf_name, shorts in parsed_npm_entries:
+            verdict, reason = eval_npm_group(shorts)
+            print(f"  {conf_name}.conf: {verdict} — {reason}")
+        if npm_all_provinces:
+            if addr.version == 6:
+                print("  单省规则 (34省): 全部 DROP — NPM GeoIP 规则仅放行 IPv4")
+            elif in_extra:
+                print(
+                    "  单省规则 (34省): 全部 ALLOW — 命中额外白名单 (EXTRA_ALLOW)"
+                )
+            elif matched_provinces:
+                hits = ", ".join(
+                    f"{short}.conf({name})" for name, short in matched_provinces
+                )
+                print(f"  单省规则 (34省): {hits} 为 ALLOW，其余单省为 DROP")
+            else:
+                print("  单省规则 (34省): 全部 DROP — 未命中任何省级名单")
+
+
+def _probe_err(msg: str):
+    clean = str(msg).replace("\r", " ").replace("\n", " ").strip()
+    print(f"ERR|{clean}", flush=True)
+    raise SystemExit(1)
+
+
+def run_probe_dns_mode():
+    host = os.environ.get("PROBE_HOST", "").strip()
+    if not host or any(c.isspace() for c in host):
+        _probe_err(f"无效的目标主机: {host!r}")
+
+    timeout_raw = os.environ.get("PROBE_TIMEOUT", "3").strip()
+    try:
+        timeout = float(timeout_raw) if timeout_raw else 3.0
+        if timeout <= 0:
+            timeout = 3.0
+    except ValueError:
+        timeout = 3.0
+
+    # Direct IP literal check
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+
+    if addr is not None:
+        if addr.version != 4:
+            _probe_err(
+                f"仅支持 IPv4 地址或可解析为 IPv4 的域名，不支持 IPv6: {host}"
+            )
+        if addr.is_loopback:
+            _probe_err(
+                f"不允许使用回环地址 127.0.0.0/8 ({addr})：内核 route_localnet=0 时 DNAT 会被静默丢弃"
+            )
+        if addr.is_unspecified:
+            _probe_err(
+                f"不允许使用未指定地址 0.0.0.0 ({addr})：无法作为有效的端口转发目标"
+            )
+        print(f"OK|{addr}|1", flush=True)
+        return
+
+    norm = normalize_domain(host)
+    if not norm:
+        _probe_err(f"无效的目标域名: {host!r}")
+
+    try:
+        mock_dns_map = load_mock_dns_map()
+    except SystemExit as exc:
+        _probe_err(exc)
+
+    if norm in mock_dns_map:
+        try:
+            resolved = validate_ipv4_str(mock_dns_map[norm], f"Mock DNS ({host})")
+        except SystemExit as exc:
+            _probe_err(exc)
+        print(f"OK|{resolved}|1", flush=True)
+        return
+
+    result_box = {"ips": None, "err": None}
+
+    def _resolve():
+        try:
+            infos = socket.getaddrinfo(norm, None, socket.AF_INET)
+            result_box["ips"] = sorted(
+                {info[4][0] for info in infos if info and info[4]}
+            )
+        except BaseException as exc:
+            result_box["err"] = exc
+
+    old_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(timeout)
+    try:
+        worker = threading.Thread(target=_resolve, daemon=True)
+        worker.start()
+        worker.join(timeout=timeout)
+    finally:
+        socket.setdefaulttimeout(old_timeout)
+
+    if worker.is_alive():
+        _probe_err(f"域名 {host} DNS 解析超时（>{timeout:g}s）")
+    if result_box["err"] is not None:
+        _probe_err(f"域名 {host} DNS 解析失败: {result_box['err']}")
+
+    ips = result_box["ips"] or []
+    if not ips:
+        _probe_err(f"域名 {host} 未返回任何 IPv4 A 记录")
+
+    try:
+        resolved = validate_ipv4_str(ips[0], f"域名 {host}")
+    except SystemExit as exc:
+        _probe_err(exc)
+
+    print(f"OK|{resolved}|{len(ips)}", flush=True)
+
+
+def run_generate_mode():
     pf_only = os.environ.get("PF_ONLY", "0").strip() == "1"
+    validate_rules_syntax = (
+        os.environ.get("VALIDATE_RULES_SYNTAX", "0").strip() == "1"
+    )
     force = os.environ.get("SETIP_FORCE", "0").strip() == "1"
     fw_enabled = os.environ.get("ENABLE_FW", "yes").strip().lower() == "yes"
     npm_enabled = os.environ.get("ENABLE_NPM", "no").strip().lower() == "yes"
@@ -2300,6 +3566,7 @@ def main():
     )
 
     out_meta_str = os.environ.get("OUT_META", "").strip()
+    out_meta_tsv_str = os.environ.get("OUT_META_TSV", "").strip()
     out_nft_str = os.environ.get("OUT_NFT", "").strip()
     out_pf_nft_str = os.environ.get("OUT_PF_NFT", "").strip()
     out_pf_dns_state_str = os.environ.get("OUT_PF_DNS_STATE", "").strip()
@@ -2313,70 +3580,28 @@ def main():
     ssh_risk = "none"
     ssh_client_ip = ""
     ssh_server_port = ""
+    ssh_policy_hash = ""
 
-    # 1. GeoIP Firewall + NPM Generation (skipped in PF_ONLY mode)
+    # 1. GeoIP Firewall + NPM Generation (skipped in PF_ONLY mode; optional syntax check)
     if not pf_only:
         src = Path(os.environ.get("SRC_DIR", ""))
         gen_npm_str = os.environ.get("GEN_NPM", "").strip()
         gen_npm = Path(gen_npm_str) if gen_npm_str else Path(".")
 
         extra_v4 = parse_extra_allow(os.environ.get("EXTRA_ALLOW", ""))
-        used_ports = {}
-        used_npm_groups = {}
+        parsed_fw_entries, parsed_npm_entries = parse_rules_entries(
+            os.environ.get("RULES_STR", "")
+        )
 
-        for idx, line in enumerate(
-            os.environ.get("RULES_STR", "").splitlines(), start=1
-        ):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = [p.strip() for p in line.split("|")]
-            if len(parts) != 2 or not parts[0] or not parts[1]:
-                raise SystemExit(
-                    f"规则格式错误（应为 '地区|端口或文件名'）：{line}"
-                )
+        for idx, norm_ports, shorts in parsed_fw_entries:
+            if fw_enabled:
+                nets = load_and_collapse(src, shorts)
+                fw_rules.append((f"fw_{idx}", nets, norm_ports, shorts))
 
-            raw_codes = [c for c in LIST_SPLIT_RE.split(parts[0]) if c]
-            shorts = []
-            for rc in raw_codes:
-                s = normalize_region(rc)
-                if s not in shorts:
-                    shorts.append(s)
-            if not shorts:
-                raise SystemExit(f"规则缺少有效地区：{line}")
-
-            target = parts[1]
-            tokens = [t for t in LIST_SPLIT_RE.split(target) if t]
-
-            if tokens and all(ASCII_DIGITS_RE.fullmatch(t) for t in tokens):
-                norm_ports = []
-                for t in tokens:
-                    p = parse_port(t, "防火墙端口")
-                    if p in used_ports:
-                        raise SystemExit(f"端口冲突：端口 {p} 被重复配置！")
-                    used_ports[p] = line
-                    norm_ports.append(p)
-                if fw_enabled:
-                    nets = load_and_collapse(src, shorts)
-                    fw_rules.append((f"fw_{idx}", nets, norm_ports, shorts))
-            else:
-                if not NPM_GROUP_RE.fullmatch(target):
-                    raise SystemExit(
-                        f"无效的 NPM 组名 '{target}'（仅支持字母、数字、下划线、横杠）"
-                    )
-                target_key = target.lower()
-                if target_key in RESERVED_NPM_NAMES:
-                    raise SystemExit(
-                        f"NPM 组名 '{target}' 为内置保留名称（china/cn/allow/省简码/6位代码），禁止覆盖！"
-                    )
-                if target_key in used_npm_groups:
-                    raise SystemExit(
-                        f"NPM 组名冲突：'{target}' 被重复配置（不区分大小写）！"
-                    )
-                used_npm_groups[target_key] = line
-                if npm_enabled:
-                    nets = load_and_collapse(src, shorts)
-                    npm_rules.append((target, nets, shorts))
+        for target, shorts in parsed_npm_entries:
+            if npm_enabled:
+                nets = load_and_collapse(src, shorts)
+                npm_rules.append((target, nets, shorts))
 
         # Generate NPM .conf files
         if npm_enabled:
@@ -2394,10 +3619,14 @@ def main():
             record_npm("cn", load_and_collapse(src, ["cn"]), "[中国含港澳台]")
             if npm_all_provinces:
                 for code, name, short in PROVINCES:
-                    if (src / f"{code}.txt").exists():
-                        record_npm(
-                            short, load_and_collapse(src, [short]), f"[{name}]"
+                    prov_file = src / f"{code}.txt"
+                    if not prov_file.exists():
+                        raise SystemExit(
+                            f"NPM_ALL_PROVINCES=yes 模式下缺少省份名单文件：{prov_file}（{name}/{short}），中止生成以防止误删已有规则"
                         )
+                    record_npm(
+                        short, load_and_collapse(src, [short]), f"[{name}]"
+                    )
             for conf_name, nets, shorts in npm_rules:
                 label = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
                 record_npm(conf_name, nets, f"[组合: {label}]")
@@ -2415,7 +3644,7 @@ def main():
                 all_fw_ports,
             )
 
-        # SSH lockout risk analysis
+        # SSH lockout risk analysis & policy hash
         (
             ssh_port_covered,
             ssh_risk,
@@ -2429,6 +3658,19 @@ def main():
             local_allow,
             ipv6_drop,
         )
+        if ssh_port_covered:
+            detected_ssh_ports = get_detected_ssh_ports(ssh_server_port)
+            ssh_policy_hash = compute_ssh_policy_hash(
+                fw_enabled,
+                fw_rules,
+                detected_ssh_ports,
+                extra_v4,
+                local_allow,
+                ipv6_drop,
+            )
+    elif validate_rules_syntax:
+        parse_extra_allow(os.environ.get("EXTRA_ALLOW", ""))
+        parse_rules_entries(os.environ.get("RULES_STR", ""))
 
     # 2. Port Forwarding (always runs when ENABLE_PF == "yes")
     cached_dns_map = load_json_dict(pf_dns_cache_file)
@@ -2465,7 +3707,7 @@ def main():
             json.dump(pf_dns_map, f, ensure_ascii=False, indent=2, sort_keys=True)
             f.write("\n")
 
-    # 3. Metadata JSON
+    # 3. Metadata JSON & optional TSV
     meta = {
         "fw_rule_count": len(fw_rules),
         "npm_rule_count": len(npm_rules),
@@ -2479,12 +3721,15 @@ def main():
         "ssh_client_ip": ssh_client_ip,
         "ssh_server_port": ssh_server_port,
         "ssh_client_unknown": bool(ssh_port_covered and not ssh_client_ip),
+        "ssh_policy_hash": ssh_policy_hash,
     }
     if out_meta_str:
         out_meta_path = Path(out_meta_str)
         out_meta_path.parent.mkdir(parents=True, exist_ok=True)
         with open(out_meta_path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(meta, f, ensure_ascii=False)
+    if out_meta_tsv_str:
+        write_meta_tsv(Path(out_meta_tsv_str), meta)
 
     if pf_only:
         if pf_dns_changed:
@@ -2498,9 +3743,222 @@ def main():
         )
 
 
+def main():
+    mode = (
+        os.environ.get("SETIP_ENGINE_MODE", "generate").strip().lower()
+        or "generate"
+    )
+    if mode == "generate":
+        run_generate_mode()
+    elif mode == "test_ip":
+        run_test_ip_mode()
+    elif mode == "lookup_ip_province":
+        run_lookup_ip_province_mode()
+    elif mode == "probe_dns":
+        run_probe_dns_mode()
+    else:
+        raise SystemExit(f"未知的 SETIP_ENGINE_MODE: {mode}")
+
+
 if __name__ == "__main__":
     main()
 PY
+}
+
+probe_pf_host_dns() {
+    local host="${1:-}"
+    local timeout="${2:-3}"
+    host="$(trim_str "$host")"
+    if [ -z "$host" ]; then
+        printf 'ERR|目标主机不能为空\n'
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf 'ERR|未安装 python3\n'
+        return 1
+    fi
+    PROBE_HOST="$host" \
+    PROBE_TIMEOUT="$timeout" \
+    SETIP_MOCK_DNS_MAP="${SETIP_MOCK_DNS_MAP:-}" \
+    run_engine_mode "probe_dns"
+}
+
+lookup_ip_province() {
+    local ip="${1:-}"
+    ip="$(trim_str "$ip")"
+    [ -n "$ip" ] || return 0
+    [ -d "${CACHE_DIR:-}" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    TEST_IP="$ip" \
+    SRC_DIR="$CACHE_DIR" \
+    run_engine_mode "lookup_ip_province" 2>/dev/null || true
+}
+
+run_python_generator() {
+    local src_dir="$1"
+    local gen_npm="$2"
+    local out_nft="$3"
+    local out_pf_nft="$4"
+    local out_meta="$5"
+    local out_pf_dns_state="$6"
+    local pf_only="${7:-0}"
+    local out_meta_tsv="${8:-}"
+    local rules_str=""
+    local pf_rules_str=""
+    local detected_ssh_ports=""
+    local eff_ssh_conn="${SSH_CONNECTION:-}"
+    local eff_ssh_client="${SSH_CLIENT:-}"
+
+    if [ "${#RULES[@]}" -gt 0 ]; then
+        rules_str="$(printf '%s\n' "${RULES[@]}")"
+    fi
+    if [ "${#PF_RULES[@]}" -gt 0 ]; then
+        pf_rules_str="$(printf '%s\n' "${PF_RULES[@]}")"
+    fi
+    detected_ssh_ports="$(detect_ssh_ports 2>/dev/null || true)"
+
+    if [ -z "$eff_ssh_conn" ] && [ -z "$eff_ssh_client" ]; then
+        local detected_ssh_env=""
+        if detected_ssh_env="$(detect_ssh_client_env 2>/dev/null || true)" && [ -n "$detected_ssh_env" ]; then
+            local sline=""
+            local -a ssh_toks=()
+            while IFS= read -r sline || [ -n "$sline" ]; do
+                case "$sline" in
+                    SSH_CONNECTION=*)
+                        eff_ssh_conn="${sline#SSH_CONNECTION=}"
+                        ;;
+                    SSH_CLIENT=*)
+                        eff_ssh_client="${sline#SSH_CLIENT=}"
+                        ;;
+                    *)
+                        ssh_toks=()
+                        read -ra ssh_toks <<< "$sline"
+                        if [ "${#ssh_toks[@]}" -ge 4 ] && [ -z "$eff_ssh_conn" ]; then
+                            eff_ssh_conn="$sline"
+                        elif [ "${#ssh_toks[@]}" -ge 3 ] && [ -z "$eff_ssh_client" ]; then
+                            eff_ssh_client="$sline"
+                        fi
+                        ;;
+                esac
+            done <<< "$detected_ssh_env"
+        fi
+    fi
+
+    RULES_STR="$rules_str" \
+    PF_RULES_STR="$pf_rules_str" \
+    SRC_DIR="$src_dir" \
+    GEN_NPM="$gen_npm" \
+    OUT_NFT="$out_nft" \
+    OUT_PF_NFT="$out_pf_nft" \
+    OUT_META="$out_meta" \
+    OUT_META_TSV="$out_meta_tsv" \
+    OUT_PF_DNS_STATE="$out_pf_dns_state" \
+    PF_DNS_CACHE_FILE="$PF_DNS_STATE" \
+    EXTRA_ALLOW="$EXTRA_ALLOW" \
+    LOCAL_ALLOW="$LOCAL_ALLOW" \
+    IPV6_MODE="$IPV6_MODE" \
+    ENABLE_NPM="$ENABLE_NPM" \
+    NPM_ALL_PROVINCES="$NPM_ALL_PROVINCES" \
+    ENABLE_FW="$ENABLE_FW" \
+    ENABLE_PF="$ENABLE_PF" \
+    NFT_TABLE="$NFT_TABLE" \
+    PF_NFT_TABLE="$PF_NFT_TABLE" \
+    PF_CONNMARK="${PF_CONNMARK:-0x5e710000}" \
+    PF_CONNMARK_MASK="${PF_CONNMARK_MASK:-0xffff0000}" \
+    SETIP_FORCE="${SETIP_FORCE:-0}" \
+    SSH_CONNECTION="$eff_ssh_conn" \
+    SSH_CLIENT="$eff_ssh_client" \
+    DETECTED_SSH_PORTS="$detected_ssh_ports" \
+    PF_ONLY="$pf_only" \
+    VALIDATE_RULES_SYNTAX="${VALIDATE_RULES_SYNTAX:-0}" \
+    SETIP_MOCK_DNS_MAP="${SETIP_MOCK_DNS_MAP:-}" \
+    run_engine_mode "generate"
+}
+
+# 单次纯 Bash 读取 12 列 meta.tsv（使用非空白分隔符 \x1f 避免连续空 Tab 列折叠错位）
+_read_meta_tsv() {
+    local tsv_file="${1:-}"
+    local fallback_json="${2:-}"
+
+    # shellcheck disable=SC2034
+    META_FW_RULE_COUNT="0"
+    # shellcheck disable=SC2034
+    META_NPM_RULE_COUNT="0"
+    # shellcheck disable=SC2034
+    META_NPM_FILE_COUNT="0"
+    # shellcheck disable=SC2034
+    META_PF_RULE_COUNT="0"
+    # shellcheck disable=SC2034
+    META_PF_DOMAIN_COUNT="0"
+    # shellcheck disable=SC2034
+    META_PF_DNS_CHANGED="False"
+    # shellcheck disable=SC2034
+    META_SSH_PORT_COVERED="False"
+    # shellcheck disable=SC2034
+    META_SSH_RISK="none"
+    # shellcheck disable=SC2034
+    META_SSH_CLIENT_IP=""
+    # shellcheck disable=SC2034
+    META_SSH_SERVER_PORT=""
+    # shellcheck disable=SC2034
+    META_SSH_CLIENT_UNKNOWN="False"
+    # shellcheck disable=SC2034
+    META_SSH_POLICY_HASH=""
+
+    local line=""
+    if [ -n "$tsv_file" ] && [ -s "$tsv_file" ]; then
+        IFS= read -r line < "$tsv_file" || [ -n "$line" ] || return 1
+    elif [ -n "$fallback_json" ] && [ -s "$fallback_json" ]; then
+        line="$(META_FILE="$fallback_json" python3 - <<'PY'
+import json, os
+with open(os.environ["META_FILE"], encoding="utf-8") as f:
+    d = json.load(f)
+keys = [
+    "fw_rule_count", "npm_rule_count", "npm_file_count",
+    "pf_rule_count", "pf_domain_count", "pf_dns_changed",
+    "ssh_port_covered", "ssh_risk", "ssh_client_ip",
+    "ssh_server_port", "ssh_client_unknown", "ssh_policy_hash",
+]
+print("\t".join("" if d.get(k) is None else str(d.get(k)) for k in keys))
+PY
+        )" || return 1
+    else
+        log_err "未找到引擎元数据输出文件: ${tsv_file:-$fallback_json}"
+        return 1
+    fi
+
+    line="${line%$'\r'}"
+    local sep=$'\x1f'
+    local safe_line="${line//$'\t'/$sep}"
+
+    # shellcheck disable=SC2034
+    IFS="$sep" read -r \
+        META_FW_RULE_COUNT \
+        META_NPM_RULE_COUNT \
+        META_NPM_FILE_COUNT \
+        META_PF_RULE_COUNT \
+        META_PF_DOMAIN_COUNT \
+        META_PF_DNS_CHANGED \
+        META_SSH_PORT_COVERED \
+        META_SSH_RISK \
+        META_SSH_CLIENT_IP \
+        META_SSH_SERVER_PORT \
+        META_SSH_CLIENT_UNKNOWN \
+        META_SSH_POLICY_HASH \
+        _ <<< "${safe_line}${sep}"
+
+    META_FW_RULE_COUNT="${META_FW_RULE_COUNT:-0}"
+    # shellcheck disable=SC2034
+    META_NPM_RULE_COUNT="${META_NPM_RULE_COUNT:-0}"
+    # shellcheck disable=SC2034
+    META_NPM_FILE_COUNT="${META_NPM_FILE_COUNT:-0}"
+    META_PF_RULE_COUNT="${META_PF_RULE_COUNT:-0}"
+    META_PF_DOMAIN_COUNT="${META_PF_DOMAIN_COUNT:-0}"
+    META_PF_DNS_CHANGED="${META_PF_DNS_CHANGED:-False}"
+    META_SSH_PORT_COVERED="${META_SSH_PORT_COVERED:-False}"
+    META_SSH_RISK="${META_SSH_RISK:-none}"
+    META_SSH_CLIENT_UNKNOWN="${META_SSH_CLIENT_UNKNOWN:-False}"
+    return 0
 }
 
 read_meta_field() {
@@ -2518,14 +3976,205 @@ else:
 PY
 }
 
+# ==================== FW 快照、未确认回滚标记与双层精准 SSH 回滚 ====================
+
+_write_fw_unconfirmed() {
+    local fw_hash="${1:-}"
+    local target="${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}"
+    mkdir -p "$(dirname "$target")" 2>/dev/null || return 1
+    local tmp_f
+    tmp_f="$(mktemp "${target}.tmp.XXXXXX" 2>/dev/null)" || return 1
+    if printf '%s\n' "$fw_hash" > "$tmp_f" 2>/dev/null && chmod 0600 "$tmp_f" 2>/dev/null && mv -f -- "$tmp_f" "$target" 2>/dev/null; then
+        return 0
+    fi
+    rm -f -- "$tmp_f" 2>/dev/null || true
+    return 1
+}
+
+_is_fw_blocked_by_unconfirmed() {
+    if [ -t 0 ] || [ "${SETIP_FORCE:-0}" = "1" ]; then
+        return 1
+    fi
+    local unconfirmed_file="${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}"
+    [ -f "$unconfirmed_file" ] || return 1
+    local unconfirmed_hash="" cur_fw_hash=""
+    IFS= read -r unconfirmed_hash < "$unconfirmed_file" || true
+    unconfirmed_hash="$(trim_str "$unconfirmed_hash")"
+    [ -n "$unconfirmed_hash" ] || return 1
+    cur_fw_hash="$(compute_module_hash fw 2>/dev/null || true)"
+    [ -n "$cur_fw_hash" ] && [ "$unconfirmed_hash" = "$cur_fw_hash" ]
+}
+
+# 仅快照防火墙相关字段及 RULES 中的端口规则（不触及 NPM 组与 PF_RULES）
+save_fw_last_good() {
+    local target="${FW_LAST_GOOD_FILE:-${SETIP_DIR}/.fw_last_good.json}"
+    mkdir -p "$(dirname "$target")" || return 1
+
+    local -a fw_only_rules=()
+    local r _target
+    for r in ${RULES[@]+"${RULES[@]}"}; do
+        [ -z "$r" ] && continue
+        IFS='|' read -r _ _target <<< "$r"
+        if is_port_target "$_target"; then
+            fw_only_rules+=("$r")
+        fi
+    done
+
+    local fw_rules_str=""
+    if [ "${#fw_only_rules[@]}" -gt 0 ]; then
+        fw_rules_str="$(printf '%s\n' "${fw_only_rules[@]}")"
+    fi
+
+    local tmp_json
+    tmp_json="$(mktemp "${target}.tmp.XXXXXX")" || return 1
+    if ! OUT_FILE="$tmp_json" \
+        SNAP_ENABLE_FW="$ENABLE_FW" \
+        SNAP_LOCAL_ALLOW="$LOCAL_ALLOW" \
+        SNAP_IPV6_MODE="$IPV6_MODE" \
+        SNAP_EXTRA_ALLOW="$EXTRA_ALLOW" \
+        SNAP_FW_RULES="$fw_rules_str" \
+        python3 - <<'PY'
+import json, os
+rules = [line for line in os.environ.get("SNAP_FW_RULES", "").splitlines() if line]
+data = {
+    "ENABLE_FW": os.environ.get("SNAP_ENABLE_FW", "yes"),
+    "LOCAL_ALLOW": os.environ.get("SNAP_LOCAL_ALLOW", "yes"),
+    "IPV6_MODE": os.environ.get("SNAP_IPV6_MODE", "drop"),
+    "EXTRA_ALLOW": os.environ.get("SNAP_EXTRA_ALLOW", ""),
+    "FW_RULES": rules,
+}
+with open(os.environ["OUT_FILE"], "w", encoding="utf-8", newline="\n") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+    then
+        rm -f -- "$tmp_json"
+        log_err "写入防火墙配置快照失败: ${target}"
+        return 1
+    fi
+
+    if ! chmod 0600 "$tmp_json" || ! mv -f -- "$tmp_json" "$target"; then
+        rm -f -- "$tmp_json"
+        log_err "原子保存防火墙配置快照失败: ${target}"
+        return 1
+    fi
+    return 0
+}
+
+# 仅恢复防火墙相关字段与端口规则，保留现有 NPM 组与 PF_RULES
+restore_fw_last_good() {
+    local target="${FW_LAST_GOOD_FILE:-${SETIP_DIR}/.fw_last_good.json}"
+    if [ ! -f "$target" ]; then
+        log_err "未找到上次确认成功的防火墙配置快照: ${target}"
+        return 1
+    fi
+
+    if [ -f "$CONF_FILE" ]; then
+        load_config || return 1
+    fi
+
+    local snap_out=""
+    if ! snap_out="$(SNAP_FILE="$target" python3 - <<'PY'
+import json, os, sys
+with open(os.environ["SNAP_FILE"], encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict):
+    sys.exit(1)
+for key, default in (
+    ("ENABLE_FW", "yes"),
+    ("LOCAL_ALLOW", "yes"),
+    ("IPV6_MODE", "drop"),
+    ("EXTRA_ALLOW", ""),
+):
+    val = str(data.get(key, default)).replace("\r", " ").replace("\n", " ")
+    print(f"{key}={val}")
+rules = data.get("FW_RULES", [])
+if isinstance(rules, list):
+    for item in rules:
+        s = str(item).replace("\r", "").replace("\n", "").strip()
+        if s:
+            print(f"FW_RULE={s}")
+PY
+    )"; then
+        log_err "解析防火墙配置快照失败: ${target}"
+        return 1
+    fi
+
+    local snap_enable_fw="$ENABLE_FW"
+    local snap_local_allow="$LOCAL_ALLOW"
+    local snap_ipv6_mode="$IPV6_MODE"
+    local snap_extra_allow="$EXTRA_ALLOW"
+    local -a snap_fw_rules=()
+    local line=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            ENABLE_FW=*) snap_enable_fw="${line#ENABLE_FW=}" ;;
+            LOCAL_ALLOW=*) snap_local_allow="${line#LOCAL_ALLOW=}" ;;
+            IPV6_MODE=*) snap_ipv6_mode="${line#IPV6_MODE=}" ;;
+            EXTRA_ALLOW=*) snap_extra_allow="${line#EXTRA_ALLOW=}" ;;
+            FW_RULE=*) snap_fw_rules+=("${line#FW_RULE=}") ;;
+        esac
+    done <<< "$snap_out"
+
+    local -a kept_npm_rules=()
+    local r _target
+    for r in ${RULES[@]+"${RULES[@]}"}; do
+        [ -z "$r" ] && continue
+        IFS='|' read -r _ _target <<< "$r"
+        if ! is_port_target "$_target"; then
+            kept_npm_rules+=("$r")
+        fi
+    done
+
+    ENABLE_FW="$snap_enable_fw"
+    LOCAL_ALLOW="$snap_local_allow"
+    IPV6_MODE="$snap_ipv6_mode"
+    EXTRA_ALLOW="$snap_extra_allow"
+    RULES=()
+    for r in ${snap_fw_rules[@]+"${snap_fw_rules[@]}"}; do
+        RULES+=("$r")
+    done
+    for r in ${kept_npm_rules[@]+"${kept_npm_rules[@]}"}; do
+        RULES+=("$r")
+    done
+
+    save_config || return 1
+    rm -f -- "${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}" 2>/dev/null || true
+    invalidate_session_caches || true
+    log_ok "已还原上次确认成功的防火墙配置（端口转发与 NPM 配置保持不变）"
+    return 0
+}
+
 apply_nft_with_rollback() {
     local final_nft="$1"
     local ssh_port_covered="${2:-False}"
+    local ssh_policy_hash="${3:-}"
+    local unconfirmed_file="${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}"
+
+    # 短路 1：内核表已存在且新规则与已生效规则完全一致，直接跳过重载与回滚
+    if _nft_table_exists inet "$NFT_TABLE" && [ -f "$RULES_NFT" ] && cmp -s "$final_nft" "$RULES_NFT"; then
+        rm -f -- "$unconfirmed_file" 2>/dev/null || true
+        log_ok "防火墙规则无变化，已跳过重复重载（表: table inet ${NFT_TABLE}）"
+        return 0
+    fi
 
     if ! nft -c -f "$final_nft"; then
         log_err "nftables 规则语法预检失败，已中止应用"
         return 1
     fi
+
+    # 在加载新表前记录历史状态，用于双层精准回滚判定
+    local table_existed_before=0
+    if _nft_table_exists inet "$NFT_TABLE"; then
+        table_existed_before=1
+    fi
+    local unconfirmed_before=0
+    if [ -f "$unconfirmed_file" ]; then
+        unconfirmed_before=1
+    fi
+    read_applied_state
+    local prev_ssh_policy_hash="${APPLIED_SSH_POLICY_HASH:-}"
 
     local rb_dir
     rb_dir="$(mktemp -d "${TMPDIR:-/tmp}/setip-rb.XXXXXX")" || {
@@ -2534,6 +4183,8 @@ apply_nft_with_rollback() {
     }
     local prev_backup="${rb_dir}/prev.nft"
     local rb_lock="${rb_dir}/lock"
+    local wd_pid_file="${rb_dir}/wd.pid"
+    local wd_script="${rb_dir}/watchdog.sh"
     local has_prev=0
     if [ -f "$RULES_NFT" ]; then
         if ! cp -a "$RULES_NFT" "$prev_backup"; then
@@ -2561,19 +4212,31 @@ apply_nft_with_rollback() {
         return 1
     fi
 
+    # 精准判定：仅当覆盖 SSH 且满足策略变更/首次建表/上次未确认时才触发 60 秒回滚
     local need_rollback=0
     if { [ "$ssh_port_covered" = "True" ] || [ "$ssh_port_covered" = "true" ]; } \
         && [ "$ENABLE_SSH_ROLLBACK" = "yes" ] \
         && [ -t 0 ] \
         && [ "$SETIP_FORCE" != "1" ]; then
-        need_rollback=1
+        if [ "$table_existed_before" -eq 0 ] \
+            || [ -z "$ssh_policy_hash" ] \
+            || [ "$ssh_policy_hash" != "$prev_ssh_policy_hash" ] \
+            || [ "$unconfirmed_before" -eq 1 ]; then
+            need_rollback=1
+        fi
     fi
 
     if [ "$need_rollback" -eq 0 ]; then
+        rm -f -- "$unconfirmed_file" 2>/dev/null || true
         rm -rf -- "$rb_dir"
         log_ok "nftables 规则已原子替换并生效（表: table inet ${NFT_TABLE}）"
         return 0
     fi
+
+    local cur_fw_hash=""
+    cur_fw_hash="$(compute_module_hash fw 2>/dev/null || true)"
+    # 进入确认窗口前先写入未确认标记，防止确认期间异常掉电/强杀导致定时任务静默重载坏规则
+    _write_fw_unconfirmed "$cur_fw_hash" || true
 
     local rb_timeout="${SSH_ROLLBACK_TIMEOUT:-60}"
     if ! [[ "$rb_timeout" =~ ^[0-9]+$ ]] || [ "$rb_timeout" -lt 5 ]; then
@@ -2581,26 +4244,64 @@ apply_nft_with_rollback() {
     fi
     local bg_wait=$((rb_timeout + 3))
 
-    (
-        trap '' HUP INT
-        spid=""
-        trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null || true; [ -n "$spid" ] && wait "$spid" 2>/dev/null || true; exit 0' TERM
-        sleep "$bg_wait" &
-        spid=$!
-        wait "$spid" || true
-        if mkdir "$rb_lock" 2>/dev/null; then
-            if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
-                install -m 0644 "$prev_backup" "$RULES_NFT" >/dev/null 2>&1 || true
-                nft -f "$RULES_NFT" >/dev/null 2>&1 || true
-            else
-                if command -v nft >/dev/null 2>&1 && nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
-                    nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
-                fi
-                rm -f -- "$RULES_NFT" >/dev/null 2>&1 || true
+    cat > "$wd_script" <<'EOF' || { rm -rf -- "$rb_dir"; return 1; }
+#!/bin/bash
+trap '' HUP INT TERM
+spid=""
+trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null || true; exit 0' USR1
+bg_wait="$1"
+rb_lock="$2"
+has_prev="$3"
+prev_backup="$4"
+rules_nft="$5"
+nft_table="$6"
+rb_dir="$7"
+unconfirmed_file="$8"
+cur_fw_hash="$9"
+wd_pid_file="${10}"
+
+printf '%s\n' "$$" > "$wd_pid_file" 2>/dev/null || true
+sleep "$bg_wait" &
+spid=$!
+wait "$spid" || true
+
+if mkdir "$rb_lock" 2>/dev/null; then
+    if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
+        install -m 0644 "$prev_backup" "$rules_nft" >/dev/null 2>&1 || true
+        nft -f "$rules_nft" >/dev/null 2>&1 || true
+    else
+        if command -v nft >/dev/null 2>&1; then
+            tbls="$(nft list tables 2>/dev/null || true)"
+            if [ -n "$tbls" ] && printf '%s\n' "$tbls" | grep -qxF -- "table inet ${nft_table}"; then
+                nft delete table inet "$nft_table" >/dev/null 2>&1 || true
             fi
-            rm -rf -- "$rb_dir" >/dev/null 2>&1 || true
         fi
-    ) </dev/null >/dev/null 2>&1 &
+        rm -f -- "$rules_nft" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$unconfirmed_file" ]; then
+        tmp_u="${unconfirmed_file}.tmp.$$"
+        if printf '%s\n' "$cur_fw_hash" > "$tmp_u" 2>/dev/null; then
+            chmod 0600 "$tmp_u" 2>/dev/null || true
+            mv -f -- "$tmp_u" "$unconfirmed_file" 2>/dev/null || rm -f -- "$tmp_u" 2>/dev/null || true
+        fi
+    fi
+    rm -rf -- "$rb_dir" >/dev/null 2>&1 || true
+fi
+EOF
+    chmod 0700 "$wd_script" 2>/dev/null || true
+
+    # 使用 setsid 脱离当前会话，防止 systemd KillUserProcesses=yes 在 SSH 断线后误杀看门狗
+    if command -v setsid >/dev/null 2>&1; then
+        setsid bash "$wd_script" \
+            "$bg_wait" "$rb_lock" "$has_prev" "$prev_backup" "$RULES_NFT" \
+            "$NFT_TABLE" "$rb_dir" "$unconfirmed_file" "$cur_fw_hash" "$wd_pid_file" \
+            </dev/null >/dev/null 2>&1 9>&- &
+    else
+        bash "$wd_script" \
+            "$bg_wait" "$rb_lock" "$has_prev" "$prev_backup" "$RULES_NFT" \
+            "$NFT_TABLE" "$rb_dir" "$unconfirmed_file" "$cur_fw_hash" "$wd_pid_file" \
+            </dev/null >/dev/null 2>&1 9>&- &
+    fi
     local rb_pid=$!
 
     local old_int_trap old_term_trap
@@ -2614,7 +4315,7 @@ apply_nft_with_rollback() {
 
     trap 'rb_interrupted=1' INT TERM
 
-    log_warn "检测到当前规则包含 SSH 端口，已启动 ${rb_timeout} 秒自动回滚保护！"
+    log_warn "检测到当前规则涉及 SSH 端口策略变更，已启动 ${rb_timeout} 秒自动回滚保护！"
     printf '防火墙已生效，请在 %s 秒内新开一个 SSH 窗口测试连通性；确认正常后输入 ok 并回车保留规则（超时或按 Ctrl+C 将自动回滚，防止锁死）: ' "$rb_timeout"
 
     while [ "$rb_interrupted" -eq 0 ]; do
@@ -2629,9 +4330,7 @@ apply_nft_with_rollback() {
             break
         fi
         if [ "$read_rc" -eq 0 ]; then
-            confirm="${confirm%$'\r'}"
-            confirm="${confirm#"${confirm%%[![:space:]]*}"}"
-            confirm="${confirm%"${confirm##*[![:space:]]}"}"
+            confirm="$(trim_str "$confirm")"
             if [[ "${confirm,,}" =~ ^(ok|y|yes)$ ]]; then
                 confirmed=1
                 break
@@ -2657,22 +4356,37 @@ apply_nft_with_rollback() {
         trap - TERM
     fi
 
+    local wd_pid=""
     if [ "$confirmed" -eq 1 ]; then
         if mkdir "$rb_lock" 2>/dev/null; then
-            kill "$rb_pid" 2>/dev/null || true
+            if [ -f "$wd_pid_file" ]; then
+                IFS= read -r wd_pid < "$wd_pid_file" || true
+            fi
+            if [[ "$wd_pid" =~ ^[0-9]+$ ]]; then
+                kill -USR1 "$wd_pid" 2>/dev/null || true
+            fi
+            kill -USR1 "$rb_pid" 2>/dev/null || true
             wait "$rb_pid" 2>/dev/null || true
+            rm -f -- "$unconfirmed_file" 2>/dev/null || true
             rm -rf -- "$rb_dir" 2>/dev/null || true
             log_ok "已确认 SSH 连通性正常，保留当前防火墙规则（表: table inet ${NFT_TABLE}）"
             return 0
         fi
         wait "$rb_pid" 2>/dev/null || true
-        log_warn "确认超时，后台保护已自动回滚防火墙规则，请重新应用！"
+        [ -f "$unconfirmed_file" ] || _write_fw_unconfirmed "$cur_fw_hash" || true
+        log_warn "确认超时，后台保护已自动回滚防火墙规则，请检查规则后重新应用！"
         return 1
     fi
 
     printf '\n'
     if mkdir "$rb_lock" 2>/dev/null; then
-        kill "$rb_pid" 2>/dev/null || true
+        if [ -f "$wd_pid_file" ]; then
+            IFS= read -r wd_pid < "$wd_pid_file" || true
+        fi
+        if [[ "$wd_pid" =~ ^[0-9]+$ ]]; then
+            kill -USR1 "$wd_pid" 2>/dev/null || true
+        fi
+        kill -USR1 "$rb_pid" 2>/dev/null || true
         wait "$rb_pid" 2>/dev/null || true
         if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
             install -m 0644 "$prev_backup" "$RULES_NFT" || true
@@ -2690,88 +4404,78 @@ apply_nft_with_rollback() {
                 log_warn "未确认 SSH 连通性，已自动清空 table inet ${NFT_TABLE} 防止锁死！"
             fi
         fi
+        _write_fw_unconfirmed "$cur_fw_hash" || true
+        log_warn "已写入未确认回滚标记（${unconfirmed_file}），geoip.conf 保持原样未改动；非交互定时更新将跳过重载防火墙表，可在主菜单按 r 还原上次确认配置。"
         rm -rf -- "$rb_dir" 2>/dev/null || true
     else
         wait "$rb_pid" 2>/dev/null || true
+        [ -f "$unconfirmed_file" ] || _write_fw_unconfirmed "$cur_fw_hash" || true
         log_warn "未确认 SSH 连通性，后台保护已自动回滚防火墙规则！"
     fi
     return 1
 }
 
-apply_all() {
-    require_root || return 1
-    ensure_dependencies || return 1
-    load_config || return 1
+# ==================== 局部作用域生成器包装与 SSH 锁死预检 ====================
 
-    # 若防火墙、NPM 与端口转发均关闭，无需下载，直接清空两张表并同步 cron
-    if [ "$ENABLE_FW" != "yes" ] && [ "$ENABLE_NPM" != "yes" ] && [ "$ENABLE_PF" != "yes" ]; then
-        clear_firewall_table || return 1
-        clear_forward_table || return 1
-        sync_cron || return 1
-        CONFIG_DIRTY=0
-        log_ok "防火墙、端口转发与 NPM 均已关闭，已清空所有规则"
-        return 0
-    fi
-
-    local work
-    work="$(mktemp -d)" || {
-        log_err "创建临时工作目录失败"
-        return 1
-    }
-    CLEANUP_DIRS+=("$work")
-    local src_dir="${work}/src"
-    local gen_npm="${work}/npm"
-    local out_nft="${work}/body.nft"
-    local out_pf_nft="${work}/pf_body.nft"
-    local out_meta="${work}/meta.json"
-    local out_pf_dns_state="${work}/pf-dns.json"
-    mkdir -p "$src_dir" "$gen_npm" || return 1
-
-    local has_fw_rules=0
+_fw_rules_need_generation() {
     local r _target
     for r in ${RULES[@]+"${RULES[@]}"}; do
+        [ -z "$r" ] && continue
         IFS='|' read -r _ _target <<< "$r"
         if is_port_target "$_target" || [[ "$_target" =~ ^[[:space:]]*[0-9]+([[:space:],，、;；]+[0-9]+)*[[:space:]]*$ ]]; then
-            has_fw_rules=1
-            break
+            return 0
         fi
     done
+    return 1
+}
 
-    local need_ip_lists=0
-    if [ "$ENABLE_NPM" = "yes" ]; then
-        need_ip_lists=1
-    elif [ "$ENABLE_FW" = "yes" ] && [ "$has_fw_rules" -eq 1 ]; then
-        need_ip_lists=1
-    fi
+_run_fw_only_sync() {
+    # shellcheck disable=SC2034
+    local ENABLE_PF="no" ENABLE_NPM="no"
+    sync_ip_lists "$@"
+}
 
-    local pf_only=0
-    if [ "$need_ip_lists" -eq 1 ]; then
-        download_ip_lists "$src_dir" || return 1
-    else
-        pf_only=1
-    fi
+_run_fw_only_generator() {
+    # shellcheck disable=SC2034
+    local ENABLE_PF="no" ENABLE_NPM="no"
+    run_python_generator "$@"
+}
 
-    run_python_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" "$pf_only" || return 1
+_run_pf_only_generator() {
+    # shellcheck disable=SC2034
+    local ENABLE_FW="no" ENABLE_NPM="no"
+    run_python_generator "$@"
+}
 
-    local fw_count pf_count ssh_risk ssh_ip ssh_port ssh_port_covered ssh_client_unknown
-    fw_count="$(read_meta_field "$out_meta" "fw_rule_count")" || return 1
-    pf_count="$(read_meta_field "$out_meta" "pf_rule_count")" || return 1
-    ssh_risk="$(read_meta_field "$out_meta" "ssh_risk")" || return 1
-    ssh_ip="$(read_meta_field "$out_meta" "ssh_client_ip")" || return 1
-    ssh_port="$(read_meta_field "$out_meta" "ssh_server_port")" || return 1
-    ssh_port_covered="$(read_meta_field "$out_meta" "ssh_port_covered")" || return 1
-    ssh_client_unknown="$(read_meta_field "$out_meta" "ssh_client_unknown")" || return 1
-    fw_count="${fw_count:-0}"
-    pf_count="${pf_count:-0}"
+_run_npm_only_sync() {
+    # shellcheck disable=SC2034
+    local ENABLE_FW="no" ENABLE_PF="no" ENABLE_NPM="yes"
+    sync_ip_lists "$@"
+}
 
-    # SSH 防锁死检查
-    if [ "$ENABLE_FW" = "yes" ] && [ "$fw_count" -gt 0 ] && [ -n "$ssh_risk" ] && [ "$ssh_risk" != "none" ]; then
+_run_npm_only_generator() {
+    # shellcheck disable=SC2034
+    local ENABLE_FW="no" ENABLE_PF="no" ENABLE_NPM="yes"
+    run_python_generator "$@"
+}
+
+_handle_ssh_lockout_preflight() {
+    local gen_fn="$1"
+    local src_dir="$2"
+    local gen_npm="$3"
+    local out_nft="$4"
+    local out_pf_nft="$5"
+    local out_meta="$6"
+    local out_pf_dns_state="$7"
+    local out_meta_tsv="$8"
+
+    if [ "$ENABLE_FW" = "yes" ] && [ "$META_FW_RULE_COUNT" -gt 0 ] && [ -n "$META_SSH_RISK" ] && [ "$META_SSH_RISK" != "none" ]; then
         log_warn "============================================================"
-        log_warn "SSH 防锁死警告！当前 SSH 连接端口 ${ssh_port} 在防火墙限制范围内！"
-        if [ "$ssh_risk" = "ipv6_drop" ]; then
-            log_warn "您当前正通过 IPv6 (${ssh_ip}) 连接，而 IPV6_MODE=drop 将拦截新的 IPv6 SSH 登录连接！"
+        log_warn "SSH 防锁死警告！当前 SSH 连接端口 ${META_SSH_SERVER_PORT} 在防火墙限制范围内！"
+        if [ "$META_SSH_RISK" = "ipv6_drop" ]; then
+            log_warn "您当前正通过 IPv6 (${META_SSH_CLIENT_IP}) 连接，而 IPV6_MODE=drop 将拦截新的 IPv6 SSH 登录连接！"
         else
-            log_warn "您当前客户端 IPv4 (${ssh_ip}) 不在端口 ${ssh_port} 的允许地区或 EXTRA_ALLOW 白名单中！"
+            log_warn "您当前客户端 IPv4 (${META_SSH_CLIENT_IP}) 不在端口 ${META_SSH_SERVER_PORT} 的允许地区或 EXTRA_ALLOW 白名单中！"
         fi
         log_warn "============================================================"
 
@@ -2779,13 +4483,14 @@ apply_all() {
             log_warn "已启用 --force，跳过 SSH 防锁死拦截继续应用"
         elif [ -t 0 ]; then
             local choice=""
-            if [ "$ssh_risk" = "ipv4_blocked" ]; then
+            if [ "$META_SSH_RISK" = "ipv4_blocked" ]; then
                 printf '请选择处理方式:\n'
-                printf '  1) 自动将当前 IP (%s) 加入 EXTRA_ALLOW 白名单并继续（推荐）\n' "$ssh_ip"
+                printf '  1) 自动将当前 IP (%s) 加入 EXTRA_ALLOW 白名单并继续（推荐）\n' "$META_SSH_CLIENT_IP"
                 printf '  2) 取消本次应用\n'
                 printf '  3) 强制继续应用（可能导致当前 SSH 断线）\n'
                 printf '请输入 [1/2/3] (默认 1): '
                 read -r choice || true
+                choice="$(trim_str "$choice")"
                 choice="${choice:-1}"
             else
                 printf '请选择处理方式:\n'
@@ -2793,25 +4498,22 @@ apply_all() {
                 printf '  3) 强制继续应用（将拦截后续 IPv6 SSH 连接）\n'
                 printf '请输入 [2/3] (默认 2): '
                 read -r choice || true
+                choice="$(trim_str "$choice")"
                 choice="${choice:-2}"
             fi
 
             case "$choice" in
                 1)
-                    if [ "$ssh_risk" = "ipv4_blocked" ]; then
+                    if [ "$META_SSH_RISK" = "ipv4_blocked" ]; then
                         if [ -n "$EXTRA_ALLOW" ]; then
-                            EXTRA_ALLOW="${EXTRA_ALLOW} ${ssh_ip}"
+                            EXTRA_ALLOW="${EXTRA_ALLOW} ${META_SSH_CLIENT_IP}"
                         else
-                            EXTRA_ALLOW="$ssh_ip"
+                            EXTRA_ALLOW="$META_SSH_CLIENT_IP"
                         fi
                         save_config || return 1
-                        log_ok "已将 ${ssh_ip} 加入 EXTRA_ALLOW，重新生成规则..."
-                        run_python_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 0 || return 1
-                        fw_count="$(read_meta_field "$out_meta" "fw_rule_count")" || return 1
-                        pf_count="$(read_meta_field "$out_meta" "pf_rule_count")" || return 1
-                        ssh_port_covered="$(read_meta_field "$out_meta" "ssh_port_covered")" || return 1
-                        fw_count="${fw_count:-0}"
-                        pf_count="${pf_count:-0}"
+                        log_ok "已将 ${META_SSH_CLIENT_IP} 加入 EXTRA_ALLOW，重新生成规则..."
+                        "$gen_fn" "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 0 "$out_meta_tsv" || return 1
+                        _read_meta_tsv "$out_meta_tsv" "$out_meta" || return 1
                     else
                         log_err "IPv6 地址无法加入 IPv4 白名单，已中止应用"
                         return 1
@@ -2829,16 +4531,73 @@ apply_all() {
             log_err "非交互模式下检测到 SSH 锁死风险，已中止应用！（如确认无误可加 --force 参数）"
             return 1
         fi
-    elif [ "$ENABLE_FW" = "yes" ] && [ "$fw_count" -gt 0 ] \
-        && { [ "$ssh_client_unknown" = "True" ] || [ "$ssh_client_unknown" = "true" ]; } \
-        && { [ -z "$ssh_risk" ] || [ "$ssh_risk" = "none" ]; }; then
+    elif [ "$ENABLE_FW" = "yes" ] && [ "$META_FW_RULE_COUNT" -gt 0 ] \
+        && { [ "$META_SSH_CLIENT_UNKNOWN" = "True" ] || [ "$META_SSH_CLIENT_UNKNOWN" = "true" ]; } \
+        && { [ -z "$META_SSH_RISK" ] || [ "$META_SSH_RISK" = "none" ]; }; then
         log_warn "当前防火墙规则覆盖 SSH 端口，但未能检测到客户端 IP（可能被 sudo/su/tmux 清除），无法预检当前连接是否命中白名单！"
         log_warn "交互模式下已启用 ${SSH_ROLLBACK_TIMEOUT:-60} 秒自动回滚保护；请确认当前 IP 位于允许地区或 EXTRA_ALLOW 中。"
     fi
+    return 0
+}
 
-    # 应用或清空 GeoIP 防火墙表 (table inet setip_geoip)
-    local fw_active=0
-    if [ "$ENABLE_FW" = "yes" ] && [ "$fw_count" -gt 0 ] && [ -s "$out_nft" ]; then
+# ==================== 三大解耦局部应用函数 + 全量应用 + 域名 DNS 刷新 ====================
+
+_apply_fw_only_locked() {
+    local cache_mode="${1:-prefer_cache}"
+    load_config || return 1
+
+    if _is_fw_blocked_by_unconfirmed; then
+        log_warn "检测到当前防火墙配置上次未确认已回滚（${FW_UNCONFIRMED_FILE}），非交互模式下已跳过重载防火墙表（如需强制应用请加 --force，或交互运行 setip 还原/重新确认）"
+        return 0
+    fi
+
+    local applied_ssh_hash=""
+    if [ "$ENABLE_FW" != "yes" ] || ! _fw_rules_need_generation; then
+        clear_firewall_table || return 1
+        rm -f -- "${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}" 2>/dev/null || true
+        if [ "$ENABLE_FW" = "yes" ]; then
+            log_info "当前无端口防火墙规则，已确保清空 table inet ${NFT_TABLE}"
+        else
+            log_info "防火墙开关已关闭，已清空 table inet ${NFT_TABLE}"
+        fi
+        if [ -f "$PF_NFT" ]; then
+            sync_systemd || return 1
+        fi
+        sync_cron || return 1
+        local fw_hash=""
+        fw_hash="$(compute_module_hash fw)" || return 1
+        write_applied_state_field "APPLIED_FW_HASH" "$fw_hash" || return 1
+        write_applied_state_field "APPLIED_SSH_POLICY_HASH" "" || return 1
+        save_fw_last_good || return 1
+        invalidate_session_caches || true
+        if [ -z "$(get_dirty_modules)" ]; then
+            CONFIG_DIRTY=0
+        fi
+        return 0
+    fi
+
+    local work
+    work="$(mktemp -d)" || {
+        log_err "创建临时工作目录失败"
+        return 1
+    }
+    CLEANUP_DIRS+=("$work")
+    local src_dir="${work}/src"
+    local gen_npm="${work}/npm"
+    local out_nft="${work}/body.nft"
+    local out_pf_nft="${work}/pf_body.nft"
+    local out_meta="${work}/meta.json"
+    local out_meta_tsv="${work}/meta.tsv"
+    local out_pf_dns_state="${work}/pf-dns.json"
+    mkdir -p "$src_dir" "$gen_npm" || return 1
+
+    _run_fw_only_sync "$src_dir" "$cache_mode" || return 1
+    _run_fw_only_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 0 "$out_meta_tsv" || return 1
+    _read_meta_tsv "$out_meta_tsv" "$out_meta" || return 1
+
+    _handle_ssh_lockout_preflight "_run_fw_only_generator" "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" "$out_meta_tsv" || return 1
+
+    if [ "$META_FW_RULE_COUNT" -gt 0 ] && [ -s "$out_nft" ]; then
         local final_nft="${work}/final.nft"
         {
             printf 'table inet %s\n' "$NFT_TABLE"
@@ -2846,22 +4605,86 @@ apply_all() {
             cat "$out_nft"
         } > "$final_nft" || return 1
 
-        if ! apply_nft_with_rollback "$final_nft" "$ssh_port_covered"; then
-            return 1
-        fi
-        fw_active=1
+        apply_nft_with_rollback "$final_nft" "$META_SSH_PORT_COVERED" "$META_SSH_POLICY_HASH" || return 1
+        applied_ssh_hash="${META_SSH_POLICY_HASH:-}"
+        sync_systemd || return 1
     else
         clear_firewall_table || return 1
-        if [ "$ENABLE_FW" = "yes" ]; then
-            log_info "当前无端口防火墙规则，已确保清空 table inet ${NFT_TABLE}"
-        else
-            log_info "防火墙开关已关闭，已清空 table inet ${NFT_TABLE}"
+        rm -f -- "${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}" 2>/dev/null || true
+        log_info "当前无有效端口防火墙规则，已确保清空 table inet ${NFT_TABLE}"
+        if [ -f "$PF_NFT" ]; then
+            sync_systemd || return 1
         fi
     fi
 
-    # 应用或清空端口转发表 (table ip setip_forward)
-    local pf_active=0
-    if [ "$ENABLE_PF" = "yes" ] && [ "$pf_count" -gt 0 ] && [ -s "$out_pf_nft" ]; then
+    sync_cron || return 1
+    local fw_hash=""
+    fw_hash="$(compute_module_hash fw)" || return 1
+    write_applied_state_field "APPLIED_FW_HASH" "$fw_hash" || return 1
+    write_applied_state_field "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" || return 1
+    save_fw_last_good || return 1
+    invalidate_session_caches || true
+    if [ -z "$(get_dirty_modules)" ]; then
+        CONFIG_DIRTY=0
+    fi
+    rm -rf -- "$work" 2>/dev/null || true
+    return 0
+}
+
+apply_fw_only() {
+    require_root || return 1
+    ensure_dependencies || return 1
+    _acquire_setip_lock || return 1
+    local rc=0
+    _apply_fw_only_locked "$@" || rc=$?
+    _release_setip_lock
+    return "$rc"
+}
+
+_apply_pf_only_locked() {
+    load_config || return 1
+
+    if [ "$ENABLE_PF" != "yes" ] || [ "${#PF_RULES[@]}" -eq 0 ]; then
+        clear_forward_table || return 1
+        if [ "$ENABLE_PF" = "yes" ]; then
+            log_info "当前无端口转发规则，已确保清空 table ip ${PF_NFT_TABLE}"
+        else
+            log_info "端口转发开关已关闭，已清空 table ip ${PF_NFT_TABLE}"
+        fi
+        if [ -f "$RULES_NFT" ]; then
+            sync_systemd || return 1
+        fi
+        sync_cron || return 1
+        local pf_hash=""
+        pf_hash="$(compute_module_hash pf)" || return 1
+        write_applied_state_field "APPLIED_PF_HASH" "$pf_hash" || return 1
+        invalidate_session_caches || true
+        if [ -z "$(get_dirty_modules)" ]; then
+            CONFIG_DIRTY=0
+        fi
+        return 0
+    fi
+
+    local work
+    work="$(mktemp -d)" || {
+        log_err "创建临时工作目录失败"
+        return 1
+    }
+    CLEANUP_DIRS+=("$work")
+    local src_dir="${work}/src"
+    local gen_npm="${work}/npm"
+    local out_nft="${work}/body.nft"
+    local out_pf_nft="${work}/pf_body.nft"
+    local out_meta="${work}/meta.json"
+    local out_meta_tsv="${work}/meta.tsv"
+    local out_pf_dns_state="${work}/pf-dns.json"
+    mkdir -p "$src_dir" "$gen_npm" || return 1
+
+    # PF 局部应用：PF_ONLY=1，零 IP 下载、零 SSH 回滚
+    _run_pf_only_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 1 "$out_meta_tsv" || return 1
+    _read_meta_tsv "$out_meta_tsv" "$out_meta" || return 1
+
+    if [ "$META_PF_RULE_COUNT" -gt 0 ] && [ -s "$out_pf_nft" ]; then
         local final_pf_nft="${work}/final_pf.nft"
         {
             printf 'table ip %s\n' "$PF_NFT_TABLE"
@@ -2883,75 +4706,40 @@ apply_all() {
         fi
         sync_forward_sysctl 1 || return 1
         sync_pf_forward_compat 1 || return 1
-        pf_active=1
-        log_ok "端口转发规则已原子替换并生效（表: table ip ${PF_NFT_TABLE}，共 ${pf_count} 条）"
+        sync_systemd || return 1
+        log_ok "端口转发规则已原子替换并生效（表: table ip ${PF_NFT_TABLE}，共 ${META_PF_RULE_COUNT} 条）"
     else
         clear_forward_table || return 1
-        if [ "$ENABLE_PF" = "yes" ]; then
-            log_info "当前无端口转发规则，已确保清空 table ip ${PF_NFT_TABLE}"
-        else
-            log_info "端口转发开关已关闭，已清空 table ip ${PF_NFT_TABLE}"
-        fi
-    fi
-
-    # 同步 systemd 持久化服务（任一 nftables 规则启用时生效）
-    if [ "$fw_active" -eq 1 ] || [ "$pf_active" -eq 1 ]; then
-        sync_systemd || return 1
-    fi
-
-    # 规则生效后即时检查旧版残留（确保端口防护零空窗）
-    local legacy_out=""
-    if legacy_out="$(detect_legacy_items 2>/dev/null)"; then
-        log_warn "检测到旧版 GeoIP 残留规则，可能与当前 setip 规则产生冲突:"
-        printf '%s\n' "$legacy_out" | sed 's/^/  - /' >&2
-        if [ -t 0 ]; then
-            printf '检测到旧版残留规则，是否立即清理以避免新旧规则冲突？ [Y/n]: '
-            local clean_ans=""
-            read -r clean_ans || true
-            if [[ ! "${clean_ans,,}" =~ ^(n|no)$ ]]; then
-                cleanup_legacy || true
-            else
-                log_info "已跳过清理（可随时运行 setip cleanup-legacy 清理）"
-            fi
-        else
-            log_warn "非交互模式已跳过自动清理，建议运行 'setip cleanup-legacy' 清理旧版残留"
-        fi
-    fi
-
-    # 同步 NPM 规则
-    if [ "$ENABLE_NPM" = "yes" ]; then
-        deploy_npm_confs "$gen_npm" "${work}/npm_bak" || return 1
-    elif [ -d "$NPM_OUT_DIR" ]; then
-        local -a preserved_confs=()
-        local ng_was_set=0 pf_conf
-        shopt -q nullglob && ng_was_set=1
-        shopt -s nullglob
-        for pf_conf in "${NPM_OUT_DIR%/}"/*.conf; do
-            [ -f "$pf_conf" ] && preserved_confs+=("$pf_conf")
-        done
-        if [ "$ng_was_set" -eq 0 ]; then
-            shopt -u nullglob
-        fi
-        if [ "${#preserved_confs[@]}" -gt 0 ]; then
-            log_info "NPM 同步当前已关闭，已保留 ${NPM_OUT_DIR} 下原有 ${#preserved_confs[@]} 个 .conf 文件（不再自动更新）"
+        log_info "当前无有效端口转发规则，已确保清空 table ip ${PF_NFT_TABLE}"
+        if [ -f "$RULES_NFT" ]; then
+            sync_systemd || return 1
         fi
     fi
 
     sync_cron || return 1
-    CONFIG_DIRTY=0
+    local pf_hash=""
+    pf_hash="$(compute_module_hash pf)" || return 1
+    write_applied_state_field "APPLIED_PF_HASH" "$pf_hash" || return 1
+    invalidate_session_caches || true
+    if [ -z "$(get_dirty_modules)" ]; then
+        CONFIG_DIRTY=0
+    fi
     rm -rf -- "$work" 2>/dev/null || true
-    log_ok "全部配置已同步完成！"
+    return 0
 }
 
-_run_npm_only_generator() {
-    # shellcheck disable=SC2034
-    local ENABLE_FW="no" ENABLE_PF="no" ENABLE_NPM="yes"
-    run_python_generator "$@"
-}
-
-apply_npm_only() {
+apply_pf_only() {
     require_root || return 1
     ensure_dependencies || return 1
+    _acquire_setip_lock || return 1
+    local rc=0
+    _apply_pf_only_locked || rc=$?
+    _release_setip_lock
+    return "$rc"
+}
+
+_apply_npm_only_locked() {
+    local cache_mode="${1:-prefer_cache}"
     load_config || return 1
 
     if [ "$ENABLE_NPM" != "yes" ]; then
@@ -2970,25 +4758,69 @@ apply_npm_only() {
     local out_nft="${work}/body.nft"
     local out_pf_nft="${work}/pf_body.nft"
     local out_meta="${work}/meta.json"
+    local out_meta_tsv="${work}/meta.tsv"
     local out_pf_dns_state="${work}/pf-dns.json"
     mkdir -p "$src_dir" "$gen_npm" || return 1
 
-    download_ip_lists "$src_dir" || return 1
-    _run_npm_only_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 0 || return 1
+    _run_npm_only_sync "$src_dir" "$cache_mode" || return 1
+    _run_npm_only_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 0 "$out_meta_tsv" || return 1
     deploy_npm_confs "$gen_npm" "${work}/npm_bak" || return 1
 
+    local npm_hash=""
+    npm_hash="$(compute_module_hash npm)" || return 1
+    write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" || return 1
+    invalidate_session_caches || true
+    if [ -z "$(get_dirty_modules)" ]; then
+        CONFIG_DIRTY=0
+    fi
     rm -rf -- "$work" 2>/dev/null || true
     return 0
 }
 
-refresh_pf_dns() {
+apply_npm_only() {
     require_root || return 1
+    ensure_dependencies || return 1
+    _acquire_setip_lock || return 1
+    local rc=0
+    _apply_npm_only_locked "$@" || rc=$?
+    _release_setip_lock
+    return "$rc"
+}
+
+_apply_all_locked() {
+    local cache_mode="${1:-force_refresh}"
     load_config || return 1
 
-    if [ "$ENABLE_PF" != "yes" ] || [ "${#PF_RULES[@]}" -eq 0 ]; then
-        if [ -t 1 ]; then
-            log_info "当前未启用端口转发或无端口转发规则，无需刷新域名解析"
+    local fw_skip_unconfirmed=0
+    if _is_fw_blocked_by_unconfirmed; then
+        fw_skip_unconfirmed=1
+        log_warn "检测到当前防火墙配置上次未确认已回滚（${FW_UNCONFIRMED_FILE}），非交互模式下已跳过重载防火墙表；端口转发、NPM 与 IP 缓存将照常更新（如需强制应用请加 --force）"
+    fi
+
+    # 若防火墙、NPM 与端口转发均关闭，无需下载，直接清空两张表并同步 cron
+    if [ "$ENABLE_FW" != "yes" ] && [ "$ENABLE_NPM" != "yes" ] && [ "$ENABLE_PF" != "yes" ]; then
+        if [ "$fw_skip_unconfirmed" -eq 0 ]; then
+            clear_firewall_table || return 1
+            rm -f -- "${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}" 2>/dev/null || true
         fi
+        clear_forward_table || return 1
+        sync_cron || return 1
+
+        local h_val=""
+        if [ "$fw_skip_unconfirmed" -eq 0 ]; then
+            h_val="$(compute_module_hash fw)" || return 1
+            write_applied_state_field "APPLIED_FW_HASH" "$h_val" || return 1
+            write_applied_state_field "APPLIED_SSH_POLICY_HASH" "" || return 1
+            save_fw_last_good || return 1
+        fi
+        h_val="$(compute_module_hash pf)" || return 1
+        write_applied_state_field "APPLIED_PF_HASH" "$h_val" || return 1
+        h_val="$(compute_module_hash npm)" || return 1
+        write_applied_state_field "APPLIED_NPM_HASH" "$h_val" || return 1
+        invalidate_session_caches || true
+        CONFIG_DIRTY=0
+        _truncate_log_file "$LOG_FILE" 500
+        log_ok "防火墙、端口转发与 NPM 均已关闭，已清空所有规则"
         return 0
     fi
 
@@ -3003,31 +4835,320 @@ refresh_pf_dns() {
     local out_nft="${work}/body.nft"
     local out_pf_nft="${work}/pf_body.nft"
     local out_meta="${work}/meta.json"
+    local out_meta_tsv="${work}/meta.tsv"
     local out_pf_dns_state="${work}/pf-dns.json"
     mkdir -p "$src_dir" "$gen_npm" || return 1
 
-    run_python_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 1 || return 1
+    local has_fw_rules=0
+    if _fw_rules_need_generation; then
+        has_fw_rules=1
+    fi
 
-    local pf_count pf_domain_count pf_dns_changed table_loaded=0
-    pf_count="$(read_meta_field "$out_meta" "pf_rule_count")" || return 1
-    pf_domain_count="$(read_meta_field "$out_meta" "pf_domain_count")" || return 1
-    pf_dns_changed="$(read_meta_field "$out_meta" "pf_dns_changed")" || return 1
-    pf_count="${pf_count:-0}"
-    pf_domain_count="${pf_domain_count:-0}"
+    local need_ip_lists=0
+    if [ "$ENABLE_NPM" = "yes" ]; then
+        need_ip_lists=1
+    elif [ "$ENABLE_FW" = "yes" ] && [ "$has_fw_rules" -eq 1 ]; then
+        need_ip_lists=1
+    fi
 
-    if [ "$pf_count" -eq 0 ] || [ ! -s "$out_pf_nft" ]; then
+    local pf_only=0
+    if [ "$need_ip_lists" -eq 1 ]; then
+        sync_ip_lists "$src_dir" "$cache_mode" || return 1
+    else
+        pf_only=1
+    fi
+
+    # 即使 pf_only=1 也开启 VALIDATE_RULES_SYNTAX=1，防止跳过损坏的 RULES/EXTRA_ALLOW
+    VALIDATE_RULES_SYNTAX="1" \
+    run_python_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" "$pf_only" "$out_meta_tsv" || return 1
+    _read_meta_tsv "$out_meta_tsv" "$out_meta" || return 1
+
+    # SSH 防锁死检查（当因未确认回滚跳过重载 FW 时不阻断 PF/NPM 更新）
+    if [ "$fw_skip_unconfirmed" -eq 0 ]; then
+        _handle_ssh_lockout_preflight "run_python_generator" "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" "$out_meta_tsv" || return 1
+    fi
+
+    # 1) 应用或清空 GeoIP 防火墙表 (table inet setip_geoip)
+    local fw_active=0
+    local applied_ssh_hash=""
+    if [ "$fw_skip_unconfirmed" -eq 0 ]; then
+        if [ "$ENABLE_FW" = "yes" ] && [ "$META_FW_RULE_COUNT" -gt 0 ] && [ -s "$out_nft" ]; then
+            local final_nft="${work}/final.nft"
+            {
+                printf 'table inet %s\n' "$NFT_TABLE"
+                printf 'delete table inet %s\n' "$NFT_TABLE"
+                cat "$out_nft"
+            } > "$final_nft" || return 1
+
+            apply_nft_with_rollback "$final_nft" "$META_SSH_PORT_COVERED" "$META_SSH_POLICY_HASH" || return 1
+            fw_active=1
+            applied_ssh_hash="${META_SSH_POLICY_HASH:-}"
+        else
+            clear_firewall_table || return 1
+            rm -f -- "${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}" 2>/dev/null || true
+            if [ "$ENABLE_FW" = "yes" ]; then
+                log_info "当前无端口防火墙规则，已确保清空 table inet ${NFT_TABLE}"
+            else
+                log_info "防火墙开关已关闭，已清空 table inet ${NFT_TABLE}"
+            fi
+        fi
+
+        local fw_hash=""
+        fw_hash="$(compute_module_hash fw)" || return 1
+        write_applied_state_field "APPLIED_FW_HASH" "$fw_hash" || return 1
+        write_applied_state_field "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" || return 1
+        save_fw_last_good || return 1
+    elif _nft_table_exists inet "$NFT_TABLE" && [ -f "$RULES_NFT" ]; then
+        fw_active=1
+    fi
+
+    # 2) 应用或清空端口转发表 (table ip setip_forward)
+    local pf_active=0
+    local pf_failed=0
+    if [ "$ENABLE_PF" = "yes" ] && [ "$META_PF_RULE_COUNT" -gt 0 ] && [ -s "$out_pf_nft" ]; then
+        local final_pf_nft="${work}/final_pf.nft"
+        {
+            printf 'table ip %s\n' "$PF_NFT_TABLE"
+            printf 'delete table ip %s\n' "$PF_NFT_TABLE"
+            cat "$out_pf_nft"
+        } > "$final_pf_nft" || pf_failed=1
+
+        if [ "$pf_failed" -eq 0 ] && ! nft -c -f "$final_pf_nft"; then
+            log_err "端口转发 nftables 规则语法预检失败，已中止应用"
+            pf_failed=1
+        fi
+        if [ "$pf_failed" -eq 0 ]; then
+            if ! install -m 0644 "$final_pf_nft" "$PF_NFT"; then
+                pf_failed=1
+            elif ! nft -f "$PF_NFT"; then
+                log_err "加载端口转发 nftables 规则失败"
+                pf_failed=1
+            fi
+        fi
+        if [ "$pf_failed" -eq 0 ] && [ -f "$out_pf_dns_state" ]; then
+            install -m 0644 "$out_pf_dns_state" "$PF_DNS_STATE" || pf_failed=1
+        fi
+        if [ "$pf_failed" -eq 0 ]; then
+            sync_forward_sysctl 1 || pf_failed=1
+        fi
+        if [ "$pf_failed" -eq 0 ]; then
+            sync_pf_forward_compat 1 || pf_failed=1
+        fi
+        if [ "$pf_failed" -eq 0 ]; then
+            pf_active=1
+            log_ok "端口转发规则已原子替换并生效（表: table ip ${PF_NFT_TABLE}，共 ${META_PF_RULE_COUNT} 条）"
+        fi
+    else
+        clear_forward_table || pf_failed=1
+        if [ "$pf_failed" -eq 0 ]; then
+            if [ "$ENABLE_PF" = "yes" ]; then
+                log_info "当前无端口转发规则，已确保清空 table ip ${PF_NFT_TABLE}"
+            else
+                log_info "端口转发开关已关闭，已清空 table ip ${PF_NFT_TABLE}"
+            fi
+        fi
+    fi
+
+    # 只要 FW 或 PF 成功生效就保证调用 sync_systemd，修复半失败跳过持久化的问题
+    if [ "$fw_active" -eq 1 ] || [ "$pf_active" -eq 1 ]; then
+        sync_systemd || {
+            invalidate_session_caches || true
+            return 1
+        }
+    fi
+
+    if [ "$pf_failed" -ne 0 ]; then
+        sync_cron || true
+        invalidate_session_caches || true
+        return 1
+    fi
+
+    local pf_hash=""
+    pf_hash="$(compute_module_hash pf)" || return 1
+    write_applied_state_field "APPLIED_PF_HASH" "$pf_hash" || return 1
+
+    # 3) 规则生效后即时检查旧版残留（仅剩被引用旧 .conf 时仅打 WARN，不再反复弹窗打断）
+    local legacy_out=""
+    if legacy_out="$(detect_legacy_items 2>/dev/null)"; then
+        local has_actionable_legacy=0
+        local -A legacy_ref_map=()
+        local ref_tmp=""
+        if ref_tmp="$(mktemp "${TMPDIR:-/tmp}/setip-apply-refs.XXXXXX" 2>/dev/null)"; then
+            collect_proxy_host_ref_map > "$ref_tmp" || true
+            local rb rp
+            while IFS=$'\t' read -r rb rp || [ -n "${rb:-}" ]; do
+                [ -z "${rb:-}" ] && continue
+                [ -z "${rp:-}" ] && continue
+                legacy_ref_map[$rb]=1
+            done < "$ref_tmp"
+            rm -f -- "$ref_tmp" 2>/dev/null || true
+        fi
+
+        local legacy_line legacy_path legacy_base
+        while IFS= read -r legacy_line || [ -n "$legacy_line" ]; do
+            [ -z "$legacy_line" ] && continue
+            case "$legacy_line" in
+                "旧版 NPM 规则文件: "*)
+                    legacy_path="${legacy_line#旧版 NPM 规则文件: }"
+                    legacy_base="$(basename "$legacy_path")"
+                    if [ -z "${legacy_ref_map[$legacy_base]:-}" ]; then
+                        if [ "${PROXY_HOST_DIR_FOUND:-1}" -ne 0 ] || [ -n "${SETIP_NPM_PROXY_HOST_DIR:-}" ]; then
+                            has_actionable_legacy=1
+                        fi
+                    fi
+                    ;;
+                *)
+                    has_actionable_legacy=1
+                    ;;
+            esac
+        done <<< "$legacy_out"
+
+        if [ "$has_actionable_legacy" -eq 0 ]; then
+            log_warn "检测到仍被 NPM 站点引用（或无法核验引用）的旧版规则文件，已跳过交互提示（请先在 NPM 面板修改为简码文件名）:"
+            printf '%s\n' "$legacy_out" | sed 's/^/  - /' >&2
+        else
+            log_warn "检测到旧版 GeoIP 残留规则，可能与当前 setip 规则产生冲突:"
+            printf '%s\n' "$legacy_out" | sed 's/^/  - /' >&2
+            if [ -t 0 ]; then
+                if prompt_confirm "检测到旧版残留规则，是否立即清理以避免新旧规则冲突？ [Y/n]: " y; then
+                    cleanup_legacy || true
+                    invalidate_session_caches || true
+                else
+                    log_info "已跳过清理（可随时运行 setip cleanup-legacy 清理）"
+                fi
+            else
+                log_warn "非交互模式已跳过自动清理，建议运行 'setip cleanup-legacy' 清理旧版残留"
+            fi
+        fi
+    fi
+
+    # 4) 同步 NPM 规则
+    if [ "$ENABLE_NPM" = "yes" ]; then
+        if ! deploy_npm_confs "$gen_npm" "${work}/npm_bak"; then
+            sync_cron || true
+            invalidate_session_caches || true
+            return 1
+        fi
+    elif [ -d "$NPM_OUT_DIR" ]; then
+        local -a preserved_confs=()
+        local ng_was_set=0 pf_conf
+        shopt -q nullglob && ng_was_set=1
+        shopt -s nullglob
+        for pf_conf in "${NPM_OUT_DIR%/}"/*.conf; do
+            [ -f "$pf_conf" ] && preserved_confs+=("$pf_conf")
+        done
+        if [ "$ng_was_set" -eq 0 ]; then
+            shopt -u nullglob
+        fi
+        if [ "${#preserved_confs[@]}" -gt 0 ]; then
+            log_info "NPM 同步当前已关闭，已保留 ${NPM_OUT_DIR} 下原有 ${#preserved_confs[@]} 个 .conf 文件（不再自动更新）"
+        fi
+    fi
+
+    local npm_hash=""
+    npm_hash="$(compute_module_hash npm)" || return 1
+    write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" || return 1
+
+    sync_cron || return 1
+    invalidate_session_caches || true
+    if [ "$fw_skip_unconfirmed" -eq 0 ]; then
+        CONFIG_DIRTY=0
+    fi
+    _truncate_log_file "$LOG_FILE" 500
+    rm -rf -- "$work" 2>/dev/null || true
+    log_ok "全部配置已同步完成！"
+    return 0
+}
+
+apply_all() {
+    require_root || return 1
+    ensure_dependencies || return 1
+    _acquire_setip_lock || return 1
+    local rc=0
+    _apply_all_locked "$@" || rc=$?
+    _release_setip_lock
+    return "$rc"
+}
+
+_format_pf_dns_diff() {
+    local old_file="${1:-}"
+    local new_file="${2:-}"
+    [ -f "$new_file" ] || return 0
+    OLD_DNS_FILE="$old_file" NEW_DNS_FILE="$new_file" python3 - <<'PY' 2>/dev/null || true
+import json, os
+def load_map(path):
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+old_m = load_map(os.environ.get("OLD_DNS_FILE", ""))
+new_m = load_map(os.environ.get("NEW_DNS_FILE", ""))
+changes = []
+for k in sorted(set(old_m.keys()) | set(new_m.keys())):
+    ov = str(old_m.get(k, "")).strip()
+    nv = str(new_m.get(k, "")).strip()
+    if ov != nv:
+        changes.append(f"{k}: {ov or '(none)'} -> {nv or '(removed)'}")
+print(", ".join(changes))
+PY
+}
+
+_refresh_pf_dns_locked() {
+    load_config || return 1
+
+    if [ "$ENABLE_PF" != "yes" ] || [ "${#PF_RULES[@]}" -eq 0 ]; then
+        if [ -t 1 ]; then
+            log_info "当前未启用端口转发或无端口转发规则，无需刷新域名解析"
+        fi
+        _truncate_log_file "$PF_LOG_FILE" 500
+        _truncate_log_file "$LOG_FILE" 500
+        return 0
+    fi
+
+    local work
+    work="$(mktemp -d)" || {
+        log_err "创建临时工作目录失败"
+        return 1
+    }
+    CLEANUP_DIRS+=("$work")
+    local src_dir="${work}/src"
+    local gen_npm="${work}/npm"
+    local out_nft="${work}/body.nft"
+    local out_pf_nft="${work}/pf_body.nft"
+    local out_meta="${work}/meta.json"
+    local out_meta_tsv="${work}/meta.tsv"
+    local out_pf_dns_state="${work}/pf-dns.json"
+    mkdir -p "$src_dir" "$gen_npm" || return 1
+
+    _run_pf_only_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 1 "$out_meta_tsv" || return 1
+    _read_meta_tsv "$out_meta_tsv" "$out_meta" || return 1
+
+    if [ "$META_PF_RULE_COUNT" -eq 0 ] || [ ! -s "$out_pf_nft" ]; then
         if [ -t 1 ]; then
             log_info "当前无有效的端口转发规则"
         fi
         rm -rf -- "$work" 2>/dev/null || true
+        _truncate_log_file "$PF_LOG_FILE" 500
+        _truncate_log_file "$LOG_FILE" 500
         return 0
     fi
 
-    if command -v nft >/dev/null 2>&1 && nft list table ip "$PF_NFT_TABLE" >/dev/null 2>&1; then
+    local table_loaded=0
+    if _nft_table_exists ip "$PF_NFT_TABLE"; then
         table_loaded=1
     fi
 
-    if [ "$pf_dns_changed" = "True" ] || [ "$pf_dns_changed" = "true" ] || [ "$table_loaded" -eq 0 ]; then
+    if [ "$META_PF_DNS_CHANGED" = "True" ] || [ "$META_PF_DNS_CHANGED" = "true" ] || [ "$table_loaded" -eq 0 ]; then
+        local dns_diff_str=""
+        if [ "$META_PF_DNS_CHANGED" = "True" ] || [ "$META_PF_DNS_CHANGED" = "true" ]; then
+            dns_diff_str="$(_format_pf_dns_diff "$PF_DNS_STATE" "$out_pf_dns_state")"
+        fi
+
         local final_pf_nft="${work}/final_pf.nft"
         {
             printf 'table ip %s\n' "$PF_NFT_TABLE"
@@ -3050,17 +5171,36 @@ refresh_pf_dns() {
         sync_forward_sysctl 1 || return 1
         sync_pf_forward_compat 1 || return 1
         sync_systemd || return 1
-        log_ok "[$(date '+%Y-%m-%d %H:%M:%S')] 检测到端口转发目标域名解析变更，已刷新 table ip ${PF_NFT_TABLE}"
-    elif [ -t 1 ]; then
-        if [ "$pf_domain_count" -eq 0 ]; then
-            log_info "当前端口转发规则均为固定 IPv4 目标，无域名需要刷新"
+        if [ -n "$dns_diff_str" ]; then
+            log_ok "[$(date '+%Y-%m-%d %H:%M:%S')] 检测到端口转发目标域名解析变更 (${dns_diff_str})，已刷新 table ip ${PF_NFT_TABLE}"
         else
-            log_info "端口转发目标域名解析未发生变化（共 ${pf_domain_count} 个域名，table ip ${PF_NFT_TABLE} 已就绪）"
+            log_ok "[$(date '+%Y-%m-%d %H:%M:%S')] 检测到端口转发目标域名解析变更，已刷新 table ip ${PF_NFT_TABLE}"
+        fi
+    else
+        # 无论 DNS 是否变化均执行 DOCKER-USER/FORWARD 放行规则自愈
+        sync_pf_forward_compat 1 || true
+        if [ -t 1 ]; then
+            if [ "$META_PF_DOMAIN_COUNT" -eq 0 ]; then
+                log_info "当前端口转发规则均为固定 IPv4 目标，无域名需要刷新"
+            else
+                log_info "端口转发目标域名解析未发生变化（共 ${META_PF_DOMAIN_COUNT} 个域名，table ip ${PF_NFT_TABLE} 已就绪）"
+            fi
         fi
     fi
 
+    _truncate_log_file "$PF_LOG_FILE" 500
+    _truncate_log_file "$LOG_FILE" 500
     rm -rf -- "$work" 2>/dev/null || true
     return 0
+}
+
+refresh_pf_dns() {
+    require_root || return 1
+    _acquire_setip_lock || return 1
+    local rc=0
+    _refresh_pf_dns_locked || rc=$?
+    _release_setip_lock
+    return "$rc"
 }
 
 # ==================== NPM 自动检测与部署 ====================
@@ -3192,16 +5332,18 @@ detect_npm() {
                 DETECTED_NPM_MOUNT_TYPE="$best_mount_type"
                 return 0
             else
-                DETECTED_NPM_RUNTIME="$rt"
-                DETECTED_NPM_CONTAINER="$best_name"
-                DETECTED_NPM_STATUS="$best_status"
-                DETECTED_NPM_MOUNT_TYPE="${best_mount_type:-none}"
-                if [ -n "$best_data_dir" ] || [ -n "$best_out_dir" ]; then
-                    log_warn "检测到 ${rt} 容器 '${best_name}' (${best_status})，但宿主机挂载路径 '${best_data_dir:-$best_out_dir}' (${best_mount_type:-unknown}) 不存在或不可访问，未自动采用默认目录；请在菜单中手动配置宿主机目录。"
-                else
-                    log_warn "检测到 ${rt} 容器 '${best_name}' (${best_status})，但未找到 /data 或 /data/geoip 宿主机挂载目录，未自动采用默认目录；请确认容器挂载配置或在菜单中手动指定。"
+                # 不提前 return 0：保留告警日志并继续探测后续运行时（Podman / 原生目录），避免废弃容器阻断检测
+                if [ "$DETECTED_NPM_RUNTIME" = "none" ]; then
+                    DETECTED_NPM_RUNTIME="$rt"
+                    DETECTED_NPM_CONTAINER="$best_name"
+                    DETECTED_NPM_STATUS="$best_status"
+                    DETECTED_NPM_MOUNT_TYPE="${best_mount_type:-none}"
                 fi
-                return 0
+                if [ -n "$best_data_dir" ] || [ -n "$best_out_dir" ]; then
+                    log_warn "检测到 ${rt} 容器 '${best_name}' (${best_status})，但宿主机挂载路径 '${best_data_dir:-$best_out_dir}' (${best_mount_type:-unknown}) 不存在或不可访问，未自动采用默认目录；将继续探测其他环境（也可在菜单中手动配置宿主机目录）。"
+                else
+                    log_warn "检测到 ${rt} 容器 '${best_name}' (${best_status})，但未找到 /data 或 /data/geoip 宿主机挂载目录，未自动采用默认目录；将继续探测其他环境（请确认容器挂载配置或在菜单中手动指定）。"
+                fi
             fi
         fi
     done
@@ -3256,15 +5398,43 @@ print_npm_detection() {
     fi
 }
 
+_restore_npm_backup() {
+    local target_out_dir="$1"
+    local backup_dir="$2"
+    if ! validate_safe_path "$target_out_dir"; then
+        return 1
+    fi
+    local ng_was_set=0
+    shopt -q nullglob && ng_was_set=1
+    shopt -s nullglob
+    local -a cur_files=("$target_out_dir"/*.conf)
+    local -a bak_files=("$backup_dir"/*.conf)
+    if [ "$ng_was_set" -eq 0 ]; then
+        shopt -u nullglob
+    fi
+    if [ "${#cur_files[@]}" -gt 0 ]; then
+        rm -f -- "${cur_files[@]}" || true
+    fi
+    if [ "${#bak_files[@]}" -gt 0 ]; then
+        cp -a "${bak_files[@]}" "$target_out_dir/" || return 1
+    fi
+    return 0
+}
+
 deploy_npm_confs() {
     local gen_npm="$1"
     local backup_dir="$2"
 
-    # 先确定 NPM 运行方式与目标目录（NPM_RUNTIME=auto 时优先在写入前解析目录）
+    # 先确定 NPM 运行方式与目标目录（NPM_RUNTIME=auto 时仅存局部变量，待校验与部署全部成功后再回写持久化）
     local runtime="$NPM_RUNTIME"
     local container="$NPM_CONTAINER"
     local target_out_dir
     target_out_dir="$(strip_trailing_slash "$NPM_OUT_DIR")"
+    local eff_include_prefix
+    eff_include_prefix="$(strip_trailing_slash "$NPM_INCLUDE_PREFIX")"
+    local auto_detected_dir_changed=0
+    local detected_new_out_dir=""
+    local detected_new_include_prefix=""
 
     if [ "$runtime" = "auto" ]; then
         detect_npm
@@ -3275,14 +5445,19 @@ deploy_npm_confs() {
             elif [ "$runtime" = "native" ]; then
                 container=""
             fi
-            if [ "$target_out_dir" = "/opt/npm/data/geoip" ] && [ -n "$DETECTED_NPM_OUT_DIR" ] && [ "$DETECTED_NPM_OUT_DIR" != "$target_out_dir" ]; then
-                target_out_dir="$(strip_trailing_slash "$DETECTED_NPM_OUT_DIR")"
-                NPM_OUT_DIR="$target_out_dir"
-                if [ -n "$DETECTED_NPM_INCLUDE_PREFIX" ]; then
-                    NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
+            if [ "$target_out_dir" = "/opt/npm/data/geoip" ] && [ -n "$DETECTED_NPM_OUT_DIR" ]; then
+                local clean_detected_out
+                clean_detected_out="$(strip_trailing_slash "$DETECTED_NPM_OUT_DIR")"
+                if [ -n "$clean_detected_out" ] && [ "$clean_detected_out" != "$target_out_dir" ]; then
+                    target_out_dir="$clean_detected_out"
+                    detected_new_out_dir="$target_out_dir"
+                    if [ -n "$DETECTED_NPM_INCLUDE_PREFIX" ]; then
+                        eff_include_prefix="$(strip_trailing_slash "$DETECTED_NPM_INCLUDE_PREFIX")"
+                        detected_new_include_prefix="$eff_include_prefix"
+                    fi
+                    auto_detected_dir_changed=1
+                    log_info "NPM_RUNTIME=auto 自动检测到规则输出目录: ${target_out_dir}"
                 fi
-                save_config || true
-                log_info "NPM_RUNTIME=auto 自动检测到规则输出目录: ${target_out_dir}"
             fi
         fi
     fi
@@ -3299,8 +5474,8 @@ deploy_npm_confs() {
     local ng_was_set=0
     shopt -q nullglob && ng_was_set=1
     shopt -s nullglob
-    local existing_files=("$target_out_dir"/*.conf)
-    local new_files=("$gen_npm"/*.conf)
+    local -a existing_files=("$target_out_dir"/*.conf)
+    local -a new_files=("$gen_npm"/*.conf)
     if [ "$ng_was_set" -eq 0 ]; then
         shopt -u nullglob
     fi
@@ -3309,27 +5484,93 @@ deploy_npm_confs() {
         cp -a "${existing_files[@]}" "$backup_dir/" || return 1
     fi
 
-    # 检查并清理陈旧/已删除的 .conf 文件（若仍被 proxy_host 引用则保留并强警告）
-    local f base stem refs
+    # 检查并清理陈旧/已删除的 .conf 文件（单次扫描全量引用映射表，循环内 O(1) 查表）
+    local -a stale_files=()
+    local f base
     for f in ${existing_files[@]+"${existing_files[@]}"}; do
         base="$(basename "$f")"
         if [ ! -f "${gen_npm}/${base}" ]; then
-            if refs="$(find_proxy_host_refs "$base")"; then
-                stem="${base%.conf}"
-                if [ "$NPM_ALL_PROVINCES" != "yes" ] && [ -n "$stem" ] && [ "${stem,,}" != "china" ] && [ "${stem,,}" != "cn" ] && [ -n "${PROV_SHORT_TO_CODE[${stem,,}]:-}" ]; then
-                    log_warn "保留单省规则文件 ${base}：检测到站点配置仍在引用 (${refs//$'\n'/, })；注意：关闭 NPM_ALL_PROVINCES 后该文件将停止自动更新！如需保持自动更新，请在「5. 高级设置」重新开启全 34 省生成或将其添加为自定义组。"
-                else
-                    log_warn "保留旧规则文件 ${base}：检测到 NPM 站点配置仍在引用 (${refs//$'\n'/, })！请先在 NPM 面板更新引用路径，避免 Nginx 报错。"
-                fi
-            else
-                rm -f -- "$f"
-                log_info "已清理未被引用的旧 NPM 文件: ${base}"
-            fi
+            stale_files+=("$f")
         fi
     done
 
+    if [ "${#stale_files[@]}" -gt 0 ]; then
+        local -A ref_map=()
+        local -A ref_seen=()
+        local ref_tmp=""
+        if ! ref_tmp="$(mktemp "${TMPDIR:-/tmp}/setip-npm-refs.XXXXXX")"; then
+            log_err "创建站点引用扫描临时文件失败"
+            return 1
+        fi
+        # 在当前 shell 中执行采集，确保 PROXY_HOST_DIR_FOUND 状态完整回传
+        local saved_npm_out_dir="$NPM_OUT_DIR"
+        local saved_npm_runtime="$NPM_RUNTIME"
+        NPM_OUT_DIR="$target_out_dir"
+        NPM_RUNTIME="$runtime"
+        collect_proxy_host_ref_map > "$ref_tmp" || true
+        NPM_OUT_DIR="$saved_npm_out_dir"
+        NPM_RUNTIME="$saved_npm_runtime"
+
+        local ref_base ref_path ref_key
+        while IFS=$'\t' read -r ref_base ref_path || [ -n "${ref_base:-}" ]; do
+            [ -z "${ref_base:-}" ] && continue
+            [ -z "${ref_path:-}" ] && continue
+            ref_key="${ref_base}"$'\t'"${ref_path}"
+            if [ -z "${ref_seen[$ref_key]:-}" ]; then
+                ref_seen[$ref_key]=1
+                if [ -n "${ref_map[$ref_base]:-}" ]; then
+                    ref_map[$ref_base]="${ref_map[$ref_base]}, ${ref_path}"
+                else
+                    ref_map[$ref_base]="$ref_path"
+                fi
+            fi
+        done < "$ref_tmp"
+        rm -f -- "$ref_tmp"
+
+        if [ "${PROXY_HOST_DIR_FOUND:-1}" -eq 0 ] && [ -z "${SETIP_NPM_PROXY_HOST_DIR:-}" ]; then
+            local -a kept_stale_names=()
+            for f in "${stale_files[@]}"; do
+                kept_stale_names+=("$(basename "$f")")
+            done
+            log_warn "未检测到 NPM/Nginx 站点配置目录，为防误删已保守保留旧规则文件: ${kept_stale_names[*]}（如需自动清理，请确保宿主机挂载完整 /data 目录或显式设置 SETIP_NPM_PROXY_HOST_DIR）"
+        else
+            local stem refs
+            for f in "${stale_files[@]}"; do
+                base="$(basename "$f")"
+                refs="${ref_map[$base]:-}"
+                if [ -n "$refs" ]; then
+                    stem="${base%.conf}"
+                    if [ "$NPM_ALL_PROVINCES" != "yes" ] && [ -n "$stem" ] && [ "${stem,,}" != "china" ] && [ "${stem,,}" != "cn" ] && [ -n "${PROV_SHORT_TO_CODE[${stem,,}]:-}" ]; then
+                        log_warn "保留单省规则文件 ${base}：检测到站点配置仍在引用 (${refs})；注意：关闭 NPM_ALL_PROVINCES 后该文件将停止自动更新！如需保持自动更新，请在菜单 3 -> 7 重新开启全 34 省生成或将其添加为自定义组。"
+                    else
+                        log_warn "保留旧规则文件 ${base}：检测到 NPM 站点配置仍在引用 (${refs})！请先在 NPM 面板更新引用路径，避免 Nginx 报错。"
+                    fi
+                else
+                    if ! rm -f -- "$f"; then
+                        log_err "删除旧 NPM 规则文件失败: ${base}，正在自动回滚 ${target_out_dir} ..."
+                        if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
+                            log_warn "已回滚到之前的 NPM 规则文件，请检查目录权限"
+                        else
+                            log_err "自动回滚 NPM 规则文件失败，备份仍保留于 ${backup_dir}"
+                        fi
+                        return 1
+                    fi
+                    log_info "已清理未被引用的旧 NPM 文件: ${base}"
+                fi
+            done
+        fi
+    fi
+
     if [ "${#new_files[@]}" -gt 0 ]; then
-        cp -a "${new_files[@]}" "$target_out_dir/" || return 1
+        if ! cp -a "${new_files[@]}" "$target_out_dir/"; then
+            log_err "部署新 NPM 规则文件至 ${target_out_dir} 失败，正在自动回滚..."
+            if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
+                log_warn "已回滚到之前的 NPM 规则文件，请检查磁盘空间与目录权限"
+            else
+                log_err "自动回滚 NPM 规则文件失败，备份仍保留于 ${backup_dir}"
+            fi
+            return 1
+        fi
     fi
 
     local reload_needed=0
@@ -3342,6 +5583,12 @@ deploy_npm_confs() {
                     log_ok "NPM (${runtime}:${container}) 配置校验通过并已重载"
                 else
                     log_warn "NPM (${runtime}:${container}) 配置校验通过，但 nginx -s reload 执行失败（请检查容器内 Nginx 进程状态）"
+                fi
+                # 容器内挂载可达性探针（仅告警不阻断）
+                local probe_prefix="${eff_include_prefix:-/data/geoip}"
+                local probe_file="${probe_prefix%/}/china.conf"
+                if ! "$runtime" exec "$container" test -f "$probe_file" >/dev/null 2>&1; then
+                    log_warn "容器 '${container}' 内未找到 ${probe_file}：宿主机规则目录 (${target_out_dir}) 与容器内 NPM_INCLUDE_PREFIX (${probe_prefix}) 可能映射不一致，请核对容器挂载配置！"
                 fi
             else
                 check_ok=0
@@ -3370,29 +5617,206 @@ deploy_npm_confs() {
 
     if [ "$reload_needed" -eq 1 ] && [ "$check_ok" -eq 0 ]; then
         log_err "Nginx 配置校验失败，正在自动回滚 ${target_out_dir} ..."
-        if validate_safe_path "$target_out_dir"; then
-            ng_was_set=0
-            shopt -q nullglob && ng_was_set=1
-            shopt -s nullglob
-            local cur_files=("$target_out_dir"/*.conf)
-            local bak_files=("$backup_dir"/*.conf)
-            if [ "$ng_was_set" -eq 0 ]; then
-                shopt -u nullglob
-            fi
-            if [ "${#cur_files[@]}" -gt 0 ]; then
-                rm -f -- "${cur_files[@]}"
-            fi
-            if [ "${#bak_files[@]}" -gt 0 ]; then
-                cp -a "${bak_files[@]}" "$target_out_dir/"
-            fi
+        if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
+            log_warn "已回滚到之前的 NPM 规则文件，请检查 NPM 配置"
+        else
+            log_err "自动回滚 NPM 规则文件失败，备份仍保留于 ${backup_dir}"
         fi
-        log_warn "已回滚到之前的 NPM 规则文件，请检查 NPM 配置"
         return 1
     fi
+
+    # 仅在路径校验、文件部署与 Nginx 校验全部成功后回写自动检测目录并持久化配置
+    if [ "$auto_detected_dir_changed" -eq 1 ]; then
+        NPM_OUT_DIR="$detected_new_out_dir"
+        if [ -n "$detected_new_include_prefix" ]; then
+            NPM_INCLUDE_PREFIX="$detected_new_include_prefix"
+        fi
+        save_config || true
+    fi
+
     return 0
 }
 
-# ==================== 内部展示与检测辅助 ====================
+# ==================== NPM 引用清单 ====================
+show_npm_cheatsheet() {
+    local out_dir inc_prefix
+    out_dir="$(strip_trailing_slash "$NPM_OUT_DIR")"
+    inc_prefix="$(strip_trailing_slash "$NPM_INCLUDE_PREFIX")"
+
+    # 单次扫描全部 NPM/Nginx 站点配置，获取每个 .conf 被引用的站点数量与配置文件名
+    local -A ref_counts=()
+    local -A ref_files=()
+    local -A ref_seen=()
+    local -A known_geoip_confs=()
+    known_geoip_confs[china.conf]=1
+    known_geoip_confs[cn.conf]=1
+
+    local ref_tmp=""
+    if ref_tmp="$(mktemp "${TMPDIR:-/tmp}/setip-npm-refs.XXXXXX" 2>/dev/null)"; then
+        collect_proxy_host_ref_map > "$ref_tmp" || true
+        local ref_base ref_path ref_key ref_file_name ref_cur
+        while IFS=$'\t' read -r ref_base ref_path || [ -n "${ref_base:-}" ]; do
+            [ -z "${ref_base:-}" ] && continue
+            [ -z "${ref_path:-}" ] && continue
+            ref_key="${ref_base}"$'\t'"${ref_path}"
+            if [ -z "${ref_seen[$ref_key]:-}" ]; then
+                ref_seen[$ref_key]=1
+                ref_cur="${ref_counts[$ref_base]:-0}"
+                ref_counts[$ref_base]=$((ref_cur + 1))
+                ref_file_name="$(basename "$ref_path")"
+                if [ -n "${ref_files[$ref_base]:-}" ]; then
+                    ref_files[$ref_base]="${ref_files[$ref_base]}, ${ref_file_name}"
+                else
+                    ref_files[$ref_base]="$ref_file_name"
+                fi
+            fi
+        done < "$ref_tmp"
+        rm -f -- "$ref_tmp"
+    fi
+
+    local has_pending=0
+    local fname suffix ref_n
+
+    printf '\n%s==================== NPM 面板引用清单 ====================%s\n' "$C_CYAN" "$C_RESET"
+    if [ "$ENABLE_NPM" != "yes" ]; then
+        printf '%s[注意] 当前 NPM 规则开关为关闭状态，以下引用清单仅作预览；请先在菜单 3 开启 NPM 并确认生效（或主菜单选 5 同步应用）。%s\n\n' "$C_YELLOW" "$C_RESET"
+    fi
+    printf '在 NPM 后台 -> Proxy Hosts -> 目标域名 -> Advanced -> Custom Nginx Configuration 中粘贴:\n\n'
+
+    printf '%s[内置全国规则]%s\n' "$C_BOLD" "$C_RESET"
+    local builtin_item builtin_name builtin_desc builtin_pad
+    for builtin_item in "china|   |仅允许中国大陆（不含港澳台）" "cn|      |允许中国（含港澳台）"; do
+        IFS='|' read -r builtin_name builtin_pad builtin_desc <<< "$builtin_item"
+        fname="${builtin_name}.conf"
+        suffix=""
+        if [ ! -f "${out_dir%/}/${fname}" ]; then
+            suffix="${suffix} [待生成]"
+            has_pending=1
+        fi
+        ref_n="${ref_counts[$fname]:-0}"
+        if [ "$ref_n" -gt 0 ]; then
+            suffix="${suffix} (已被 ${ref_n} 个站点引用)"
+        fi
+        printf '  include %s/%s;%s # %s%s\n' "${inc_prefix%/}" "$fname" "$builtin_pad" "$builtin_desc" "$suffix"
+    done
+    printf '\n'
+
+    local r codes target has_custom=0
+    for r in ${RULES[@]+"${RULES[@]}"}; do
+        IFS='|' read -r codes target <<< "$r"
+        if ! is_port_target "$target"; then
+            if [ "$has_custom" -eq 0 ]; then
+                printf '%s[自定义多省合并组]%s\n' "$C_BOLD" "$C_RESET"
+                has_custom=1
+            fi
+            fname="${target}.conf"
+            known_geoip_confs[$fname]=1
+            suffix=""
+            if [ ! -f "${out_dir%/}/${fname}" ]; then
+                suffix="${suffix} [待生成]"
+                has_pending=1
+            fi
+            ref_n="${ref_counts[$fname]:-0}"
+            if [ "$ref_n" -gt 0 ]; then
+                suffix="${suffix} (已被 ${ref_n} 个站点引用)"
+            fi
+            printf '  include %s/%s;    # %s%s\n' "${inc_prefix%/}" "$fname" "$(format_regions_display "$codes")" "$suffix"
+        fi
+    done
+    if [ "$has_custom" -eq 1 ]; then
+        printf '\n'
+    fi
+
+    if [ "$NPM_ALL_PROVINCES" = "yes" ]; then
+        printf '%s[单省规则（已开启全 34 省生成，均使用 2 位拼音简码）]%s\n' "$C_BOLD" "$C_RESET"
+        local item name short
+        local prov_has_extra=0
+        for item in "${PROVINCE_LIST[@]}"; do
+            IFS='|' read -r _ _ _ short <<< "$item"
+            fname="${short}.conf"
+            known_geoip_confs[$fname]=1
+            if [ ! -f "${out_dir%/}/${fname}" ] || [ "${ref_counts[$fname]:-0}" -gt 0 ]; then
+                prov_has_extra=1
+            fi
+        done
+
+        if [ "$prov_has_extra" -eq 0 ]; then
+            local count=0
+            for item in "${PROVINCE_LIST[@]}"; do
+                IFS='|' read -r _ _ name short <<< "$item"
+                printf '  include %s/%s.conf; # %s' "${inc_prefix%/}" "$short" "$name"
+                count=$((count + 1))
+                if [ $((count % 2)) -eq 0 ]; then
+                    printf '\n'
+                else
+                    if [ "${#name}" -eq 3 ]; then
+                        printf '   '
+                    else
+                        printf '     '
+                    fi
+                fi
+            done
+            if [ $((count % 2)) -ne 0 ]; then
+                printf '\n'
+            fi
+        else
+            for item in "${PROVINCE_LIST[@]}"; do
+                IFS='|' read -r _ _ name short <<< "$item"
+                fname="${short}.conf"
+                suffix=""
+                if [ ! -f "${out_dir%/}/${fname}" ]; then
+                    suffix="${suffix} [待生成]"
+                    has_pending=1
+                fi
+                ref_n="${ref_counts[$fname]:-0}"
+                if [ "$ref_n" -gt 0 ]; then
+                    suffix="${suffix} (已被 ${ref_n} 个站点引用)"
+                fi
+                printf '  include %s/%s;    # %s%s\n' "${inc_prefix%/}" "$fname" "$name" "$suffix"
+            done
+        fi
+        printf '\n'
+    else
+        printf '%s[提示]%s 全 34 省自动生成当前为关闭状态，可在「菜单 3 -> 7」中开启。\n\n' "$C_YELLOW" "$C_RESET"
+    fi
+
+    # 汇总当前被站点引用的 GeoIP .conf（过滤非 GeoIP 的 Nginx 公共 include）
+    if [ "${#ref_counts[@]}" -gt 0 ]; then
+        local -a matched_ref_keys=()
+        local k
+        for k in "${!ref_counts[@]}"; do
+            if [ -n "${known_geoip_confs[$k]:-}" ] || [ -f "${out_dir%/}/${k}" ]; then
+                matched_ref_keys+=("$k")
+            fi
+        done
+        if [ "${#matched_ref_keys[@]}" -gt 0 ]; then
+            local -a sorted_ref_keys=()
+            mapfile -t sorted_ref_keys < <(printf '%s\n' "${matched_ref_keys[@]}" | LC_ALL=C sort)
+            printf '%s[站点引用汇总]%s\n' "$C_BOLD" "$C_RESET"
+            for k in "${sorted_ref_keys[@]}"; do
+                printf '  %s <- %s (共 %d 个站点)\n' "$k" "${ref_files[$k]:-}" "${ref_counts[$k]:-0}"
+            done
+            printf '\n'
+        fi
+    fi
+
+    printf '%s[注意事项]%s\n' "$C_YELLOW" "$C_RESET"
+    printf '  1. 宿主机规则目录: %s（容器内映射: %s）\n' "$NPM_OUT_DIR" "$NPM_INCLUDE_PREFIX"
+    if [ "$has_pending" -eq 1 ]; then
+        printf '  2. 标注 [待生成] 的规则文件尚未写入磁盘，请先在菜单 3 确认生效或在主菜单选 5（或执行 setip apply --npm）后再粘贴至 NPM。\n'
+        printf '  3. 若域名套用了 Cloudflare CDN 代理，需先在 Nginx 配置 set_real_ip_from 还原真实客户端 IP，\n'
+        printf '     或直接使用 Cloudflare WAF 地区规则，否则 allow/deny 匹配的是 CF 节点 IP。\n'
+    else
+        printf '  2. 若域名套用了 Cloudflare CDN 代理，需先在 Nginx 配置 set_real_ip_from 还原真实客户端 IP，\n'
+        printf '     或直接使用 Cloudflare WAF 地区规则，否则 allow/deny 匹配的是 CF 节点 IP。\n'
+    fi
+    printf '==========================================================\n'
+}
+
+# ==================== 内部展示、缓存与检测辅助 ====================
+_BANNER_CACHED_CLIENT_IP=""
+_BANNER_CACHED_CLIENT_PROV=""
+
 pause_if_tty() {
     if [ -t 0 ]; then
         printf '\n按回车键继续... '
@@ -3400,11 +5824,82 @@ pause_if_tty() {
     fi
 }
 
+_flush_last_notice() {
+    if [ -n "${LAST_NOTICE:-}" ]; then
+        case "${LAST_NOTICE_LEVEL:-info}" in
+            ok)   log_ok "$LAST_NOTICE" ;;
+            warn) log_warn "$LAST_NOTICE" ;;
+            err)  log_err "$LAST_NOTICE" ;;
+            *)    log_info "$LAST_NOTICE" ;;
+        esac
+        LAST_NOTICE=""
+        LAST_NOTICE_LEVEL=""
+    fi
+}
+
+_get_cached_legacy_out() {
+    if [ "${CACHED_LEGACY_CHECKED:-0}" -eq 0 ]; then
+        CACHED_LEGACY_OUT="$(detect_legacy_items 2>/dev/null || true)"
+        CACHED_LEGACY_CHECKED=1
+    fi
+    if [ -n "${CACHED_LEGACY_OUT:-}" ]; then
+        printf '%s\n' "$CACHED_LEGACY_OUT"
+        return 0
+    fi
+    return 1
+}
+
+_detect_client_ip_for_banner() {
+    local ssh_conn="${SSH_CONNECTION:-}"
+    local ssh_cli="${SSH_CLIENT:-}"
+    local env_line="" ip=""
+    local -a parts=()
+    if [ -z "$ssh_conn" ] && [ -z "$ssh_cli" ]; then
+        env_line="$(detect_ssh_client_env 2>/dev/null || true)"
+        case "$env_line" in
+            SSH_CONNECTION=*) ssh_conn="${env_line#SSH_CONNECTION=}" ;;
+            SSH_CLIENT=*) ssh_cli="${env_line#SSH_CLIENT=}" ;;
+        esac
+    fi
+    if [ -n "$ssh_conn" ]; then
+        read -ra parts <<< "$ssh_conn" || true
+        ip="${parts[0]:-}"
+    elif [ -n "$ssh_cli" ]; then
+        read -ra parts <<< "$ssh_cli" || true
+        ip="${parts[0]:-}"
+    fi
+    if [[ "${ip,,}" == ::ffff:* ]]; then
+        ip="${ip:7}"
+    fi
+    printf '%s' "$ip"
+}
+
+_get_pf_dns_tsv() {
+    [ -s "$PF_DNS_STATE" ] || return 0
+    PF_DNS_FILE="$PF_DNS_STATE" python3 - <<'PY' 2>/dev/null || true
+import json
+import os
+
+try:
+    with open(os.environ["PF_DNS_FILE"], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if isinstance(k, str) and isinstance(v, str):
+                dk = k.strip().rstrip(".").lower()
+                dv = v.strip()
+                if dk and dv:
+                    print(f"{dk}\t{dv}")
+except Exception:
+    pass
+PY
+}
+
 _is_ssh_port() {
     local check_port="$1"
-    local ssh_ports sp
+    local ssh_ports="" sp
     local -a ssh_arr=()
-    ssh_ports="$(detect_ssh_ports 2>/dev/null || true)"
+    ssh_ports="$(detect_ssh_ports_cached 2>/dev/null || true)"
     read -ra ssh_arr <<< "$ssh_ports"
     for sp in ${ssh_arr[@]+"${ssh_arr[@]}"}; do
         if [ "$sp" = "$check_port" ]; then
@@ -3417,9 +5912,11 @@ _is_ssh_port() {
 _format_ports_with_ssh_tag() {
     local ports_str="$1"
     local ssh_ports="$2"
+    local norm_ports=""
+    norm_ports="$(normalize_list_input "$ports_str")"
     local -a pts=() ssh_arr=() out=()
     local p sp is_ssh
-    read -ra pts <<< "$ports_str"
+    read -ra pts <<< "$norm_ports"
     read -ra ssh_arr <<< "$ssh_ports"
     for p in ${pts[@]+"${pts[@]}"}; do
         is_ssh=0
@@ -3440,12 +5937,13 @@ _format_ports_with_ssh_tag() {
 
 _get_port_geoip_display() {
     local check_port="$1"
-    local r codes target t
+    local r codes target norm_target t
     local -a toks=()
     for r in ${RULES[@]+"${RULES[@]}"}; do
         IFS='|' read -r codes target <<< "$r"
         if is_port_target "$target"; then
-            read -ra toks <<< "$target"
+            norm_target="$(normalize_list_input "$target")"
+            read -ra toks <<< "$norm_target"
             for t in ${toks[@]+"${toks[@]}"}; do
                 if [ "$t" = "$check_port" ]; then
                     format_regions_display "$codes"
@@ -3460,16 +5958,17 @@ _get_port_geoip_display() {
 _replace_port_in_fw_rules() {
     local old_port="$1"
     local new_port="$2"
-    local i r codes target t changed
+    local i r codes target norm_target t changed
     local -a toks=() next_toks=()
     for ((i = 0; i < ${#RULES[@]}; i++)); do
         r="${RULES[$i]}"
         IFS='|' read -r codes target <<< "$r"
         if is_port_target "$target"; then
-            read -ra toks <<< "$target"
+            norm_target="$(normalize_list_input "$target")"
+            read -ra toks <<< "$norm_target"
             next_toks=()
             changed=0
-            for t in "${toks[@]}"; do
+            for t in ${toks[@]+"${toks[@]}"}; do
                 if [ "$t" = "$old_port" ]; then
                     next_toks+=("$new_port")
                     changed=1
@@ -3493,67 +5992,2205 @@ _is_local_port_listening() {
 }
 
 _is_valid_pf_label() {
-    local label="$1"
-    [[ "$label" =~ ^[A-Za-z0-9_.-]+$ ]]
+    local label="${1:-}"
+    [ -n "$label" ] || return 1
+    case "$label" in
+        *'|'*|*$'\n'*|*$'\r'*|*$'\t'*) return 1 ;;
+    esac
+    if [[ "$label" =~ [[:cntrl:]] ]]; then
+        return 1
+    fi
+    if [[ "$label" =~ ^[[:space:]] ]] || [[ "$label" =~ [[:space:]]$ ]]; then
+        return 1
+    fi
+    return 0
 }
 
-# ==================== 状态展示与 NPM 清单 ====================
-show_npm_cheatsheet() {
-    printf '\n%s==================== NPM 面板引用清单 ====================%s\n' "$C_CYAN" "$C_RESET"
-    if [ "$ENABLE_NPM" != "yes" ]; then
-        printf '%s[注意] 当前 NPM 规则开关为关闭状态，以下引用清单仅作预览；请先在菜单 3 开启 NPM 并选 6 立即应用。%s\n\n' "$C_YELLOW" "$C_RESET"
-    fi
-    printf '在 NPM 后台 -> Proxy Hosts -> 目标域名 -> Advanced -> Custom Nginx Configuration 中粘贴:\n\n'
+# 紧凑省表 + ? 展开全表 + 字段级重试 + q 取消
+# 返回码: 0=成功写入 $out_var, 1=用户取消, 2=EOF
+_prompt_regions_input() {
+    local _pri_out_var="$1"
+    local _pri_prompt="$2"
+    local _pri_default="${3:-}"
+    local _pri_raw="" _pri_parsed="" _pri_rc=0
 
-    printf '%s[内置全国规则]%s\n' "$C_BOLD" "$C_RESET"
-    printf '  include %s/china.conf;    # 仅允许中国大陆（不含港澳台）\n' "$NPM_INCLUDE_PREFIX"
-    printf '  include %s/cn.conf;       # 允许中国（含港澳台）\n\n' "$NPM_INCLUDE_PREFIX"
-
-    local r codes target has_custom=0
-    for r in ${RULES[@]+"${RULES[@]}"}; do
-        IFS='|' read -r codes target <<< "$r"
-        if ! is_port_target "$target"; then
-            if [ "$has_custom" -eq 0 ]; then
-                printf '%s[自定义多省合并组]%s\n' "$C_BOLD" "$C_RESET"
-                has_custom=1
+    print_province_table compact
+    while true; do
+        _pri_rc=0
+        prompt_read _pri_raw "$_pri_prompt" "" 1 || _pri_rc=$?
+        if [ "$_pri_rc" -eq 2 ]; then
+            return 2
+        elif [ "$_pri_rc" -eq 1 ]; then
+            return 1
+        fi
+        if [ "$_pri_raw" = "?" ] || [ "$_pri_raw" = "？" ]; then
+            print_province_table full
+            continue
+        fi
+        if [ -z "$_pri_raw" ]; then
+            if [ -n "$_pri_default" ]; then
+                printf -v "$_pri_out_var" '%s' "$_pri_default"
+                return 0
             fi
-            printf '  include %s/%s.conf;    # %s\n' "$NPM_INCLUDE_PREFIX" "$target" "$(format_regions_display "$codes")"
+            log_err "地区输入不能为空（输入 ? 查看完整 34 省列表，输入 q 取消）"
+            continue
+        fi
+        if _pri_parsed="$(parse_regions_input "$_pri_raw")"; then
+            printf -v "$_pri_out_var" '%s' "$_pri_parsed"
+            return 0
         fi
     done
-    if [ "$has_custom" -eq 1 ]; then
-        printf '\n'
+}
+
+# 统一原地局部生效助手（返回 0=已生效, 1=生效失败, 2=用户选择暂存）
+prompt_apply_modules() {
+    local scope="${1:-fw}"
+    local label=""
+    case "$scope" in
+        fw)     label="防火墙" ;;
+        pf)     label="端口转发" ;;
+        npm)    label="NPM" ;;
+        fw+npm) label="防火墙 + NPM" ;;
+        pf+fw)  label="端口转发 + 防火墙" ;;
+        fw+pf)  label="防火墙 + 端口转发" ;;
+        all)    label="全部模块" ;;
+        *)      label="$scope" ;;
+    esac
+
+    if ! prompt_confirm "立即生效至 ${label}？ [Y/n]: " y; then
+        CONFIG_DIRTY=1
+        set_last_notice info "配置已保存，可稍后在主菜单选 5 统一生效"
+        return 2
     fi
 
-    if [ "$NPM_ALL_PROVINCES" = "yes" ]; then
-        printf '%s[单省规则（已开启全 34 省生成，均使用 2 位拼音简码）]%s\n' "$C_BOLD" "$C_RESET"
-        local item name short count=0
-        for item in "${PROVINCE_LIST[@]}"; do
-            IFS='|' read -r _ _ name short <<< "$item"
-            printf '  include %s/%s.conf; # %s' "$NPM_INCLUDE_PREFIX" "$short" "$name"
-            count=$((count + 1))
-            if [ $((count % 2)) -eq 0 ]; then
-                printf '\n'
-            else
-                if [ "${#name}" -eq 3 ]; then
-                    printf '   '
+    local ok=1
+    case "$scope" in
+        fw)
+            apply_fw_only prefer_cache || ok=0
+            ;;
+        pf)
+            apply_pf_only || ok=0
+            ;;
+        npm)
+            apply_npm_only prefer_cache || ok=0
+            ;;
+        fw+npm)
+            apply_fw_only prefer_cache || ok=0
+            if [ "$ENABLE_NPM" = "yes" ]; then
+                apply_npm_only prefer_cache || ok=0
+            fi
+            ;;
+        pf+fw)
+            apply_pf_only || ok=0
+            apply_fw_only prefer_cache || ok=0
+            ;;
+        fw+pf)
+            apply_fw_only prefer_cache || ok=0
+            apply_pf_only || ok=0
+            ;;
+        all)
+            apply_all prefer_cache || ok=0
+            ;;
+        *)
+            apply_all prefer_cache || ok=0
+            ;;
+    esac
+
+    local rem_dirty=""
+    rem_dirty="$(get_dirty_modules 2>/dev/null || true)"
+    if [ -z "$rem_dirty" ]; then
+        CONFIG_DIRTY=0
+    else
+        CONFIG_DIRTY=1
+    fi
+
+    if [ "$ok" -eq 1 ]; then
+        set_last_notice ok "配置已保存并即时生效至 ${label}"
+        return 0
+    fi
+    set_last_notice warn "配置已保存，但生效至 ${label} 时出现异常，可检查上方日志后在主菜单选 5 重试"
+    return 1
+}
+
+# ==================== 状态面板与护栏 ====================
+print_status_banner() {
+    _flush_last_notice
+
+    local ssh_ports="" client_ip="" client_prov="" client_disp=""
+    ssh_ports="$(detect_ssh_ports_cached 2>/dev/null || printf '22')"
+    client_ip="$(_detect_client_ip_for_banner)"
+    if [ -n "$client_ip" ]; then
+        if [ "$client_ip" != "${_BANNER_CACHED_CLIENT_IP:-}" ] || [ -z "${_BANNER_CACHED_CLIENT_PROV:-}" ]; then
+            _BANNER_CACHED_CLIENT_IP="$client_ip"
+            _BANNER_CACHED_CLIENT_PROV="$(lookup_ip_province "$client_ip" 2>/dev/null || true)"
+        fi
+        client_prov="${_BANNER_CACHED_CLIENT_PROV:-}"
+        if [ -n "$client_prov" ]; then
+            client_disp=" | 来访 IP: ${client_ip} (${client_prov})"
+        else
+            client_disp=" | 来访 IP: ${client_ip}"
+        fi
+    fi
+
+    local fw_tbl_loaded=0 pf_tbl_loaded=0
+    if _nft_table_exists inet "$NFT_TABLE"; then
+        fw_tbl_loaded=1
+    fi
+    if _nft_table_exists ip "$PF_NFT_TABLE"; then
+        pf_tbl_loaded=1
+    fi
+
+    local r codes target labeled_ports
+    local -a fw_items=() npm_items=() pf_items=()
+    for r in ${RULES[@]+"${RULES[@]}"}; do
+        IFS='|' read -r codes target <<< "$r"
+        if is_port_target "$target"; then
+            labeled_ports="$(_format_ports_with_ssh_tag "$target" "$ssh_ports")"
+            fw_items+=("${labeled_ports} -> $(format_regions_display "$codes")")
+        else
+            npm_items+=("${target} -> $(format_regions_display "$codes")")
+        fi
+    done
+
+    local pfr lport thost tport proto label
+    for pfr in ${PF_RULES[@]+"${PF_RULES[@]}"}; do
+        IFS='|' read -r lport thost tport proto label <<< "$pfr"
+        pf_items+=("${lport}/${proto} -> ${thost}:${tport} [${label:-pf_${lport}}]")
+    done
+
+    local fw_badge pf_badge npm_badge rb_badge cron_badge
+    if [ "$ENABLE_FW" != "yes" ]; then
+        if [ "$fw_tbl_loaded" -eq 1 ]; then
+            fw_badge="${C_YELLOW}◐ 待应用${C_RESET} (关闭)"
+        else
+            fw_badge="${C_DIM}○ 关闭${C_RESET}"
+        fi
+    elif [ "${#fw_items[@]}" -eq 0 ]; then
+        if [ "$fw_tbl_loaded" -eq 1 ]; then
+            fw_badge="${C_YELLOW}◐ 待应用${C_RESET}"
+        else
+            fw_badge="${C_DIM}○ 无规则${C_RESET}"
+        fi
+    elif [ "$fw_tbl_loaded" -eq 1 ] && ! module_is_dirty fw; then
+        fw_badge="${C_GREEN}● 已生效${C_RESET}"
+    else
+        fw_badge="${C_YELLOW}◐ 待应用${C_RESET}"
+    fi
+
+    if [ "$ENABLE_PF" != "yes" ]; then
+        if [ "$pf_tbl_loaded" -eq 1 ]; then
+            pf_badge="${C_YELLOW}◐ 待应用${C_RESET} (关闭)"
+        else
+            pf_badge="${C_DIM}○ 关闭${C_RESET}"
+        fi
+    elif [ "${#pf_items[@]}" -eq 0 ]; then
+        if [ "$pf_tbl_loaded" -eq 1 ]; then
+            pf_badge="${C_YELLOW}◐ 待应用${C_RESET}"
+        else
+            pf_badge="${C_DIM}○ 无规则${C_RESET}"
+        fi
+    elif [ "$pf_tbl_loaded" -eq 1 ] && ! module_is_dirty pf; then
+        pf_badge="${C_GREEN}● 已生效${C_RESET}"
+    else
+        pf_badge="${C_YELLOW}◐ 待应用${C_RESET}"
+    fi
+
+    if [ "$ENABLE_NPM" != "yes" ]; then
+        npm_badge="${C_DIM}○ 关闭${C_RESET}"
+    elif [ -f "${NPM_OUT_DIR%/}/china.conf" ] && ! module_is_dirty npm; then
+        npm_badge="${C_GREEN}● 已生效${C_RESET} (${NPM_RUNTIME}${NPM_CONTAINER:+:${NPM_CONTAINER}} -> ${NPM_OUT_DIR})"
+    else
+        npm_badge="${C_YELLOW}◐ 待应用${C_RESET} (${NPM_RUNTIME}${NPM_CONTAINER:+:${NPM_CONTAINER}} -> ${NPM_OUT_DIR})"
+    fi
+
+    if [ "$ENABLE_SSH_ROLLBACK" = "yes" ]; then
+        rb_badge="${C_GREEN}${SSH_ROLLBACK_TIMEOUT}s${C_RESET}"
+    else
+        rb_badge="${C_DIM}关闭${C_RESET}"
+    fi
+
+    if [ "$ENABLE_CRON" = "yes" ]; then
+        cron_badge="${C_GREEN}开启${C_RESET}"
+    else
+        cron_badge="${C_DIM}关闭${C_RESET}"
+    fi
+
+    printf '\n%s==============================================================%s\n' "$C_CYAN" "$C_RESET"
+    printf '  %ssetip v%s%s - GeoIP 地区访问限制 & 端口转发管理面板\n' "$C_BOLD" "$SETIP_VERSION" "$C_RESET"
+    printf '  SSH 端口: %s%s%s%s\n' "$C_YELLOW" "$ssh_ports" "$C_RESET" "$client_disp"
+    printf '%s==============================================================%s\n' "$C_CYAN" "$C_RESET"
+    printf '  防火墙   : %s | IPv6: %s | 回滚: %s | 定时: %s\n' "$fw_badge" "$IPV6_MODE" "$rb_badge" "$cron_badge"
+    if [ "${#fw_items[@]}" -gt 0 ]; then
+        if [ "${#fw_items[@]}" -eq 1 ]; then
+            printf '    规则   : %s\n' "${fw_items[0]}"
+        elif [ "${#fw_items[@]}" -eq 2 ]; then
+            printf '    规则   : %s ; %s\n' "${fw_items[0]}" "${fw_items[1]}"
+        else
+            printf '    规则   : %s ; %s ... (共 %d 条)\n' "${fw_items[0]}" "${fw_items[1]}" "${#fw_items[@]}"
+        fi
+    fi
+
+    printf '  端口转发 : %s\n' "$pf_badge"
+    if [ "${#pf_items[@]}" -gt 0 ]; then
+        if [ "${#pf_items[@]}" -eq 1 ]; then
+            printf '    转发   : %s\n' "${pf_items[0]}"
+        elif [ "${#pf_items[@]}" -eq 2 ]; then
+            printf '    转发   : %s ; %s\n' "${pf_items[0]}" "${pf_items[1]}"
+        else
+            printf '    转发   : %s ; %s ... (共 %d 条)\n' "${pf_items[0]}" "${pf_items[1]}" "${#pf_items[@]}"
+        fi
+    fi
+
+    printf '  NPM 规则 : %s\n' "$npm_badge"
+    if [ "${#npm_items[@]}" -gt 0 ]; then
+        if [ "${#npm_items[@]}" -eq 1 ]; then
+            printf '    自定义 : %s\n' "${npm_items[0]}"
+        elif [ "${#npm_items[@]}" -eq 2 ]; then
+            printf '    自定义 : %s ; %s\n' "${npm_items[0]}" "${npm_items[1]}"
+        else
+            printf '    自定义 : %s ; %s ... (共 %d 条)\n' "${npm_items[0]}" "${npm_items[1]}" "${#npm_items[@]}"
+        fi
+    fi
+
+    if [ -f "$FW_UNCONFIRMED_FILE" ]; then
+        printf '  %s[!] 上次防火墙规则未确认已回滚，主菜单按 r 一键还原上次确认配置%s\n' "$C_RED" "$C_RESET"
+    fi
+
+    local legacy_out="" legacy_cnt=""
+    if legacy_out="$(_get_cached_legacy_out)"; then
+        legacy_cnt="$(printf '%s\n' "$legacy_out" | wc -l | tr -d '[:space:]')"
+        printf '  %s[!] 检测到 %s 项旧版残留，主菜单按 c 一键清理%s\n' "$C_YELLOW" "$legacy_cnt" "$C_RESET"
+    fi
+    printf '%s==============================================================%s\n' "$C_CYAN" "$C_RESET"
+}
+
+confirm_fw_443_with_npm() {
+    local ports_str="$1"
+    if [ "$ENABLE_NPM" != "yes" ]; then
+        return 0
+    fi
+    local norm_ports=""
+    norm_ports="$(normalize_list_input "$ports_str")"
+    local -a pts=()
+    local p has_443=0
+    read -ra pts <<< "$norm_ports"
+    for p in ${pts[@]+"${pts[@]}"}; do
+        if [ "$p" = "443" ]; then
+            has_443=1
+            break
+        fi
+    done
+    if [ "$has_443" -eq 0 ]; then
+        return 0
+    fi
+    log_warn "当前已开启 NPM 规则模式！在防火墙层直接限制 443 端口会覆盖 NPM 按站点的独立地区规则。"
+    log_warn "推荐在「3. NPM 站点地区规则 -> 3) 一键配置 443 端口限制策略」中使用 NPM 按站点 include 模式。"
+    if prompt_confirm "仍确认要将 443 端口加入防火墙全局限制规则吗？ [y/N]: " n; then
+        return 0
+    fi
+    log_info "已取消保存含 443 端口的防火墙规则"
+    return 1
+}
+
+# ==================== 1. 端口地区限制（防火墙） ====================
+_menu_fw_policy() {
+    while true; do
+        _flush_last_notice
+        printf '\n%s--- 1.5 防火墙策略设置 ---%s\n' "$C_CYAN" "$C_RESET"
+        printf '  1) IPv6 策略 (IPV6_MODE)                   : %s\n' "$IPV6_MODE"
+        printf '  2) 内网放行 (LOCAL_ALLOW)                  : %s\n' "$LOCAL_ALLOW"
+        printf '  3) SSH 防锁死自动回滚 (ENABLE_SSH_ROLLBACK): %s (%ss)\n' "$ENABLE_SSH_ROLLBACK" "$SSH_ROLLBACK_TIMEOUT"
+        printf '  0) 返回上一级\n'
+        local act="" rc=0
+        prompt_read act "请选择 [0-3]: " "" 0 || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            return 0
+        fi
+        case "$act" in
+            1)
+                if [ "$IPV6_MODE" = "drop" ]; then
+                    IPV6_MODE="ignore"
                 else
-                    printf '     '
+                    IPV6_MODE="drop"
                 fi
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "IPv6 策略已切换为: ${IPV6_MODE}"
+                prompt_apply_modules fw || true
+                ;;
+            2)
+                if [ "$LOCAL_ALLOW" = "yes" ]; then
+                    LOCAL_ALLOW="no"
+                else
+                    LOCAL_ALLOW="yes"
+                fi
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "内网放行已切换为: ${LOCAL_ALLOW}"
+                prompt_apply_modules fw || true
+                ;;
+            3)
+                if [ "$ENABLE_SSH_ROLLBACK" = "yes" ]; then
+                    printf '当前 SSH 自动回滚已开启（超时 %s 秒），请选择:\n' "$SSH_ROLLBACK_TIMEOUT"
+                    printf '  1) 修改自动回滚超时秒数\n'
+                    printf '  2) 关闭 SSH 防锁死自动回滚\n'
+                    printf '  0) 取消\n'
+                    local rb_act=""
+                    rc=0
+                    prompt_read rb_act "请选择 [1/2/0]: " "" 0 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    fi
+                    case "$rb_act" in
+                        1)
+                            local new_timeout=""
+                            while true; do
+                                rc=0
+                                prompt_read new_timeout "请输入新的自动回滚超时秒数（15-300，直接回车保留 ${SSH_ROLLBACK_TIMEOUT}，输 q 取消）: " "$SSH_ROLLBACK_TIMEOUT" 1 || rc=$?
+                                if [ "$rc" -eq 2 ]; then
+                                    return 0
+                                elif [ "$rc" -eq 1 ]; then
+                                    set_last_notice info "已取消修改"
+                                    break
+                                fi
+                                if [[ "$new_timeout" =~ ^[1-9][0-9]*$ ]] && [ "$((10#$new_timeout))" -ge 15 ] && [ "$((10#$new_timeout))" -le 300 ]; then
+                                    SSH_ROLLBACK_TIMEOUT="$((10#$new_timeout))"
+                                    save_config
+                                    set_last_notice ok "已更新 SSH 自动回滚超时秒数为: ${SSH_ROLLBACK_TIMEOUT} 秒"
+                                    break
+                                fi
+                                log_err "超时秒数需在 15-300 之间"
+                            done
+                            ;;
+                        2)
+                            ENABLE_SSH_ROLLBACK="no"
+                            save_config
+                            set_last_notice ok "已关闭 SSH 防锁死自动回滚"
+                            ;;
+                        0|q|Q)
+                            set_last_notice info "已取消"
+                            ;;
+                        *)
+                            set_last_notice warn "无效选项"
+                            ;;
+                    esac
+                else
+                    local new_timeout=""
+                    while true; do
+                        rc=0
+                        prompt_read new_timeout "请输入自动回滚超时秒数（15-300，直接回车默认 ${SSH_ROLLBACK_TIMEOUT}，输 q 取消）: " "$SSH_ROLLBACK_TIMEOUT" 1 || rc=$?
+                        if [ "$rc" -eq 2 ]; then
+                            return 0
+                        elif [ "$rc" -eq 1 ]; then
+                            set_last_notice info "已取消"
+                            break
+                        fi
+                        if [[ "$new_timeout" =~ ^[1-9][0-9]*$ ]] && [ "$((10#$new_timeout))" -ge 15 ] && [ "$((10#$new_timeout))" -le 300 ]; then
+                            SSH_ROLLBACK_TIMEOUT="$((10#$new_timeout))"
+                            ENABLE_SSH_ROLLBACK="yes"
+                            save_config
+                            set_last_notice ok "已开启 SSH 防锁死自动回滚（${SSH_ROLLBACK_TIMEOUT} 秒）"
+                            break
+                        fi
+                        log_err "超时秒数需在 15-300 之间"
+                    done
+                fi
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                set_last_notice warn "无效选项"
+                ;;
+        esac
+    done
+}
+
+menu_manage_fw() {
+    while true; do
+        _flush_last_notice
+        local ssh_ports=""
+        ssh_ports="$(detect_ssh_ports_cached 2>/dev/null || printf '22')"
+        printf '\n%s--- 1. 端口地区限制（防火墙） ---%s\n' "$C_CYAN" "$C_RESET"
+        printf '防火墙总开关: %s | 检测到 SSH 端口: %s%s%s\n' "$ENABLE_FW" "$C_YELLOW" "$ssh_ports" "$C_RESET"
+        printf '%s提示: 防火墙默认放行（policy accept），仅限制下列已配置端口，未配置的应用与 Docker 端口绝不拦截。%s\n' "$C_DIM" "$C_RESET"
+
+        local -a fw_indices=()
+        local i r codes target labeled_ports
+        for ((i = 0; i < ${#RULES[@]}; i++)); do
+            r="${RULES[$i]}"
+            IFS='|' read -r codes target <<< "$r"
+            if is_port_target "$target"; then
+                fw_indices+=("$i")
+                labeled_ports="$(_format_ports_with_ssh_tag "$target" "$ssh_ports")"
+                printf '  [%d] 端口: %-22s -> %s\n' "${#fw_indices[@]}" "$labeled_ports" "$(format_regions_display "$codes")"
             fi
         done
-        if [ $((count % 2)) -ne 0 ]; then
-            printf '\n'
+        if [ "${#fw_indices[@]}" -eq 0 ]; then
+            printf '  （暂无端口防火墙规则）\n'
         fi
-        printf '\n'
+
+        printf '\n  1) 添加端口限制规则\n'
+        printf '  2) 修改已有端口规则\n'
+        printf '  3) 删除端口规则\n'
+        printf '  4) 切换防火墙总开关 (当前: %s)\n' "$ENABLE_FW"
+        printf '  5) 防火墙策略设置（IPv6: %s / 内网放行: %s / SSH 回滚: %s %ss）\n' "$IPV6_MODE" "$LOCAL_ALLOW" "$ENABLE_SSH_ROLLBACK" "$SSH_ROLLBACK_TIMEOUT"
+        printf '  0) 返回主菜单\n'
+        local act="" rc=0
+        prompt_read act "请选择 [0-5]: " "" 0 || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            return 0
+        fi
+
+        case "$act" in
+            1)
+                local primary_ssh="${ssh_ports%% *}"
+                local port_prompt="" port_default=""
+                if ! port_exists_in_rules "$primary_ssh"; then
+                    port_default="$primary_ssh"
+                    port_prompt="请输入要限制的端口（直接回车快选 SSH 端口 ${primary_ssh}，多端口用空格或逗号分隔，输 q 取消）: "
+                else
+                    port_default=""
+                    port_prompt="请输入要限制的端口（多端口用空格或逗号分隔，例如 8096 或 80,443，输 q 取消）: "
+                fi
+
+                local p_input="" cancelled=0
+                local -a p_toks=() p_clean=()
+                local -A p_seen=()
+                local pt dup
+                while true; do
+                    rc=0
+                    prompt_read p_input "$port_prompt" "$port_default" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    p_input="$(normalize_list_input "$p_input")"
+                    if ! is_port_target "$p_input"; then
+                        log_err "端口格式无效（请输入 1-65535 之间的数字，多端口用空格或逗号分隔）"
+                        continue
+                    fi
+                    p_toks=()
+                    p_clean=()
+                    p_seen=()
+                    dup=0
+                    read -ra p_toks <<< "$p_input"
+                    for pt in "${p_toks[@]}"; do
+                        if [ -n "${p_seen[$pt]:-}" ] || port_exists_in_rules "$pt"; then
+                            log_err "端口冲突：端口 ${pt} 已存在或重复输入"
+                            dup=1
+                            break
+                        fi
+                        p_seen[$pt]=1
+                        p_clean+=("$pt")
+                    done
+                    if [ "$dup" -eq 0 ]; then
+                        break
+                    fi
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消添加端口规则"
+                    continue
+                fi
+
+                local parsed=""
+                rc=0
+                _prompt_regions_input parsed "请输入允许访问的地区（如 gx / 广西 / 20,17,19 / china，输 ? 看全表，q 取消）: " || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消添加端口规则"
+                    continue
+                fi
+
+                if ! confirm_fw_443_with_npm "${p_clean[*]}"; then
+                    set_last_notice info "已取消保存含 443 端口的防火墙规则"
+                    continue
+                fi
+
+                RULES+=("${parsed}|${p_clean[*]}")
+                ENABLE_FW="yes"
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "已添加端口规则: ${p_clean[*]} -> $(format_regions_display "$parsed")"
+                prompt_apply_modules fw || true
+                ;;
+            2)
+                if [ "${#fw_indices[@]}" -eq 0 ]; then
+                    set_last_notice warn "当前没有可修改的端口规则"
+                    continue
+                fi
+                local sel=""
+                rc=0
+                prompt_select_index sel "请输入要修改的规则编号 [1-${#fw_indices[@]}] (输 q 取消): " "${#fw_indices[@]}" || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+                local real_idx="${fw_indices[$((10#$sel - 1))]}"
+                IFS='|' read -r codes target <<< "${RULES[$real_idx]}"
+
+                local new_ports="" cancelled=0
+                local -a np_toks=() np_clean=()
+                local -A np_seen=()
+                local pt dup
+                while true; do
+                    rc=0
+                    prompt_read new_ports "新端口（直接回车保留当前 ${target}，支持空格或逗号分隔，输 q 取消）: " "$target" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    new_ports="$(normalize_list_input "$new_ports")"
+                    if ! is_port_target "$new_ports"; then
+                        log_err "端口格式无效（请输入 1-65535 之间的数字）"
+                        continue
+                    fi
+                    np_toks=()
+                    np_clean=()
+                    np_seen=()
+                    dup=0
+                    read -ra np_toks <<< "$new_ports"
+                    for pt in "${np_toks[@]}"; do
+                        if [ -n "${np_seen[$pt]:-}" ] || port_exists_in_rules "$pt" "$real_idx"; then
+                            log_err "端口冲突：端口 ${pt} 已被其他规则占用或重复输入"
+                            dup=1
+                            break
+                        fi
+                        np_seen[$pt]=1
+                        np_clean+=("$pt")
+                    done
+                    if [ "$dup" -eq 0 ]; then
+                        break
+                    fi
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                local parsed=""
+                rc=0
+                _prompt_regions_input parsed "新地区（直接回车保留当前 $(format_regions_display "$codes")，输 ? 看全表，q 取消）: " "$codes" || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                if ! confirm_fw_443_with_npm "${np_clean[*]}"; then
+                    set_last_notice info "已取消保存含 443 端口的防火墙规则"
+                    continue
+                fi
+
+                RULES[$real_idx]="${parsed}|${np_clean[*]}"
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "已修改规则: ${np_clean[*]} -> $(format_regions_display "$parsed")"
+                prompt_apply_modules fw || true
+                ;;
+            3)
+                if [ "${#fw_indices[@]}" -eq 0 ]; then
+                    set_last_notice warn "当前没有可删除的端口规则"
+                    continue
+                fi
+                local sel=""
+                rc=0
+                prompt_select_index sel "请输入要删除的规则编号 [1-${#fw_indices[@]}] (输 q 取消): " "${#fw_indices[@]}" || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消删除"
+                    continue
+                fi
+                local real_idx="${fw_indices[$((10#$sel - 1))]}"
+                IFS='|' read -r codes target <<< "${RULES[$real_idx]}"
+                labeled_ports="$(_format_ports_with_ssh_tag "$target" "$ssh_ports")"
+                printf '即将删除防火墙规则: %s -> %s\n' "$labeled_ports" "$(format_regions_display "$codes")"
+                if ! prompt_confirm "确认删除此端口规则吗？ [y/N]: " n; then
+                    set_last_notice info "已取消删除"
+                    continue
+                fi
+
+                local -a next_rules=()
+                for ((i = 0; i < ${#RULES[@]}; i++)); do
+                    [ "$i" -eq "$real_idx" ] && continue
+                    next_rules+=("${RULES[$i]}")
+                done
+                RULES=()
+                if [ "${#next_rules[@]}" -gt 0 ]; then
+                    RULES=("${next_rules[@]}")
+                fi
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "已删除端口规则: ${labeled_ports}"
+                prompt_apply_modules fw || true
+                ;;
+            4)
+                if [ "$ENABLE_FW" = "yes" ]; then
+                    ENABLE_FW="no"
+                else
+                    ENABLE_FW="yes"
+                fi
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "防火墙总开关已切换为: ${ENABLE_FW}"
+                prompt_apply_modules fw || true
+                ;;
+            5)
+                _menu_fw_policy
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                set_last_notice warn "无效选项"
+                ;;
+        esac
+    done
+}
+
+# ==================== 2. 端口转发加速（Emby 等） ====================
+_probe_pf_domain_interactive() {
+    local host="$1"
+    if is_ipv4_addr "$host"; then
+        return 0
+    fi
+    local probe_out="" probe_rc=0 p_status="" p_val="" p_cnt=""
+    probe_out="$(probe_pf_host_dns "$host" 2>/dev/null)" || probe_rc=$?
+    IFS='|' read -r p_status p_val p_cnt <<< "$probe_out"
+    if [ "$probe_rc" -eq 0 ] && [ "$p_status" = "OK" ] && [ -n "$p_val" ]; then
+        if [[ "${p_cnt:-1}" =~ ^[0-9]+$ ]] && [ "${p_cnt:-1}" -gt 1 ]; then
+            log_ok "DNS 试解析成功: ${host} -> ${p_val}（共 ${p_cnt} 条 A 记录，默认取首个）"
+        else
+            log_ok "DNS 试解析成功: ${host} -> ${p_val}"
+        fi
+        return 0
+    fi
+    local err_reason="${p_val:-${probe_out:-DNS 解析超时或无可用 IPv4 A 记录}}"
+    log_warn "域名 ${host} DNS 试解析失败: ${err_reason}"
+    if prompt_confirm "仍要保留该域名并继续保存吗？ [y/N]: " n; then
+        return 0
+    fi
+    return 1
+}
+
+menu_manage_pf() {
+    local -A pf_dns_map=()
+    while true; do
+        _flush_last_notice
+        printf '\n%s--- 2. 端口转发加速（支持 Emby 等 TCP/UDP 与域名目标） ---%s\n' "$C_CYAN" "$C_RESET"
+        printf '端口转发总开关: %s | 域名 DNS 自动刷新: %s (每 5 分钟)\n' "$ENABLE_PF" "$PF_DNS_CRON"
+
+        pf_dns_map=()
+        local dns_tsv="" dk dv
+        if [ "${#PF_RULES[@]}" -gt 0 ] && [ -s "$PF_DNS_STATE" ]; then
+            dns_tsv="$(_get_pf_dns_tsv)"
+            if [ -n "$dns_tsv" ]; then
+                while IFS=$'\t' read -r dk dv; do
+                    if [ -n "$dk" ] && [ -n "$dv" ]; then
+                        pf_dns_map[$dk]="$dv"
+                    fi
+                done <<< "$dns_tsv"
+            fi
+        fi
+
+        local i lport thost tport proto label geo_disp geo_tag host_disp dom_key
+        if [ "${#PF_RULES[@]}" -eq 0 ]; then
+            printf '  （暂无端口转发规则）\n'
+        else
+            for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
+                IFS='|' read -r lport thost tport proto label <<< "${PF_RULES[$i]}"
+                if is_ipv4_addr "$thost"; then
+                    host_disp="${thost}:${tport}"
+                else
+                    dom_key="${thost,,}"
+                    dom_key="${dom_key%.}"
+                    if [ -n "${pf_dns_map[$dom_key]:-}" ]; then
+                        host_disp="${thost} (${pf_dns_map[$dom_key]}):${tport}"
+                    else
+                        host_disp="${thost} (未解析):${tport}"
+                    fi
+                fi
+                if geo_disp="$(_get_port_geoip_display "$lport")"; then
+                    geo_tag="${C_GREEN}地区限制: ${geo_disp}${C_RESET}"
+                else
+                    geo_tag="${C_DIM}未限地区${C_RESET}"
+                fi
+                printf '  [%d] %s/%-4s -> %s [%s] | %s\n' "$((i + 1))" "$lport" "$proto" "$host_disp" "${label:-pf_${lport}}" "$geo_tag"
+            done
+        fi
+
+        printf '\n  1) 添加端口转发规则（如 Emby 加速转发）\n'
+        printf '  2) 修改端口转发规则\n'
+        printf '  3) 删除端口转发规则\n'
+        printf '  4) 管理转发端口的地区限制\n'
+        printf '  5) 切换端口转发总开关 (当前: %s)\n' "$ENABLE_PF"
+        printf '  6) 立即刷新域名转发 DNS 解析 (pf-refresh)\n'
+        printf '  7) 切换域名转发 5 分钟 DNS 自动刷新 (当前: %s)\n' "$PF_DNS_CRON"
+        printf '  0) 返回主菜单\n'
+        local act="" rc=0
+        prompt_read act "请选择 [0-7]: " "" 0 || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            return 0
+        fi
+
+        case "$act" in
+            1)
+                local in_lport="" in_host="" in_tport="" in_proto_sel="" in_proto="tcp" in_label=""
+                local cancelled=0
+
+                # 1) 监听端口
+                while true; do
+                    rc=0
+                    prompt_read in_lport "1) 请输入本机监听端口 (1-65535，例如 8096，输 q 取消): " "" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if ! is_valid_port "$in_lport"; then
+                        log_err "监听端口无效（请输入 1-65535 之间的整数）"
+                        continue
+                    fi
+                    if _is_ssh_port "$in_lport"; then
+                        log_err "禁止转发当前 SSH 端口 (${in_lport})，避免导致 SSH 失联！"
+                        continue
+                    fi
+                    if pf_port_proto_exists "$in_lport" "tcp" && pf_port_proto_exists "$in_lport" "udp"; then
+                        log_err "端口冲突：监听端口 ${in_lport} 的 TCP 与 UDP 均已被占用"
+                        continue
+                    fi
+                    if pf_port_exists "$in_lport"; then
+                        log_info "提示：监听端口 ${in_lport} 已有部分协议转发规则，稍后请选择未冲突的协议"
+                    fi
+                    if _is_local_port_listening "$in_lport"; then
+                        log_warn "检测到本机已有服务正在监听端口 ${in_lport}，设置 DNAT 转发将拦截到达该端口的外部流量！"
+                        if ! prompt_confirm "仍确认要继续添加端口 ${in_lport} 的转发规则吗？ [y/N]: " n; then
+                            continue
+                        fi
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消添加端口转发"
+                    continue
+                fi
+
+                # 2) 目标主机 + 域名 DNS 试解析
+                while true; do
+                    rc=0
+                    prompt_read in_host "2) 请输入目标服务器 IPv4 或域名（如 emby.example.com 或 1.2.3.4，输 q 取消）: " "" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if ! is_valid_pf_host "$in_host"; then
+                        log_err "目标地址无效（请输入合法 IPv4 或域名，不允许 127.0.0.0/8 与 0.0.0.0）"
+                        continue
+                    fi
+                    if ! _probe_pf_domain_interactive "$in_host"; then
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消添加端口转发"
+                    continue
+                fi
+
+                # 3) 目标端口
+                while true; do
+                    rc=0
+                    prompt_read in_tport "3) 请输入目标端口 [1-65535，直接回车默认 ${in_lport}，输 q 取消]: " "$in_lport" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if ! is_valid_port "$in_tport"; then
+                        log_err "目标端口无效（请输入 1-65535 之间的整数）"
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消添加端口转发"
+                    continue
+                fi
+
+                # 4) 协议 + 分协议冲突校验
+                while true; do
+                    rc=0
+                    prompt_read in_proto_sel "4) 请选择协议 [1=TCP(默认) 2=UDP 3=TCP+UDP] (输 q 取消): " "1" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    case "${in_proto_sel,,}" in
+                        1|tcp) in_proto="tcp" ;;
+                        2|udp) in_proto="udp" ;;
+                        3|both|tcp+udp) in_proto="both" ;;
+                        *)
+                            log_err "协议选择无效（请输入 1 / 2 / 3）"
+                            continue
+                            ;;
+                    esac
+                    if pf_port_proto_exists "$in_lport" "$in_proto"; then
+                        log_err "协议冲突：监听端口 ${in_lport}/${in_proto} 与已有转发规则冲突，请改选其他协议"
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消添加端口转发"
+                    continue
+                fi
+
+                # 5) 备注名（支持中文）
+                while true; do
+                    rc=0
+                    prompt_read in_label "5) 请输入备注名（支持中文/字母/数字，禁用 |，直接回车默认 pf_${in_lport}，输 q 取消）: " "pf_${in_lport}" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if ! _is_valid_pf_label "$in_label"; then
+                        log_err "备注名不能包含 | 或控制字符，且不能有首尾空白"
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消添加端口转发"
+                    continue
+                fi
+
+                PF_RULES+=("${in_lport}|${in_host}|${in_tport}|${in_proto}|${in_label}")
+                ENABLE_PF="yes"
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "已添加端口转发规则: ${in_lport}/${in_proto} -> ${in_host}:${in_tport} [${in_label}]"
+
+                # 6) 联动地区限制
+                local linked_fw=0
+                if ! port_exists_in_rules "$in_lport"; then
+                    if prompt_confirm "是否同时限制转发端口 ${in_lport} 的访问地区？ [y/N]: " n; then
+                        local parsed=""
+                        rc=0
+                        _prompt_regions_input parsed "请输入允许访问转发端口 ${in_lport} 的地区（如 gx / 20,17,19 / china，输 ? 看全表，q 取消）: " || rc=$?
+                        if [ "$rc" -eq 2 ]; then
+                            return 0
+                        elif [ "$rc" -eq 0 ]; then
+                            if confirm_fw_443_with_npm "$in_lport"; then
+                                RULES+=("${parsed}|${in_lport}")
+                                ENABLE_FW="yes"
+                                CONFIG_DIRTY=1
+                                save_config
+                                linked_fw=1
+                                log_ok "已联动添加地区限制: 端口 ${in_lport} -> $(format_regions_display "$parsed")"
+                            fi
+                        fi
+                    fi
+                fi
+
+                # 7) 统一原地生效
+                if [ "$linked_fw" -eq 1 ]; then
+                    prompt_apply_modules "pf+fw" || true
+                else
+                    prompt_apply_modules "pf" || true
+                fi
+                ;;
+            2)
+                if [ "${#PF_RULES[@]}" -eq 0 ]; then
+                    set_last_notice warn "当前没有可修改的端口转发规则"
+                    continue
+                fi
+                local sel=""
+                rc=0
+                prompt_select_index sel "请输入要修改的转发规则编号 [1-${#PF_RULES[@]}] (输 q 取消): " "${#PF_RULES[@]}" || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+                local real_idx=$((10#$sel - 1))
+                IFS='|' read -r lport thost tport proto label <<< "${PF_RULES[$real_idx]}"
+
+                local new_lport="" new_host="" new_tport="" new_proto_sel="" new_proto="$proto" new_label=""
+                local cancelled=0
+
+                while true; do
+                    rc=0
+                    prompt_read new_lport "1) 新监听端口（直接回车保留 ${lport}，输 q 取消）: " "$lport" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if ! is_valid_port "$new_lport"; then
+                        log_err "监听端口无效（请输入 1-65535 之间的整数）"
+                        continue
+                    fi
+                    if _is_ssh_port "$new_lport"; then
+                        log_err "禁止转发当前 SSH 端口 (${new_lport})"
+                        continue
+                    fi
+                    if pf_port_proto_exists "$new_lport" "tcp" "$real_idx" && pf_port_proto_exists "$new_lport" "udp" "$real_idx"; then
+                        log_err "端口冲突：监听端口 ${new_lport} 的 TCP 与 UDP 均已被其他转发规则占用"
+                        continue
+                    fi
+                    if [ "$new_lport" != "$lport" ] && _is_local_port_listening "$new_lport"; then
+                        log_warn "检测到本机已有服务监听端口 ${new_lport}！"
+                        if ! prompt_confirm "仍确认修改为该端口吗？ [y/N]: " n; then
+                            continue
+                        fi
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                while true; do
+                    rc=0
+                    prompt_read new_host "2) 新目标地址（直接回车保留 ${thost}，输 q 取消）: " "$thost" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if ! is_valid_pf_host "$new_host"; then
+                        log_err "目标地址无效（请输入合法 IPv4 或域名，不允许 127.0.0.0/8 与 0.0.0.0）"
+                        continue
+                    fi
+                    if [ "$new_host" != "$thost" ]; then
+                        if ! _probe_pf_domain_interactive "$new_host"; then
+                            continue
+                        fi
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                while true; do
+                    rc=0
+                    prompt_read new_tport "3) 新目标端口（直接回车保留 ${tport}，输 q 取消）: " "$tport" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if ! is_valid_port "$new_tport"; then
+                        log_err "目标端口无效（请输入 1-65535 之间的整数）"
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                while true; do
+                    rc=0
+                    prompt_read new_proto_sel "4) 新协议 [1=TCP 2=UDP 3=TCP+UDP]（直接回车保留 ${proto}，输 q 取消）: " "$proto" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    case "${new_proto_sel,,}" in
+                        1|tcp) new_proto="tcp" ;;
+                        2|udp) new_proto="udp" ;;
+                        3|both|tcp+udp) new_proto="both" ;;
+                        *)
+                            log_err "协议选择无效（请输入 1 / 2 / 3）"
+                            continue
+                            ;;
+                    esac
+                    if pf_port_proto_exists "$new_lport" "$new_proto" "$real_idx"; then
+                        log_err "协议冲突：监听端口 ${new_lport}/${new_proto} 已被其他转发规则占用"
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                while true; do
+                    rc=0
+                    prompt_read new_label "5) 新备注名（支持中文，禁用 |，直接回车保留 ${label:-pf_${new_lport}}，输 q 取消）: " "${label:-pf_${new_lport}}" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if ! _is_valid_pf_label "$new_label"; then
+                        log_err "备注名不能包含 | 或控制字符，且不能有首尾空白"
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                PF_RULES[$real_idx]="${new_lport}|${new_host}|${new_tport}|${new_proto}|${new_label}"
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "已修改转发规则: ${new_lport}/${new_proto} -> ${new_host}:${new_tport} [${new_label}]"
+
+                local fw_touched=0
+                if [ "$new_lport" != "$lport" ] && port_exists_in_rules "$lport"; then
+                    if port_exists_in_rules "$new_lport"; then
+                        log_warn "新端口 ${new_lport} 已有独立的地区限制规则，原端口 ${lport} 的地区限制已保留（如需调整请前往菜单 1）"
+                    else
+                        if pf_port_exists "$lport"; then
+                            log_warn "注意：端口 ${lport} 上仍有其他协议的转发规则，迁移将把地区限制移至新端口 ${new_lport}"
+                        fi
+                        if prompt_confirm "检测到原端口 ${lport} 配置了地区限制规则，是否同步迁移至新端口 ${new_lport}？ [Y/n]: " y; then
+                            if confirm_fw_443_with_npm "$new_lport"; then
+                                _replace_port_in_fw_rules "$lport" "$new_lport"
+                                save_config
+                                fw_touched=1
+                                log_ok "已将地区限制规则从端口 ${lport} 迁移至端口 ${new_lport}"
+                            fi
+                        fi
+                    fi
+                fi
+
+                if [ "$fw_touched" -eq 1 ]; then
+                    prompt_apply_modules "pf+fw" || true
+                else
+                    prompt_apply_modules "pf" || true
+                fi
+                ;;
+            3)
+                if [ "${#PF_RULES[@]}" -eq 0 ]; then
+                    set_last_notice warn "当前没有可删除的端口转发规则"
+                    continue
+                fi
+                local sel=""
+                rc=0
+                prompt_select_index sel "请输入要删除的转发规则编号 [1-${#PF_RULES[@]}] (输 q 取消): " "${#PF_RULES[@]}" || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消删除"
+                    continue
+                fi
+                local real_idx=$((10#$sel - 1))
+                local del_lport="" del_thost="" del_tport="" del_proto="" del_label=""
+                IFS='|' read -r del_lport del_thost del_tport del_proto del_label <<< "${PF_RULES[$real_idx]}"
+                printf '即将删除端口转发规则: %s/%s -> %s:%s [%s]\n' "$del_lport" "$del_proto" "$del_thost" "$del_tport" "${del_label:-pf_${del_lport}}"
+                if ! prompt_confirm "确认删除此端口转发规则吗？ [y/N]: " n; then
+                    set_last_notice info "已取消删除"
+                    continue
+                fi
+
+                local -a next_pf=()
+                for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
+                    [ "$i" -eq "$real_idx" ] && continue
+                    next_pf+=("${PF_RULES[$i]}")
+                done
+                PF_RULES=()
+                if [ "${#next_pf[@]}" -gt 0 ]; then
+                    PF_RULES=("${next_pf[@]}")
+                fi
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "已删除端口 ${del_lport}/${del_proto} 的转发规则"
+
+                local fw_touched=0
+                if port_exists_in_rules "$del_lport" && ! pf_port_exists "$del_lport"; then
+                    if prompt_confirm "检测到端口 ${del_lport} 同时配置了地区限制规则，是否一并删除该端口的地区限制？ [y/N]: " n; then
+                        remove_port_from_fw_rules "$del_lport" || true
+                        save_config
+                        fw_touched=1
+                        log_ok "已同步删除端口 ${del_lport} 的地区限制规则"
+                    fi
+                fi
+
+                if [ "$fw_touched" -eq 1 ]; then
+                    prompt_apply_modules "pf+fw" || true
+                else
+                    prompt_apply_modules "pf" || true
+                fi
+                ;;
+            4)
+                if [ "${#PF_RULES[@]}" -eq 0 ]; then
+                    set_last_notice warn "当前没有端口转发规则，请先添加转发规则"
+                    continue
+                fi
+                local sel=""
+                rc=0
+                prompt_select_index sel "请选择要管理地区限制的转发规则编号 [1-${#PF_RULES[@]}] (输 q 取消): " "${#PF_RULES[@]}" || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消"
+                    continue
+                fi
+                local real_idx=$((10#$sel - 1))
+                local target_lport="" cur_geo=""
+                IFS='|' read -r target_lport _ _ _ _ <<< "${PF_RULES[$real_idx]}"
+
+                if cur_geo="$(_get_port_geoip_display "$target_lport")"; then
+                    printf '端口 %s 当前地区限制: %s\n' "$target_lport" "$cur_geo"
+                    printf '  1) 修改允许访问的地区\n'
+                    printf '  2) 移除该端口的地区限制\n'
+                    printf '  0) 取消\n'
+                    local g_act=""
+                    rc=0
+                    prompt_read g_act "请选择 [1/2/0]: " "" 0 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    fi
+                    case "$g_act" in
+                        1)
+                            local parsed=""
+                            rc=0
+                            _prompt_regions_input parsed "请输入端口 ${target_lport} 新的允许访问地区（输 ? 看全表，q 取消）: " || rc=$?
+                            if [ "$rc" -eq 2 ]; then
+                                return 0
+                            elif [ "$rc" -eq 1 ]; then
+                                set_last_notice info "已取消"
+                                continue
+                            fi
+                            if ! confirm_fw_443_with_npm "$target_lport"; then
+                                set_last_notice info "已取消"
+                                continue
+                            fi
+                            remove_port_from_fw_rules "$target_lport" || true
+                            RULES+=("${parsed}|${target_lport}")
+                            ENABLE_FW="yes"
+                            CONFIG_DIRTY=1
+                            save_config
+                            log_ok "已更新转发端口 ${target_lport} 的地区限制: $(format_regions_display "$parsed")"
+                            prompt_apply_modules fw || true
+                            ;;
+                        2)
+                            if ! prompt_confirm "确认移除转发端口 ${target_lport} 的地区限制吗？ [y/N]: " n; then
+                                set_last_notice info "已取消"
+                                continue
+                            fi
+                            remove_port_from_fw_rules "$target_lport" || true
+                            CONFIG_DIRTY=1
+                            save_config
+                            log_ok "已移除转发端口 ${target_lport} 的地区限制"
+                            prompt_apply_modules fw || true
+                            ;;
+                        0|q|Q)
+                            set_last_notice info "已取消"
+                            ;;
+                        *)
+                            set_last_notice warn "无效选项"
+                            ;;
+                    esac
+                else
+                    local parsed=""
+                    rc=0
+                    _prompt_regions_input parsed "请输入允许访问转发端口 ${target_lport} 的地区（如 gx / 20,17,19 / china，输 ? 看全表，q 取消）: " || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        set_last_notice info "已取消"
+                        continue
+                    fi
+                    if ! confirm_fw_443_with_npm "$target_lport"; then
+                        set_last_notice info "已取消"
+                        continue
+                    fi
+                    RULES+=("${parsed}|${target_lport}")
+                    ENABLE_FW="yes"
+                    CONFIG_DIRTY=1
+                    save_config
+                    log_ok "已为转发端口 ${target_lport} 添加地区限制: $(format_regions_display "$parsed")"
+                    prompt_apply_modules fw || true
+                fi
+                ;;
+            5)
+                if [ "$ENABLE_PF" = "yes" ]; then
+                    ENABLE_PF="no"
+                else
+                    ENABLE_PF="yes"
+                fi
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "端口转发总开关已切换为: ${ENABLE_PF}"
+                prompt_apply_modules pf || true
+                ;;
+            6)
+                refresh_pf_dns || true
+                pause_if_tty
+                ;;
+            7)
+                local prev_pf_cron="$PF_DNS_CRON"
+                if [ "$PF_DNS_CRON" = "yes" ]; then
+                    PF_DNS_CRON="no"
+                else
+                    PF_DNS_CRON="yes"
+                fi
+                if sync_cron; then
+                    save_config
+                    set_last_notice ok "域名转发 5 分钟 DNS 自动刷新已切换为: ${PF_DNS_CRON}"
+                else
+                    PF_DNS_CRON="$prev_pf_cron"
+                    set_last_notice err "同步 crontab 失败，已回滚 PF_DNS_CRON 为: ${PF_DNS_CRON}"
+                fi
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                set_last_notice warn "无效选项"
+                ;;
+        esac
+    done
+}
+
+# ==================== 3. NPM 站点地区规则 ====================
+menu_manage_npm() {
+    while true; do
+        _flush_last_notice
+        printf '\n%s--- 3. NPM 站点地区规则 ---%s\n' "$C_CYAN" "$C_RESET"
+        printf 'NPM 总开关 : %s | 运行方式: %s | 容器: %s | 全 34 省: %s\n' "$ENABLE_NPM" "$NPM_RUNTIME" "${NPM_CONTAINER:-无}" "$NPM_ALL_PROVINCES"
+        printf '规则目录   : %s (引用前缀: %s)\n' "$NPM_OUT_DIR" "$NPM_INCLUDE_PREFIX"
+        if port_exists_in_rules "443"; then
+            printf '443 策略   : %s防火墙全局限制 443%s\n' "$C_YELLOW" "$C_RESET"
+        else
+            printf '443 策略   : %sNPM 按站点 include 模式（防火墙不拦截 443）%s\n' "$C_GREEN" "$C_RESET"
+        fi
+
+        local -a npm_indices=()
+        local i r codes target
+        for ((i = 0; i < ${#RULES[@]}; i++)); do
+            r="${RULES[$i]}"
+            IFS='|' read -r codes target <<< "$r"
+            if ! is_port_target "$target"; then
+                npm_indices+=("$i")
+                printf '  [%d] %s.conf -> %s\n' "${#npm_indices[@]}" "$target" "$(format_regions_display "$codes")"
+            fi
+        done
+        if [ "${#npm_indices[@]}" -eq 0 ]; then
+            printf '  （暂无自定义多省合并组）\n'
+        fi
+
+        printf '\n  1) 切换 NPM 规则总开关 (当前: %s)\n' "$ENABLE_NPM"
+        printf '  2) 自动检测 NPM 安装方式与目录（或手动修改）\n'
+        printf '  3) 一键配置 443 端口限制策略（NPM 按站点 vs 防火墙全局）\n'
+        printf '  4) 添加/修改 NPM 多省合并自定义组\n'
+        printf '  5) 删除 NPM 自定义组\n'
+        printf '  6) 查看 NPM 引用清单与站点引用\n'
+        printf '  7) 切换全 34 省 NPM 规则生成 (当前: %s)\n' "$NPM_ALL_PROVINCES"
+        printf '  0) 返回主菜单\n'
+        local act="" rc=0
+        prompt_read act "请选择 [0-7]: " "" 0 || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            return 0
+        fi
+
+        case "$act" in
+            1)
+                if [ "$ENABLE_NPM" = "yes" ]; then
+                    ENABLE_NPM="no"
+                    CONFIG_DIRTY=1
+                    save_config
+                    set_last_notice ok "NPM 规则总开关已关闭（已有 .conf 文件已保留，避免影响正在引用的站点）"
+                else
+                    ENABLE_NPM="yes"
+                    detect_npm
+                    if [ "$DETECTED_NPM_FOUND" = "yes" ] && [ -n "$DETECTED_NPM_OUT_DIR" ]; then
+                        if [ "$DETECTED_NPM_OUT_DIR" != "$NPM_OUT_DIR" ]; then
+                            log_info "自动检测到 NPM 环境: ${DETECTED_NPM_RUNTIME}${DETECTED_NPM_CONTAINER:+:${DETECTED_NPM_CONTAINER}} -> ${DETECTED_NPM_OUT_DIR} (前缀: ${DETECTED_NPM_INCLUDE_PREFIX})"
+                            if prompt_confirm "检测到的规则目录与当前配置 (${NPM_OUT_DIR}) 不同，是否采用检测结果？ [Y/n]: " y; then
+                                NPM_RUNTIME="$DETECTED_NPM_RUNTIME"
+                                NPM_CONTAINER="$DETECTED_NPM_CONTAINER"
+                                NPM_OUT_DIR="$DETECTED_NPM_OUT_DIR"
+                                NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
+                                log_ok "已更新为检测到的 NPM 路径配置"
+                            fi
+                        elif [ "$NPM_RUNTIME" = "auto" ]; then
+                            NPM_RUNTIME="$DETECTED_NPM_RUNTIME"
+                            NPM_CONTAINER="$DETECTED_NPM_CONTAINER"
+                            if [ -n "$DETECTED_NPM_INCLUDE_PREFIX" ]; then
+                                NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
+                            fi
+                        fi
+                    fi
+                    CONFIG_DIRTY=1
+                    save_config
+                    log_ok "NPM 规则总开关已切换为: yes"
+                    prompt_apply_modules npm || true
+                fi
+                ;;
+            2)
+                print_npm_detection
+                if [ "$DETECTED_NPM_FOUND" = "yes" ]; then
+                    if prompt_confirm "是否采用以上自动检测结果？ [Y/n]: " y; then
+                        NPM_RUNTIME="$DETECTED_NPM_RUNTIME"
+                        NPM_CONTAINER="$DETECTED_NPM_CONTAINER"
+                        NPM_OUT_DIR="$DETECTED_NPM_OUT_DIR"
+                        NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
+                        ENABLE_NPM="yes"
+                        CONFIG_DIRTY=1
+                        save_config
+                        log_ok "已保存自动检测到的 NPM 配置"
+                        prompt_apply_modules npm || true
+                        continue
+                    fi
+                fi
+
+                local new_rt="$NPM_RUNTIME" new_ct="$NPM_CONTAINER" new_dir="$NPM_OUT_DIR" new_pre="$NPM_INCLUDE_PREFIX"
+                local in_rt="" in_ct="" in_dir="" in_pre="" cand_dir="" cand_pre="" cancelled=0
+
+                while true; do
+                    rc=0
+                    prompt_read in_rt "手动设置运行方式 [docker/podman/native/auto] (直接回车保留 ${NPM_RUNTIME}，输 q 取消): " "$NPM_RUNTIME" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    in_rt="${in_rt,,}"
+                    if ! validate_npm_runtime "$in_rt"; then
+                        log_err "运行方式无效: '${in_rt}'（仅支持 auto / docker / podman / native）"
+                        continue
+                    fi
+                    new_rt="$in_rt"
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                if [ "$new_rt" = "native" ]; then
+                    new_ct=""
+                else
+                    while true; do
+                        rc=0
+                        prompt_read in_ct "容器名称 (直接回车保留 ${new_ct:-无}，输 q 取消): " "$new_ct" 1 || rc=$?
+                        if [ "$rc" -eq 2 ]; then
+                            return 0
+                        elif [ "$rc" -eq 1 ]; then
+                            cancelled=1
+                            break
+                        fi
+                        if [ -n "$in_ct" ]; then
+                            if ! validate_npm_container "$in_ct" "$new_rt"; then
+                                log_err "容器名称无效: '${in_ct}'（需以字母/数字开头，仅允许字母、数字、点、下划线、横杠）"
+                                continue
+                            fi
+                            new_ct="$in_ct"
+                        elif [ "$new_rt" = "docker" ] || [ "$new_rt" = "podman" ]; then
+                            log_err "${new_rt} 模式需要合法的容器名称"
+                            continue
+                        fi
+                        break
+                    done
+                    if [ "$cancelled" -eq 1 ]; then
+                        set_last_notice info "已取消修改"
+                        continue
+                    fi
+                fi
+
+                while true; do
+                    rc=0
+                    prompt_read in_dir "宿主机规则输出目录 (直接回车保留 ${NPM_OUT_DIR}，输 q 取消): " "$NPM_OUT_DIR" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    cand_dir="$(strip_trailing_slash "$in_dir")"
+                    if ! validate_safe_path "$cand_dir"; then
+                        log_err "规则输出目录无效或不安全: '${cand_dir}'（必须为非系统根目录的绝对路径）"
+                        continue
+                    fi
+                    new_dir="$cand_dir"
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                while true; do
+                    rc=0
+                    prompt_read in_pre "Nginx include 前缀 (直接回车保留 ${NPM_INCLUDE_PREFIX}，输 q 取消): " "$NPM_INCLUDE_PREFIX" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    cand_pre="$(strip_trailing_slash "$in_pre")"
+                    if ! validate_include_prefix "$cand_pre"; then
+                        log_err "Nginx include 前缀无效: '${cand_pre}'（须以 / 开头，不含空白、引号、分号或 ..）"
+                        continue
+                    fi
+                    new_pre="$cand_pre"
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+
+                NPM_RUNTIME="$new_rt"
+                NPM_CONTAINER="$new_ct"
+                NPM_OUT_DIR="$new_dir"
+                NPM_INCLUDE_PREFIX="$new_pre"
+                ENABLE_NPM="yes"
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "NPM 路径配置已保存并启用 NPM 规则"
+                prompt_apply_modules npm || true
+                ;;
+            3)
+                printf '\n选择 443 端口限制策略:\n'
+                printf '  1) NPM 按站点 include 模式（推荐：从防火墙移除 443，交由 NPM 域名单独 include）\n'
+                printf '  2) 防火墙全局 443 限制模式（在 nftables 层面限制所有 443 流量）\n'
+                printf '  0) 取消\n'
+                local m443=""
+                rc=0
+                prompt_read m443 "请选择 [1/2/0]: " "" 0 || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                fi
+                case "$m443" in
+                    1)
+                        local had_443=0
+                        if port_exists_in_rules "443"; then
+                            had_443=1
+                        fi
+                        remove_port_from_fw_rules "443" || true
+                        ENABLE_NPM="yes"
+                        CONFIG_DIRTY=1
+                        save_config
+                        log_ok "已切换为 NPM 按站点 include 模式（防火墙已移除 443 限制）"
+                        if [ "$had_443" -eq 1 ]; then
+                            prompt_apply_modules "fw+npm" || true
+                        else
+                            prompt_apply_modules "npm" || true
+                        fi
+                        ;;
+                    2)
+                        local p443=""
+                        rc=0
+                        _prompt_regions_input p443 "请输入允许访问 443 端口的地区（例如 china 或 gx,hb，输 ? 看全表，q 取消）: " || rc=$?
+                        if [ "$rc" -eq 2 ]; then
+                            return 0
+                        elif [ "$rc" -eq 1 ]; then
+                            set_last_notice info "已取消"
+                            continue
+                        fi
+                        remove_port_from_fw_rules "443" || true
+                        RULES+=("${p443}|443")
+                        ENABLE_FW="yes"
+                        CONFIG_DIRTY=1
+                        save_config
+                        log_ok "已配置防火墙全局 443 限制: 443 -> $(format_regions_display "$p443")"
+                        prompt_apply_modules fw || true
+                        ;;
+                    0|q|Q)
+                        set_last_notice info "已取消"
+                        ;;
+                    *)
+                        set_last_notice warn "无效选择"
+                        ;;
+                esac
+                ;;
+            4)
+                local parsed="" suggested="" gname=""
+                rc=0
+                _prompt_regions_input parsed "请输入要合并的地区（如 20,17,19 或 gx,hb,gd 或 广西,湖北,广东，输 ? 看全表，q 取消）: " || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消"
+                    continue
+                fi
+
+                if [[ "$parsed" != *","* ]]; then
+                    if [ "$parsed" = "china" ] || [ "$parsed" = "cn" ]; then
+                        log_info "内置规则 ${parsed}.conf 已自动生成，可直接使用:"
+                        printf '  include %s/%s.conf;\n' "$NPM_INCLUDE_PREFIX" "$parsed"
+                        if ! prompt_confirm "是否仍要为其另建自定义别名？ [y/N]: " n; then
+                            continue
+                        fi
+                    elif [ "$NPM_ALL_PROVINCES" = "yes" ]; then
+                        log_info "单省 ${parsed}.conf 已由全 34 省功能自动生成，可直接使用:"
+                        printf '  include %s/%s.conf;\n' "$NPM_INCLUDE_PREFIX" "$parsed"
+                        if ! prompt_confirm "是否仍要另建自定义别名？ [y/N]: " n; then
+                            continue
+                        fi
+                    else
+                        log_warn "当前未开启全 34 省，单省文件 ${parsed}.conf 不会自动生成，建议开启 3 -> 7 或在此新建自定义组名。"
+                        if ! prompt_confirm "是否继续为该单省新建自定义组名？ [Y/n]: " y; then
+                            continue
+                        fi
+                    fi
+                fi
+
+                suggested="$(suggest_group_name "$parsed")"
+                if ! is_valid_npm_group_name "$suggested"; then
+                    suggested="custom_${suggested}"
+                fi
+
+                local cancelled=0
+                while true; do
+                    rc=0
+                    prompt_read gname "请输入自定义组名（直接回车使用默认名 ${suggested}，输 q 取消）: " "$suggested" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if ! is_valid_npm_group_name "$gname"; then
+                        log_err "组名 '${gname}' 无效（仅允许字母/数字/下划线/横杠，不能为纯数字、端口或内置保留名）"
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消"
+                    continue
+                fi
+
+                if [ "$ENABLE_NPM" != "yes" ] && [ "$NPM_RUNTIME" = "auto" ]; then
+                    detect_npm
+                    if [ "$DETECTED_NPM_FOUND" = "yes" ] && [ -n "$DETECTED_NPM_OUT_DIR" ]; then
+                        NPM_RUNTIME="$DETECTED_NPM_RUNTIME"
+                        NPM_CONTAINER="$DETECTED_NPM_CONTAINER"
+                        NPM_OUT_DIR="$DETECTED_NPM_OUT_DIR"
+                        if [ -n "$DETECTED_NPM_INCLUDE_PREFIX" ]; then
+                            NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
+                        fi
+                    fi
+                fi
+
+                # 同名自定义组覆盖更新（不区分大小写，与 engine.py 保持一致）
+                local updated=0
+                for ((i = 0; i < ${#RULES[@]}; i++)); do
+                    IFS='|' read -r _ target <<< "${RULES[$i]}"
+                    if ! is_port_target "$target" && [ "${target,,}" = "${gname,,}" ]; then
+                        RULES[$i]="${parsed}|${gname}"
+                        updated=1
+                        break
+                    fi
+                done
+                if [ "$updated" -eq 0 ]; then
+                    RULES+=("${parsed}|${gname}")
+                fi
+                ENABLE_NPM="yes"
+                CONFIG_DIRTY=1
+                save_config
+                log_ok "已保存 NPM 自定义组: ${gname}.conf -> $(format_regions_display "$parsed")"
+
+                local npm_apply_rc=0
+                prompt_apply_modules npm || npm_apply_rc=$?
+                if [ "$npm_apply_rc" -eq 0 ]; then
+                    printf '  include %s/%s.conf;\n' "$NPM_INCLUDE_PREFIX" "$gname"
+                fi
+                ;;
+            5)
+                if [ "${#npm_indices[@]}" -eq 0 ]; then
+                    set_last_notice warn "当前没有自定义 NPM 组"
+                    continue
+                fi
+                local sel=""
+                rc=0
+                prompt_select_index sel "请输入要删除的组编号 [1-${#npm_indices[@]}] (输 q 取消): " "${#npm_indices[@]}" || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消删除"
+                    continue
+                fi
+                local real_idx="${npm_indices[$((10#$sel - 1))]}"
+                IFS='|' read -r codes target <<< "${RULES[$real_idx]}"
+
+                local ref_map_out="" ref_base ref_file
+                local -a matched_refs=()
+                ref_map_out="$(collect_proxy_host_ref_map 2>/dev/null || true)"
+                if [ -n "$ref_map_out" ]; then
+                    while IFS=$'\t' read -r ref_base ref_file; do
+                        if [ "$ref_base" = "${target}.conf" ] && [ -n "$ref_file" ]; then
+                            matched_refs+=("$ref_file")
+                        fi
+                    done <<< "$ref_map_out"
+                fi
+
+                printf '即将删除 NPM 自定义组: %s.conf -> %s\n' "$target" "$(format_regions_display "$codes")"
+                if [ "${#matched_refs[@]}" -gt 0 ]; then
+                    log_warn "警告：检测到 ${#matched_refs[@]} 个站点配置正在引用 ${target}.conf: ${matched_refs[*]}"
+                    log_warn "删除并应用后，被引用的旧文件会保留以防 Nginx 报错，但将停止自动更新。"
+                fi
+                if ! prompt_confirm "确认删除此 NPM 自定义组吗？ [y/N]: " n; then
+                    set_last_notice info "已取消删除"
+                    continue
+                fi
+
+                local -a next_rules=()
+                for ((i = 0; i < ${#RULES[@]}; i++)); do
+                    [ "$i" -eq "$real_idx" ] && continue
+                    next_rules+=("${RULES[$i]}")
+                done
+                RULES=()
+                if [ "${#next_rules[@]}" -gt 0 ]; then
+                    RULES=("${next_rules[@]}")
+                fi
+                save_config
+                log_ok "已删除自定义组: ${target}.conf"
+                if [ "$ENABLE_NPM" = "yes" ]; then
+                    CONFIG_DIRTY=1
+                    prompt_apply_modules npm || true
+                else
+                    set_last_notice ok "已删除自定义组: ${target}.conf（当前 NPM 未开启）"
+                fi
+                ;;
+            6)
+                show_npm_cheatsheet
+                pause_if_tty
+                ;;
+            7)
+                if [ "$NPM_ALL_PROVINCES" = "yes" ]; then
+                    NPM_ALL_PROVINCES="no"
+                else
+                    NPM_ALL_PROVINCES="yes"
+                fi
+                save_config
+                log_ok "全 34 省 NPM 规则生成开关已切换为: ${NPM_ALL_PROVINCES}"
+                if [ "$ENABLE_NPM" = "yes" ]; then
+                    CONFIG_DIRTY=1
+                    prompt_apply_modules npm || true
+                else
+                    set_last_notice ok "全 34 省 NPM 规则生成开关已切换为: ${NPM_ALL_PROVINCES}（当前 NPM 未开启）"
+                fi
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                set_last_notice warn "无效选项"
+                ;;
+        esac
+    done
+}
+
+# ==================== 4. 状态诊断与 IP 测试 ====================
+menu_diagnostics() {
+    while true; do
+        _flush_last_notice
+        printf '\n%s--- 4. 状态诊断与 IP 测试 ---%s\n' "$C_CYAN" "$C_RESET"
+        printf '  1) 查看详细状态与实时诊断 (show_status)\n'
+        printf '  2) 测试 IP 归属与放行结果\n'
+        printf '  3) 查看最近更新与 DNS 日志\n'
+        printf '  0) 返回主菜单\n'
+        local act="" rc=0
+        prompt_read act "请选择 [0-3]: " "" 0 || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            return 0
+        fi
+        case "$act" in
+            1)
+                show_status || true
+                pause_if_tty
+                ;;
+            2)
+                local test_ip="" test_port="" cancelled=0
+                while true; do
+                    rc=0
+                    prompt_read test_ip "请输入要测试的 IP 地址（IPv4/IPv6，输 q 取消）: " "" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if [ -z "$test_ip" ]; then
+                        log_err "IP 地址不能为空"
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消 IP 测试"
+                    continue
+                fi
+
+                while true; do
+                    rc=0
+                    prompt_read test_port "请输入要测试的端口（直接回车测试全部已配置规则，输 q 取消）: " "" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    if [ -n "$test_port" ] && ! is_valid_port "$test_port"; then
+                        log_err "端口无效（请输入 1-65535 之间的整数，或直接回车）"
+                        continue
+                    fi
+                    break
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消 IP 测试"
+                    continue
+                fi
+
+                run_ip_test "$test_ip" "$test_port" || true
+                pause_if_tty
+                ;;
+            3)
+                local has_log=0
+                if [ -f "$LOG_FILE" ]; then
+                    has_log=1
+                    printf '\n%s[最近更新日志 (%s)]%s\n' "$C_BOLD" "$LOG_FILE" "$C_RESET"
+                    tail -n 30 "$LOG_FILE" || true
+                fi
+                if [ -f "$PF_LOG_FILE" ]; then
+                    has_log=1
+                    printf '\n%s[最近域名转发 DNS 刷新日志 (%s)]%s\n' "$C_BOLD" "$PF_LOG_FILE" "$C_RESET"
+                    tail -n 20 "$PF_LOG_FILE" || true
+                fi
+                if [ "$has_log" -eq 0 ]; then
+                    log_info "暂无更新或 DNS 刷新日志"
+                fi
+                pause_if_tty
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                set_last_notice warn "无效选项"
+                ;;
+        esac
+    done
+}
+
+# ==================== 5. 同步应用 / 更新 IP 库 ====================
+menu_sync_apply() {
+    while true; do
+        _flush_last_notice
+        local dirty_mods="" cache_hint=""
+        dirty_mods="$(get_dirty_modules 2>/dev/null || true)"
+        if [ -f "${CACHE_DIR}/china.txt" ]; then
+            cache_hint="${C_GREEN}本地 IP 缓存可用${C_RESET}"
+        else
+            cache_hint="${C_YELLOW}本地 IP 缓存尚未拉取（首次将自动联网下载）${C_RESET}"
+        fi
+        printf '\n%s--- 5. 同步应用 / 更新 IP 库 ---%s\n' "$C_CYAN" "$C_RESET"
+        printf '待应用模块: %s | 缓存状态: %s\n' "${dirty_mods:-无（全部已同步）}" "$cache_hint"
+        printf '  1) 立即应用全部/待生效配置（优先复用本地缓存，秒级生效）\n'
+        printf '  2) 强制联网更新 IP 库并全量同步\n'
+        printf '  0) 返回主菜单\n'
+        local act="" rc=0
+        prompt_read act "请选择 [0-2]: " "" 0 || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            return 0
+        fi
+        case "$act" in
+            1)
+                if apply_all prefer_cache; then
+                    CONFIG_DIRTY=0
+                    set_last_notice ok "已完成全量规则同步（复用本地缓存）"
+                else
+                    set_last_notice warn "同步应用出现异常，请检查上方日志"
+                fi
+                pause_if_tty
+                ;;
+            2)
+                if apply_all force_refresh; then
+                    CONFIG_DIRTY=0
+                    set_last_notice ok "已完成联网更新 IP 库并全量同步"
+                else
+                    set_last_notice warn "联网更新或同步应用失败，请检查网络或上方日志"
+                fi
+                pause_if_tty
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                set_last_notice warn "无效选项"
+                ;;
+        esac
+    done
+}
+
+# ==================== 6. 全局设置与系统维护 ====================
+_interactive_cleanup_legacy() {
+    local legacy_out=""
+    if legacy_out="$(detect_legacy_items 2>/dev/null)"; then
+        printf '\n检测到以下旧版残留:\n'
+        printf '%s\n' "$legacy_out" | sed 's/^/  - /'
+        if prompt_confirm "是否一键清理以上旧版残留？ [y/N]: " n; then
+            cleanup_legacy || true
+            invalidate_session_caches
+            set_last_notice ok "旧版残留清理完成"
+        else
+            set_last_notice info "已取消清理旧版残留"
+        fi
     else
-        printf '%s[提示]%s 全 34 省自动生成当前为关闭状态，可在「5. 高级设置」中开启。\n\n' "$C_YELLOW" "$C_RESET"
+        invalidate_session_caches
+        set_last_notice ok "未检测到任何旧版残留"
+    fi
+}
+
+menu_global_settings() {
+    while true; do
+        _flush_last_notice
+        printf '\n%s--- 6. 全局设置与系统维护 ---%s\n' "$C_CYAN" "$C_RESET"
+        printf '  1) 额外 IPv4 白名单 (EXTRA_ALLOW，防火墙与 NPM 共用) : %s\n' "${EXTRA_ALLOW:-无}"
+        printf '  2) 下载代理 (PROXY)                                : %s\n' "${PROXY:-直连}"
+        printf '  3) IP 库定时自动更新 (ENABLE_CRON)                 : %s (%s)\n' "$ENABLE_CRON" "$CRON_SCHEDULE"
+        printf '  4) 清理旧规则与历史残留\n'
+        printf '  5) 更新 setip 到最新版本\n'
+        printf '  6) 完全卸载 setip\n'
+        printf '  0) 返回主菜单\n'
+        local act="" rc=0
+        prompt_read act "请选择 [0-6]: " "" 0 || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            return 0
+        fi
+        case "$act" in
+            1)
+                local new_extra="" cancelled=0
+                while true; do
+                    rc=0
+                    prompt_read new_extra "请输入额外 IPv4 白名单（多个用空格或逗号分隔，如 1.2.3.4,5.6.7.0/24；直接回车清空，输 q 取消）: " "" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    new_extra="$(normalize_list_input "$new_extra")"
+                    if validate_extra_allow "$new_extra"; then
+                        break
+                    fi
+                done
+                if [ "$cancelled" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+                EXTRA_ALLOW="$new_extra"
+                save_config
+                log_ok "已更新 EXTRA_ALLOW: ${EXTRA_ALLOW:-无}"
+                local fw_active=0
+                if [ "$ENABLE_FW" = "yes" ] || _nft_table_exists inet "$NFT_TABLE"; then
+                    fw_active=1
+                fi
+                if [ "$fw_active" -eq 1 ] && [ "$ENABLE_NPM" = "yes" ]; then
+                    CONFIG_DIRTY=1
+                    prompt_apply_modules "fw+npm" || true
+                elif [ "$fw_active" -eq 1 ]; then
+                    CONFIG_DIRTY=1
+                    prompt_apply_modules fw || true
+                elif [ "$ENABLE_NPM" = "yes" ]; then
+                    CONFIG_DIRTY=1
+                    prompt_apply_modules npm || true
+                else
+                    set_last_notice ok "已更新 EXTRA_ALLOW: ${EXTRA_ALLOW:-无}"
+                fi
+                ;;
+            2)
+                local new_proxy=""
+                rc=0
+                prompt_read new_proxy "请输入下载代理地址（例如 http://127.0.0.1:7890；留空或空格清空为直连，输 q 取消）: " "" 1 || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ]; then
+                    set_last_notice info "已取消修改"
+                    continue
+                fi
+                new_proxy="$(trim_str "$new_proxy")"
+                PROXY="$new_proxy"
+                save_config
+                set_last_notice ok "下载代理已更新为: ${PROXY:-直连}"
+                ;;
+            3)
+                local prev_cron_enable="$ENABLE_CRON" prev_cron_sched="$CRON_SCHEDULE"
+                local new_sched="" cand_sched="" cron_changed=0
+                if [ "$ENABLE_CRON" = "yes" ]; then
+                    printf '当前 IP 库定时自动更新已开启（%s），请选择:\n' "$CRON_SCHEDULE"
+                    printf '  1) 修改 Cron 表达式\n'
+                    printf '  2) 关闭定时自动更新\n'
+                    printf '  0) 取消\n'
+                    local cron_act=""
+                    rc=0
+                    prompt_read cron_act "请选择 [1/2/0]: " "" 0 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    fi
+                    case "$cron_act" in
+                        1)
+                            while true; do
+                                rc=0
+                                prompt_read new_sched "请输入新的 5 段 Cron 表达式（直接回车保留 \"${CRON_SCHEDULE}\"，输 q 取消）: " "$CRON_SCHEDULE" 1 || rc=$?
+                                if [ "$rc" -eq 2 ]; then
+                                    return 0
+                                elif [ "$rc" -eq 1 ]; then
+                                    set_last_notice info "已取消"
+                                    break
+                                fi
+                                cand_sched="$(trim_str "$new_sched")"
+                                if ! validate_cron_schedule "$cand_sched"; then
+                                    log_err "Cron 表达式无效: '${cand_sched}'（需为标准 5 段格式，例如 30 4 * * 2）"
+                                    continue
+                                fi
+                                CRON_SCHEDULE="$cand_sched"
+                                cron_changed=1
+                                break
+                            done
+                            ;;
+                        2)
+                            ENABLE_CRON="no"
+                            cron_changed=1
+                            ;;
+                        0|q|Q)
+                            set_last_notice info "已取消"
+                            ;;
+                        *)
+                            set_last_notice warn "无效选项"
+                            ;;
+                    esac
+                else
+                    while true; do
+                        rc=0
+                        prompt_read new_sched "请输入 5 段 Cron 表达式（直接回车使用默认 \"${CRON_SCHEDULE}\"，即每周二 04:30，输 q 取消）: " "$CRON_SCHEDULE" 1 || rc=$?
+                        if [ "$rc" -eq 2 ]; then
+                            return 0
+                        elif [ "$rc" -eq 1 ]; then
+                            set_last_notice info "已取消"
+                            break
+                        fi
+                        cand_sched="$(trim_str "$new_sched")"
+                        if ! validate_cron_schedule "$cand_sched"; then
+                            log_err "Cron 表达式无效: '${cand_sched}'（需为标准 5 段格式，例如 30 4 * * 2）"
+                            continue
+                        fi
+                        CRON_SCHEDULE="$cand_sched"
+                        ENABLE_CRON="yes"
+                        cron_changed=1
+                        break
+                    done
+                fi
+
+                if [ "$cron_changed" -eq 1 ]; then
+                    if sync_cron; then
+                        save_config
+                        if [ "$ENABLE_CRON" = "yes" ]; then
+                            set_last_notice ok "已更新 IP 库定时自动更新: ${CRON_SCHEDULE}"
+                        else
+                            set_last_notice ok "已关闭 IP 库定时自动更新"
+                        fi
+                    else
+                        ENABLE_CRON="$prev_cron_enable"
+                        CRON_SCHEDULE="$prev_cron_sched"
+                        set_last_notice err "同步 crontab 失败，已回滚定时配置 (${ENABLE_CRON}: ${CRON_SCHEDULE})"
+                    fi
+                fi
+                ;;
+            4)
+                _interactive_cleanup_legacy
+                pause_if_tty
+                ;;
+            5)
+                if self_update; then
+                    if [ "${SELF_UPDATE_CHANGED:-0}" -eq 1 ]; then
+                        log_info "正在自动热重载最新版 setip v${SELF_UPDATE_NEW_VER} ..."
+                        cleanup_temp
+                        if [ -x "$SETIP_BIN_PATH" ]; then
+                            SETIP_CONFIG_DIRTY="${CONFIG_DIRTY:-0}" \
+                            SETIP_UPDATED_NOTICE="已自动热重载至最新版本 v${SELF_UPDATE_NEW_VER}（原版本 v${SETIP_VERSION}）" \
+                            exec "$SETIP_BIN_PATH"
+                        else
+                            SETIP_CONFIG_DIRTY="${CONFIG_DIRTY:-0}" \
+                            SETIP_UPDATED_NOTICE="已自动热重载至最新版本 v${SELF_UPDATE_NEW_VER}（原版本 v${SETIP_VERSION}）" \
+                            exec bash "$SETIP_BIN_PATH"
+                        fi
+                    fi
+                fi
+                pause_if_tty
+                ;;
+            6)
+                if uninstall_setip 0; then
+                    if [ ! -f "$CONF_FILE" ]; then
+                        return 0
+                    fi
+                fi
+                pause_if_tty
+                ;;
+            0|q|Q)
+                return 0
+                ;;
+            *)
+                set_last_notice warn "无效选项"
+                ;;
+        esac
+    done
+}
+
+# ==================== 主菜单入口 ====================
+interactive_menu() {
+    require_root
+    load_config
+
+    if [ -n "${SETIP_CONFIG_DIRTY:-}" ]; then
+        CONFIG_DIRTY="$SETIP_CONFIG_DIRTY"
+        unset SETIP_CONFIG_DIRTY
+    fi
+    if [ -n "${SETIP_UPDATED_NOTICE:-}" ]; then
+        set_last_notice ok "$SETIP_UPDATED_NOTICE"
+        unset SETIP_UPDATED_NOTICE
     fi
 
-    printf '%s[注意事项]%s\n' "$C_YELLOW" "$C_RESET"
-    printf '  1. 宿主机规则目录: %s（容器内映射: %s）\n' "$NPM_OUT_DIR" "$NPM_INCLUDE_PREFIX"
-    printf '  2. 若域名套用了 Cloudflare CDN 代理，需先在 Nginx 配置 set_real_ip_from 还原真实客户端 IP，\n'
-    printf '     或直接使用 Cloudflare WAF 地区规则，否则 allow/deny 匹配的是 CF 节点 IP。\n'
-    printf '==========================================================\n'
+    while true; do
+        print_status_banner
+
+        local dirty_mods="" sync_tag="" shortcuts=""
+        dirty_mods="$(get_dirty_modules 2>/dev/null || true)"
+        if [ -n "$dirty_mods" ]; then
+            sync_tag=" ${C_YELLOW}[待应用: ${dirty_mods}]${C_RESET}"
+        fi
+
+        printf '  1. 端口地区限制（防火墙）\n'
+        printf '  2. 端口转发加速（Emby 等）\n'
+        printf '  3. NPM 站点地区规则\n'
+        printf '  4. 状态诊断与 IP 测试\n'
+        printf '  5. 同步应用 / 更新 IP 库%s\n' "$sync_tag"
+        printf '  6. 全局设置与系统维护\n'
+        printf '  0. 退出\n'
+
+        if [ -f "$FW_UNCONFIRMED_FILE" ]; then
+            shortcuts="r=还原上次确认防火墙配置"
+        fi
+        if _get_cached_legacy_out >/dev/null 2>&1; then
+            shortcuts="${shortcuts}${shortcuts:+ | }c=一键清理旧版残留"
+        fi
+        if [ -n "$shortcuts" ]; then
+            printf '  %s快捷操作: %s%s\n' "$C_YELLOW" "$shortcuts" "$C_RESET"
+        fi
+
+        printf '\n'
+        local choice="" rc=0
+        prompt_read choice "请输入选项 [0-6]: " "" 0 || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            printf '\n'
+            return 0
+        fi
+
+        case "$choice" in
+            1) menu_manage_fw ;;
+            2) menu_manage_pf ;;
+            3) menu_manage_npm ;;
+            4) menu_diagnostics ;;
+            5) menu_sync_apply ;;
+            6)
+                menu_global_settings
+                if [ ! -f "$CONF_FILE" ]; then
+                    return 0
+                fi
+                ;;
+            c|C)
+                _interactive_cleanup_legacy
+                pause_if_tty
+                ;;
+            r|R)
+                if [ -f "$FW_UNCONFIRMED_FILE" ]; then
+                    if restore_fw_last_good; then
+                        load_config
+                        invalidate_session_caches
+                        if module_is_dirty fw; then
+                            prompt_apply_modules fw || true
+                        else
+                            set_last_notice ok "已还原上次确认的防火墙配置"
+                        fi
+                    else
+                        set_last_notice err "还原上次确认的防火墙配置失败"
+                    fi
+                else
+                    set_last_notice info "当前没有未确认回滚的防火墙配置需要还原"
+                fi
+                ;;
+            0)
+                if [ -t 0 ]; then
+                    dirty_mods="$(get_dirty_modules 2>/dev/null || true)"
+                    if [ -n "$dirty_mods" ]; then
+                        if prompt_confirm "${C_YELLOW}有未应用的配置更改 (${dirty_mods})，退出前是否立即生效（优先复用缓存）？ [Y/n]: ${C_RESET}" y; then
+                            if apply_all prefer_cache; then
+                                CONFIG_DIRTY=0
+                            fi
+                        fi
+                    fi
+                fi
+                printf '已退出 setip。\n'
+                return 0
+                ;;
+            *)
+                set_last_notice warn "无效选项: ${choice}"
+                ;;
+        esac
+    done
+}
+
+# ==================== 状态展示与离线 IP 测试 ====================
+_read_pf_dns_state() {
+    local dns_file="$1"
+    PF_DNS_FILE="$dns_file" python3 - <<'PY'
+import json, os, re, time
+p = os.environ["PF_DNS_FILE"]
+key_re = re.compile(r"^[a-z0-9.-]+$")
+try:
+    mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(p)))
+    print(f"__MTIME__\t{mtime}")
+    with open(p, encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict):
+        for k, v in data.items():
+            nk = str(k).strip().rstrip(".").lower()
+            nv = str(v).strip()
+            if nk and nv and key_re.fullmatch(nk):
+                print(f"{nk}\t{nv}")
+except Exception:
+    pass
+PY
 }
 
 show_status() {
@@ -3561,11 +8198,99 @@ show_status() {
         log_warn "当前以非 root 用户运行，nftables 表状态或受保护的配置文件可能无法完整读取（建议使用 sudo setip status）"
     fi
     load_config_readonly
-    local ssh_ports
-    ssh_ports="$(detect_ssh_ports 2>/dev/null || printf '22')"
+    read_applied_state
 
-    printf '\n%s==================== setip v%s 详细状态 ====================%s\n' "$C_CYAN" "$SETIP_VERSION" "$C_RESET"
+    local ssh_ports
+    ssh_ports="$(detect_ssh_ports_cached 2>/dev/null || printf '22')"
+
+    local has_fw_rules=0 r _target
+    for r in ${RULES[@]+"${RULES[@]}"}; do
+        IFS='|' read -r _ _target <<< "$r"
+        if is_port_target "$_target"; then
+            has_fw_rules=1
+            break
+        fi
+    done
+
+    local fw_table_loaded=0 pf_table_loaded=0
+    if command -v nft >/dev/null 2>&1; then
+        if _nft_table_exists inet "$NFT_TABLE"; then
+            fw_table_loaded=1
+        fi
+        if _nft_table_exists ip "$PF_NFT_TABLE"; then
+            pf_table_loaded=1
+        fi
+    fi
+
+    local fw_status pf_status npm_status
+    if [ "$ENABLE_FW" != "yes" ]; then
+        if [ "$fw_table_loaded" -eq 1 ]; then
+            fw_status="${C_YELLOW}◐ 待应用${C_RESET} (已关闭，待清空表)"
+        else
+            fw_status="${C_DIM}○ 关闭${C_RESET}"
+        fi
+    elif [ "$has_fw_rules" -eq 0 ]; then
+        if [ "$fw_table_loaded" -eq 1 ]; then
+            fw_status="${C_YELLOW}◐ 待应用${C_RESET} (规则已清空，待移表)"
+        else
+            fw_status="${C_DIM}○ 无规则${C_RESET}"
+        fi
+    elif [ -f "$FW_UNCONFIRMED_FILE" ]; then
+        fw_status="${C_RED}◐ 待应用${C_RESET} (上次未确认已回滚)"
+    elif [ "$fw_table_loaded" -eq 1 ] && ! module_is_dirty fw; then
+        fw_status="${C_GREEN}● 已生效${C_RESET}"
+    else
+        fw_status="${C_YELLOW}◐ 待应用${C_RESET}"
+    fi
+
+    if [ "$ENABLE_PF" != "yes" ]; then
+        if [ "$pf_table_loaded" -eq 1 ]; then
+            pf_status="${C_YELLOW}◐ 待应用${C_RESET} (已关闭，待清空表)"
+        else
+            pf_status="${C_DIM}○ 关闭${C_RESET}"
+        fi
+    elif [ "${#PF_RULES[@]}" -eq 0 ]; then
+        if [ "$pf_table_loaded" -eq 1 ]; then
+            pf_status="${C_YELLOW}◐ 待应用${C_RESET} (规则已清空，待移表)"
+        else
+            pf_status="${C_DIM}○ 无规则${C_RESET}"
+        fi
+    elif [ "$pf_table_loaded" -eq 1 ] && ! module_is_dirty pf; then
+        pf_status="${C_GREEN}● 已生效${C_RESET}"
+    else
+        pf_status="${C_YELLOW}◐ 待应用${C_RESET}"
+    fi
+
+    if [ "$ENABLE_NPM" != "yes" ]; then
+        npm_status="${C_DIM}○ 关闭${C_RESET}"
+    elif [ -f "${NPM_OUT_DIR%/}/china.conf" ] && ! module_is_dirty npm; then
+        npm_status="${C_GREEN}● 已生效${C_RESET}"
+    else
+        npm_status="${C_YELLOW}◐ 待应用${C_RESET}"
+    fi
+
+    # 单次读取 pf-dns.json 域名解析映射与更新时间
+    local pf_dns_mtime=""
+    local -A pf_dns_map=()
+    if [ -f "$PF_DNS_STATE" ] && [ -r "$PF_DNS_STATE" ] && command -v python3 >/dev/null 2>&1; then
+        local dns_k dns_v
+        while IFS=$'\t' read -r dns_k dns_v || [ -n "$dns_k" ]; do
+            [ -z "$dns_k" ] && continue
+            if [ "$dns_k" = "__MTIME__" ]; then
+                pf_dns_mtime="$dns_v"
+            elif [[ "$dns_k" =~ ^[a-z0-9.-]+$ ]]; then
+                pf_dns_map[$dns_k]="$dns_v"
+            fi
+        done < <(_read_pf_dns_state "$PF_DNS_STATE" 2>/dev/null || true)
+    fi
+
+    printf '\n%s==================== setip v%s 详细状态与诊断 ====================%s\n' "$C_CYAN" "$SETIP_VERSION" "$C_RESET"
     printf '配置目录   : %s\n' "$SETIP_DIR"
+    printf '模块状态   : 防火墙 %s | 端口转发 %s | NPM %s\n' "$fw_status" "$pf_status" "$npm_status"
+    if [ -f "$FW_UNCONFIRMED_FILE" ]; then
+        printf '%s[!] 防火墙告警: 检测到未确认回滚标记 (%s)，上次防火墙规则已自动回滚！%s\n' "$C_RED" "$FW_UNCONFIRMED_FILE" "$C_RESET"
+        printf '    非交互定时更新将跳过重载防火墙表；请检查规则后重新应用，或在交互主菜单按 r 一键还原上次确认配置。\n'
+    fi
     printf '检测 SSH   : %s | SSH 自动回滚: %s (%ss)\n' "$ssh_ports" "$ENABLE_SSH_ROLLBACK" "$SSH_ROLLBACK_TIMEOUT"
     printf '防火墙开关 : %s | 内网放行: %s | IPv6 策略: %s\n' "$ENABLE_FW" "$LOCAL_ALLOW" "$IPV6_MODE"
     printf '额外白名单 : %s\n' "${EXTRA_ALLOW:-无}"
@@ -3575,11 +8300,68 @@ show_status() {
     printf 'NPM 目录   : %s (引用前缀: %s) | 全34省: %s\n' "$NPM_OUT_DIR" "$NPM_INCLUDE_PREFIX" "$NPM_ALL_PROVINCES"
     printf '定时更新   : %s (%s)\n' "$ENABLE_CRON" "$CRON_SCHEDULE"
 
+    printf '\n%s[内核与转发健康诊断]%s\n' "$C_BOLD" "$C_RESET"
+    if [ -r /proc/sys/net/ipv4/ip_forward ]; then
+        local ip_fwd_val=""
+        read -r ip_fwd_val < /proc/sys/net/ipv4/ip_forward || true
+        ip_fwd_val="$(trim_str "$ip_fwd_val")"
+        if [ "$ip_fwd_val" = "1" ]; then
+            printf '  内核 IPv4 转发 (ip_forward) : %s1 (已开启)%s\n' "$C_GREEN" "$C_RESET"
+        elif [ "$ENABLE_PF" = "yes" ] && [ "${#PF_RULES[@]}" -gt 0 ]; then
+            printf '  内核 IPv4 转发 (ip_forward) : %s%s (未开启，端口转发无法工作，建议执行 setip apply --pf)%s\n' "$C_RED" "${ip_fwd_val:-0}" "$C_RESET"
+        else
+            printf '  内核 IPv4 转发 (ip_forward) : %s (未开启)\n' "${ip_fwd_val:-0}"
+        fi
+    else
+        printf '  内核 IPv4 转发 (ip_forward) : 不可读 (/proc/sys/net/ipv4/ip_forward)\n'
+    fi
+
+    if [ "$ENABLE_PF" = "yes" ] && [ "${#PF_RULES[@]}" -gt 0 ]; then
+        if [ "${SETIP_SKIP_IPTABLES:-0}" = "1" ]; then
+            printf '  iptables 转发放行兼容       : 已跳过巡检 (SETIP_SKIP_IPTABLES=1)\n'
+        elif command -v iptables >/dev/null 2>&1; then
+            local pf_mark_spec="${PF_CONNMARK:-0x5e710000}/${PF_CONNMARK_MASK:-0xffff0000}"
+            local ipt_chain="" fwd_policy_out="" ipt_check_err=0
+            if iptables -nL DOCKER-USER >/dev/null 2>&1; then
+                ipt_chain="DOCKER-USER"
+            elif fwd_policy_out="$(iptables -S FORWARD 2>/dev/null)"; then
+                if [ -n "$fwd_policy_out" ] && grep -qx -- '-P FORWARD DROP' <<< "$fwd_policy_out"; then
+                    ipt_chain="FORWARD"
+                fi
+            else
+                ipt_check_err=1
+            fi
+
+            if [ "$ipt_check_err" -eq 1 ]; then
+                printf '  iptables 转发放行兼容       : %s无法读取（可能需要 root 权限）%s\n' "$C_YELLOW" "$C_RESET"
+            elif [ -n "$ipt_chain" ]; then
+                if iptables -C "$ipt_chain" -m connmark --mark "$pf_mark_spec" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null \
+                    || iptables -S "$ipt_chain" 2>/dev/null | grep -qF -- "setip-forward"; then
+                    printf '  iptables %s 链放行规则 : %s已就绪%s (已存在 setip-forward 规则)\n' "$ipt_chain" "$C_GREEN" "$C_RESET"
+                else
+                    printf '  iptables %s 链放行规则 : %s缺失（建议执行 setip apply --pf）%s\n' "$ipt_chain" "$C_YELLOW" "$C_RESET"
+                fi
+            else
+                printf '  iptables 转发放行兼容       : %s已就绪%s (无 DOCKER-USER 且 FORWARD 默认非 DROP)\n' "$C_GREEN" "$C_RESET"
+            fi
+        else
+            printf '  iptables 转发放行兼容       : 未安装 iptables（纯 nftables 环境无需额外放行）\n'
+        fi
+    elif [ "$ENABLE_PF" = "yes" ]; then
+        printf '  iptables 转发放行兼容       : 当前无端口转发规则，无需放行规则\n'
+    else
+        printf '  iptables 转发放行兼容       : 端口转发已关闭\n'
+    fi
+
+    if [ -n "$pf_dns_mtime" ]; then
+        printf '  域名转发 DNS 状态缓存       : %s (更新于 %s)\n' "$PF_DNS_STATE" "$pf_dns_mtime"
+    fi
+
     printf '\n%s[GeoIP 端口限制与 NPM 自定义组]%s\n' "$C_BOLD" "$C_RESET"
     if [ "${#RULES[@]}" -eq 0 ]; then
         printf '  （暂无规则）\n'
     else
-        local r codes target labeled_ports
+        local codes target labeled_ports
         for r in "${RULES[@]}"; do
             IFS='|' read -r codes target <<< "$r"
             if is_port_target "$target"; then
@@ -3595,13 +8377,29 @@ show_status() {
     if [ "${#PF_RULES[@]}" -eq 0 ]; then
         printf '  （暂无端口转发规则）\n'
     else
-        local pfr lport thost tport proto label geo_disp
+        local pfr lport thost tport proto label geo_disp norm_host resolved_note
         for pfr in "${PF_RULES[@]}"; do
             IFS='|' read -r lport thost tport proto label <<< "$pfr"
+            resolved_note=""
+            if ! is_ipv4_addr "$thost"; then
+                norm_host="${thost,,}"
+                while [[ "$norm_host" == *. ]]; do
+                    norm_host="${norm_host%.}"
+                done
+                if [[ "$norm_host" =~ ^[a-z0-9.-]+$ ]] && [ -n "${pf_dns_map[$norm_host]:-}" ]; then
+                    if [ -n "$pf_dns_mtime" ]; then
+                        resolved_note=" [解析 IP: ${pf_dns_map[$norm_host]}, 更新于 ${pf_dns_mtime}]"
+                    else
+                        resolved_note=" [解析 IP: ${pf_dns_map[$norm_host]}]"
+                    fi
+                else
+                    resolved_note=" [解析 IP: 暂无记录]"
+                fi
+            fi
             if geo_disp="$(_get_port_geoip_display "$lport")"; then
-                printf '  [端口转发]   %s/%s -> %s:%s [%s] (地区限制: %s)\n' "$lport" "$proto" "$thost" "$tport" "${label:-pf_${lport}}" "$geo_disp"
+                printf '  [端口转发]   %s/%s -> %s:%s [%s]%s (地区限制: %s)\n' "$lport" "$proto" "$thost" "$tport" "${label:-pf_${lport}}" "$resolved_note" "$geo_disp"
             else
-                printf '  [端口转发]   %s/%s -> %s:%s [%s]\n' "$lport" "$proto" "$thost" "$tport" "${label:-pf_${lport}}"
+                printf '  [端口转发]   %s/%s -> %s:%s [%s]%s\n' "$lport" "$proto" "$thost" "$tport" "${label:-pf_${lport}}" "$resolved_note"
             fi
         done
     fi
@@ -3609,14 +8407,14 @@ show_status() {
     printf '\n%s[nftables 生效状态]%s\n' "$C_BOLD" "$C_RESET"
     if command -v nft >/dev/null 2>&1; then
         printf '  -- GeoIP 表 (table inet %s) --\n' "$NFT_TABLE"
-        if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
-            nft list table inet "$NFT_TABLE" | grep -E 'chain prerouting|ct state|iifname|fib daddr|dport|saddr' || true
+        if [ "$fw_table_loaded" -eq 1 ]; then
+            nft list table inet "$NFT_TABLE" 2>/dev/null | grep -E 'chain prerouting|ct state|iifname|fib daddr|counter|packets|dport|saddr' || true
         else
             printf '  table inet %s 当前未加载\n' "$NFT_TABLE"
         fi
         printf '  -- 端口转发表 (table ip %s) --\n' "$PF_NFT_TABLE"
-        if nft list table ip "$PF_NFT_TABLE" >/dev/null 2>&1; then
-            nft list table ip "$PF_NFT_TABLE" | grep -E 'chain |ct state|ct mark|dnat|masquerade|dport' || true
+        if [ "$pf_table_loaded" -eq 1 ]; then
+            nft list table ip "$PF_NFT_TABLE" 2>/dev/null | grep -E 'chain |ct state|fib daddr|ct mark|counter|packets|dnat|masquerade|dport|saddr' || true
         else
             printf '  table ip %s 当前未加载\n' "$PF_NFT_TABLE"
         fi
@@ -3656,6 +8454,54 @@ show_status() {
     printf '============================================================\n'
 }
 
+run_ip_test() {
+    local ip="${1:-}"
+    local port="${2:-}"
+    ip="$(trim_str "$ip")"
+    port="$(trim_str "$port")"
+
+    if [ -z "$ip" ]; then
+        log_err "用法: setip test <IP地址> [端口号]"
+        return 1
+    fi
+    if [ -n "$port" ] && ! is_valid_port "$port"; then
+        log_err "无效的端口号: '${port}'（请输入 1-65535 之间的纯数字）"
+        return 1
+    fi
+
+    load_config_readonly
+
+    if [ ! -d "$CACHE_DIR" ] || [ ! -s "${CACHE_DIR}/china.txt" ]; then
+        log_err "本地 IP 库缓存不存在或不完整（缺少 ${CACHE_DIR}/china.txt）"
+        log_info "请先执行 'setip apply' 或在交互菜单选择「5. 同步应用 / 更新 IP 库」拉取 IP 库后即可离线测试"
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        log_err "未安装 python3，无法执行离线 IP 测试"
+        return 1
+    fi
+
+    local rules_str="" detected_ssh_ports=""
+    if [ "${#RULES[@]}" -gt 0 ]; then
+        rules_str="$(printf '%s\n' "${RULES[@]}")"
+    fi
+    detected_ssh_ports="$(detect_ssh_ports_cached 2>/dev/null || true)"
+
+    SETIP_ENGINE_MODE="test_ip" \
+    TEST_IP="$ip" \
+    TEST_PORT="$port" \
+    SRC_DIR="$CACHE_DIR" \
+    RULES_STR="$rules_str" \
+    EXTRA_ALLOW="$EXTRA_ALLOW" \
+    LOCAL_ALLOW="$LOCAL_ALLOW" \
+    IPV6_MODE="$IPV6_MODE" \
+    ENABLE_FW="$ENABLE_FW" \
+    ENABLE_NPM="$ENABLE_NPM" \
+    NPM_ALL_PROVINCES="$NPM_ALL_PROVINCES" \
+    DETECTED_SSH_PORTS="$detected_ssh_ports" \
+    run_engine_mode "test_ip"
+}
+
 # ==================== 自更新与完全卸载 ====================
 self_update() {
     SELF_UPDATE_CHANGED=0
@@ -3685,9 +8531,15 @@ self_update() {
         return 1
     fi
 
-    local new_ver
+    local new_ver self_src="${BASH_SOURCE[0]:-}"
     new_ver="$(grep -m1 '^SETIP_VERSION=' "$tmp_script" | cut -d'"' -f2)"
+    local is_latest=0
     if [ -f "$SETIP_BIN_PATH" ] && [ "$new_ver" = "$SETIP_VERSION" ] && cmp -s "$tmp_script" "$SETIP_BIN_PATH"; then
+        if [ -z "$self_src" ] || [ ! -f "$self_src" ] || [ "$self_src" -ef "$SETIP_BIN_PATH" ] || cmp -s "$tmp_script" "$self_src"; then
+            is_latest=1
+        fi
+    fi
+    if [ "$is_latest" -eq 1 ]; then
         rm -rf -- "$work"
         log_ok "当前已是最新版本 v${SETIP_VERSION}，无需更新"
         return 0
@@ -3725,10 +8577,7 @@ uninstall_setip() {
             log_err "非交互模式下卸载请显式传入 --yes"
             return 1
         fi
-        local confirm=""
-        printf '%s确认完全卸载 setip？（将清空 GeoIP 与端口转发 nftables 表、sysctl、systemd 服务、cron、配置目录及 %s） [y/N]: %s' "$C_RED" "$SETIP_BIN_PATH" "$C_RESET"
-        read -r confirm || true
-        if [[ ! "${confirm,,}" =~ ^(y|yes)$ ]]; then
+        if ! prompt_confirm "${C_RED}确认完全卸载 setip？（将清空 GeoIP 与端口转发 nftables 表、sysctl、systemd 服务、cron、配置目录及 ${SETIP_BIN_PATH}） [y/N]: ${C_RESET}" n; then
             log_info "已取消卸载"
             return 0
         fi
@@ -3746,8 +8595,12 @@ uninstall_setip() {
         source "$CONF_FILE" || true
     fi
 
-    clear_firewall_table
-    clear_forward_table
+    if ! clear_firewall_table; then
+        log_warn "清空 GeoIP 防火墙表失败，继续执行后续卸载清理"
+    fi
+    if ! clear_forward_table; then
+        log_warn "清空端口转发表失败，继续执行后续卸载清理"
+    fi
 
     # 移除 systemd 服务
     local unit_path="${orig_systemd_dir}/${SYSTEMD_UNIT}"
@@ -3764,10 +8617,12 @@ uninstall_setip() {
 
     # 移除 cron 任务（GeoIP 自动更新 + 端口转发 DNS 自动刷新）
     if [ "$SETIP_SKIP_CRON" != "1" ] && command -v crontab >/dev/null 2>&1; then
-        local current filtered escaped_bin cron_err step_rc step_out
+        local current filtered bin_clean escaped_bin bin_re cron_err step_rc step_out
         current="$(crontab -l 2>/dev/null || true)"
         if [ -n "$current" ]; then
-            escaped_bin="$(escape_ere "$orig_bin_path")"
+            bin_clean="${orig_bin_path%/}"
+            escaped_bin="$(escape_ere "$bin_clean")"
+            bin_re="['\"]?${escaped_bin}['\"]?[[:space:]]+(update|pf-refresh)"
             filtered="$current"
             cron_err=0
 
@@ -3781,9 +8636,9 @@ uninstall_setip() {
                 step_out="$(printf '%s\n' "$filtered" | grep -vF -- "$PF_CRON_TAG")" || step_rc=$?
                 if [ "$step_rc" -gt 1 ]; then cron_err=1; else filtered="$step_out"; fi
             fi
-            if [ "$cron_err" -eq 0 ] && [ -n "$filtered" ]; then
+            if [ "$cron_err" -eq 0 ] && [ -n "$filtered" ] && [ -n "$bin_clean" ]; then
                 step_rc=0
-                step_out="$(printf '%s\n' "$filtered" | grep -vE -- "${escaped_bin}[[:space:]]+(update|pf-refresh)")" || step_rc=$?
+                step_out="$(printf '%s\n' "$filtered" | grep -vE -- "$bin_re")" || step_rc=$?
                 if [ "$step_rc" -gt 1 ]; then cron_err=1; else filtered="$step_out"; fi
             fi
 
@@ -3825,7 +8680,7 @@ uninstall_setip() {
     if command -v nft >/dev/null 2>&1; then
         local legacy_tbl
         for legacy_tbl in geoip_region geoip_all; do
-            if nft list table inet "$legacy_tbl" >/dev/null 2>&1; then
+            if _nft_table_exists inet "$legacy_tbl"; then
                 log_warn "检测到历史遗留旧表 table inet ${legacy_tbl} 仍存在，如需一并清除请执行: nft delete table inet ${legacy_tbl}"
             fi
         done
@@ -3834,1244 +8689,28 @@ uninstall_setip() {
     log_ok "setip 已完全卸载！（NPM 目录 ${NPM_OUT_DIR} 中的 .conf 文件已保留，避免影响正在引用的站点；如不再需要可手动删除）"
 }
 
-# ==================== 交互式菜单 ====================
-print_status_banner() {
-    local fw_badge pf_badge npm_badge cron_badge rb_badge ssh_ports
-    ssh_ports="$(detect_ssh_ports 2>/dev/null || printf '22')"
-
-    if [ "$ENABLE_FW" = "yes" ]; then
-        if command -v nft >/dev/null 2>&1 && nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
-            fw_badge="${C_GREEN}开启（已生效）${C_RESET}"
-        else
-            fw_badge="${C_YELLOW}开启（待应用）${C_RESET}"
-        fi
-    else
-        fw_badge="${C_DIM}关闭${C_RESET}"
-    fi
-
-    if [ "$ENABLE_PF" = "yes" ]; then
-        if command -v nft >/dev/null 2>&1 && nft list table ip "$PF_NFT_TABLE" >/dev/null 2>&1; then
-            pf_badge="${C_GREEN}开启（已生效）${C_RESET}"
-        elif [ "${#PF_RULES[@]}" -gt 0 ]; then
-            pf_badge="${C_YELLOW}开启（待应用）${C_RESET}"
-        else
-            pf_badge="${C_DIM}开启（无规则）${C_RESET}"
-        fi
-    else
-        pf_badge="${C_DIM}关闭${C_RESET}"
-    fi
-
-    if [ "$ENABLE_SSH_ROLLBACK" = "yes" ]; then
-        rb_badge="${C_GREEN}${SSH_ROLLBACK_TIMEOUT}s${C_RESET}"
-    else
-        rb_badge="${C_DIM}关闭${C_RESET}"
-    fi
-
-    if [ "$ENABLE_NPM" = "yes" ]; then
-        npm_badge="${C_GREEN}开启${C_RESET} (${NPM_RUNTIME}${NPM_CONTAINER:+:${NPM_CONTAINER}} -> ${NPM_OUT_DIR})"
-    else
-        npm_badge="${C_DIM}关闭${C_RESET}"
-    fi
-
-    if [ "$ENABLE_CRON" = "yes" ]; then
-        cron_badge="${C_GREEN}开启${C_RESET} (${CRON_SCHEDULE})"
-    else
-        cron_badge="${C_DIM}关闭${C_RESET}"
-    fi
-
-    printf '\n%s==============================================================%s\n' "$C_CYAN" "$C_RESET"
-    printf '  %ssetip v%s%s - GeoIP 地区访问限制 & 端口转发管理面板\n' "$C_BOLD" "$SETIP_VERSION" "$C_RESET"
-    printf '%s==============================================================%s\n' "$C_CYAN" "$C_RESET"
-    printf '  防火墙状态 : %s | IPv6: %s | SSH回滚: %s | 定时: %s\n' "$fw_badge" "$IPV6_MODE" "$rb_badge" "$cron_badge"
-
-    local r codes target labeled_ports fw_shown=0 npm_shown=0 pf_shown=0
-    printf '  地区限端口 : '
-    for r in ${RULES[@]+"${RULES[@]}"}; do
-        IFS='|' read -r codes target <<< "$r"
-        if is_port_target "$target"; then
-            if [ "$fw_shown" -gt 0 ]; then
-                printf ' ; '
-            fi
-            labeled_ports="$(_format_ports_with_ssh_tag "$target" "$ssh_ports")"
-            printf '%s -> %s' "$labeled_ports" "$(format_regions_display "$codes")"
-            fw_shown=$((fw_shown + 1))
-        fi
-    done
-    if [ "$fw_shown" -eq 0 ]; then
-        printf '%s无%s' "$C_DIM" "$C_RESET"
-    fi
-    printf '\n'
-
-    printf '  端口转发   : %s' "$pf_badge"
-    if [ "${#PF_RULES[@]}" -gt 0 ]; then
-        printf ' | '
-        local pfr lport thost tport proto label
-        for pfr in "${PF_RULES[@]}"; do
-            IFS='|' read -r lport thost tport proto label <<< "$pfr"
-            if [ "$pf_shown" -gt 0 ]; then
-                printf ' ; '
-            fi
-            printf '%s(%s) -> %s:%s [%s]' "$lport" "$proto" "$thost" "$tport" "${label:-pf_${lport}}"
-            pf_shown=$((pf_shown + 1))
-        done
-    fi
-    printf '\n'
-
-    printf '  NPM 状态   : %s\n' "$npm_badge"
-    printf '  NPM 自定义 : '
-    for r in ${RULES[@]+"${RULES[@]}"}; do
-        IFS='|' read -r codes target <<< "$r"
-        if ! is_port_target "$target"; then
-            if [ "$npm_shown" -gt 0 ]; then
-                printf ' ; '
-            fi
-            printf '%s -> %s' "$target" "$(format_regions_display "$codes")"
-            npm_shown=$((npm_shown + 1))
-        fi
-    done
-    if [ "$npm_shown" -eq 0 ]; then
-        printf '%s无%s' "$C_DIM" "$C_RESET"
-    fi
-    printf '\n'
-
-    if [ "${CONFIG_DIRTY:-0}" -eq 1 ]; then
-        printf '  %s[!] 有未应用的配置修改，请选 6 立即生效%s\n' "$C_YELLOW" "$C_RESET"
-    fi
-
-    local legacy_out=""
-    if legacy_out="$(detect_legacy_items 2>/dev/null)"; then
-        local legacy_cnt
-        legacy_cnt="$(printf '%s\n' "$legacy_out" | wc -l | tr -d ' ')"
-        printf '  %s[!] 检测到 %s 项旧版残留 (geoip_region/geoip_all 等)，建议执行菜单 7 清理！%s\n' "$C_YELLOW" "$legacy_cnt" "$C_RESET"
-    fi
-    printf '%s==============================================================%s\n' "$C_CYAN" "$C_RESET"
-}
-
-confirm_fw_443_with_npm() {
-    local ports_str="$1"
-    if [ "$ENABLE_NPM" != "yes" ]; then
-        return 0
-    fi
-    local -a pts=()
-    local p has_443=0
-    read -ra pts <<< "$ports_str"
-    for p in ${pts[@]+"${pts[@]}"}; do
-        if [ "$p" = "443" ]; then
-            has_443=1
-            break
-        fi
-    done
-    if [ "$has_443" -eq 0 ]; then
-        return 0
-    fi
-    log_warn "当前已开启 NPM 规则模式！在防火墙层直接限制 443 端口会覆盖 NPM 按站点的独立地区规则。"
-    log_warn "推荐在「3. 管理 NPM 地区规则 -> 3) 443 端口策略」中使用 NPM 按站点 include 模式。"
-    printf '仍确认要将 443 端口加入防火墙全局限制规则吗？ [y/N]: '
-    local ans=""
-    read -r ans || return 1
-    if [[ "${ans,,}" =~ ^(y|yes)$ ]]; then
-        return 0
-    fi
-    log_info "已取消保存含 443 端口的防火墙规则"
-    return 1
-}
-
-menu_manage_fw() {
-    while true; do
-        local ssh_ports
-        ssh_ports="$(detect_ssh_ports 2>/dev/null || printf '22')"
-        printf '\n%s--- 1. 管理端口地区限制（防火墙） ---%s\n' "$C_CYAN" "$C_RESET"
-        printf '防火墙总开关: %s | 检测到 SSH 端口: %s%s%s\n' "$ENABLE_FW" "$C_YELLOW" "$ssh_ports" "$C_RESET"
-        printf '%s提示: 防火墙默认放行（policy accept），仅限制下列已配置端口，未配置的应用与 Docker 端口绝不拦截。%s\n' "$C_DIM" "$C_RESET"
-
-        local -a fw_indices=()
-        local i r codes target labeled_ports
-        for ((i = 0; i < ${#RULES[@]}; i++)); do
-            r="${RULES[$i]}"
-            IFS='|' read -r codes target <<< "$r"
-            if is_port_target "$target"; then
-                fw_indices+=("$i")
-                labeled_ports="$(_format_ports_with_ssh_tag "$target" "$ssh_ports")"
-                printf '  [%d] 端口: %-22s -> %s\n' "${#fw_indices[@]}" "$labeled_ports" "$(format_regions_display "$codes")"
-            fi
-        done
-        if [ "${#fw_indices[@]}" -eq 0 ]; then
-            printf '  （暂无端口防火墙规则）\n'
-        fi
-
-        printf '\n  1) 添加端口限制规则\n'
-        printf '  2) 修改已有端口规则\n'
-        printf '  3) 删除端口规则\n'
-        printf '  4) 切换防火墙总开关 (当前: %s)\n' "$ENABLE_FW"
-        printf '  0) 返回主菜单\n'
-        printf '请选择: '
-        local act=""
-        if ! read -r act; then
-            return 0
-        fi
-
-        case "$act" in
-            1)
-                printf '请输入要限制的端口（多个端口用空格或逗号分隔，例如 %s 或 80,443）: ' "${ssh_ports%% *}"
-                local p_input=""
-                read -r p_input || return 0
-                p_input="$(normalize_list_input "$p_input")"
-                if ! is_port_target "$p_input"; then
-                    log_err "端口格式无效（请输入 1-65535 之间的数字，多端口用空格或逗号分隔）"
-                    continue
-                fi
-                local -a p_toks=() p_clean=()
-                local -A p_seen=()
-                local pt dup=0
-                read -ra p_toks <<< "$p_input"
-                for pt in "${p_toks[@]}"; do
-                    if [ -n "${p_seen[$pt]:-}" ] || port_exists_in_rules "$pt"; then
-                        log_err "端口冲突：端口 ${pt} 已存在或重复输入"
-                        dup=1
-                        break
-                    fi
-                    p_seen[$pt]=1
-                    p_clean+=("$pt")
-                done
-                [ "$dup" -eq 1 ] && continue
-
-                print_province_table
-                printf '请输入允许访问的地区（如 20 或 gx 或 广西 或 20,17,19 或 china）: '
-                local reg_input="" parsed=""
-                read -r reg_input || return 0
-                if ! parsed="$(parse_regions_input "$reg_input")"; then
-                    continue
-                fi
-                if ! confirm_fw_443_with_npm "${p_clean[*]}"; then
-                    continue
-                fi
-                RULES+=("${parsed}|${p_clean[*]}")
-                ENABLE_FW="yes"
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "已添加端口规则: ${p_clean[*]} -> $(format_regions_display "$parsed")（返回主菜单选 6 立即生效）"
-                ;;
-            2)
-                if [ "${#fw_indices[@]}" -eq 0 ]; then
-                    log_warn "当前没有可修改的端口规则"
-                    continue
-                fi
-                printf '请输入要修改的规则编号 [1-%d]: ' "${#fw_indices[@]}"
-                local sel=""
-                read -r sel || return 0
-                if ! [[ "$sel" =~ ^[1-9][0-9]*$ ]] || [ "$((10#$sel))" -lt 1 ] || [ "$((10#$sel))" -gt "${#fw_indices[@]}" ]; then
-                    log_err "编号无效"
-                    continue
-                fi
-                local real_idx="${fw_indices[$((10#$sel - 1))]}"
-                IFS='|' read -r codes target <<< "${RULES[$real_idx]}"
-                printf '新端口（直接回车保留当前 %s，支持空格或逗号分隔）: ' "$target"
-                local new_ports=""
-                read -r new_ports || return 0
-                new_ports="${new_ports:-$target}"
-                new_ports="$(normalize_list_input "$new_ports")"
-                if ! is_port_target "$new_ports"; then
-                    log_err "端口格式无效"
-                    continue
-                fi
-                local -a np_toks=() np_clean=()
-                local -A np_seen=()
-                local pt dup=0
-                read -ra np_toks <<< "$new_ports"
-                for pt in "${np_toks[@]}"; do
-                    if [ -n "${np_seen[$pt]:-}" ] || port_exists_in_rules "$pt" "$real_idx"; then
-                        log_err "端口冲突：端口 ${pt} 已被其他规则占用"
-                        dup=1
-                        break
-                    fi
-                    np_seen[$pt]=1
-                    np_clean+=("$pt")
-                done
-                [ "$dup" -eq 1 ] && continue
-
-                print_province_table
-                printf '新地区（直接回车保留当前 %s）: ' "$(format_regions_display "$codes")"
-                local new_reg="" parsed=""
-                read -r new_reg || return 0
-                if [ -z "$new_reg" ]; then
-                    parsed="$codes"
-                else
-                    if ! parsed="$(parse_regions_input "$new_reg")"; then
-                        continue
-                    fi
-                fi
-                if ! confirm_fw_443_with_npm "${np_clean[*]}"; then
-                    continue
-                fi
-                RULES[$real_idx]="${parsed}|${np_clean[*]}"
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "已修改规则: ${np_clean[*]} -> $(format_regions_display "$parsed")（返回主菜单选 6 立即生效）"
-                ;;
-            3)
-                if [ "${#fw_indices[@]}" -eq 0 ]; then
-                    log_warn "当前没有可删除的端口规则"
-                    continue
-                fi
-                printf '请输入要删除的规则编号 [1-%d]: ' "${#fw_indices[@]}"
-                local sel=""
-                read -r sel || return 0
-                if ! [[ "$sel" =~ ^[1-9][0-9]*$ ]] || [ "$((10#$sel))" -lt 1 ] || [ "$((10#$sel))" -gt "${#fw_indices[@]}" ]; then
-                    log_err "编号无效"
-                    continue
-                fi
-                local real_idx="${fw_indices[$((10#$sel - 1))]}"
-                local -a next_rules=()
-                for ((i = 0; i < ${#RULES[@]}; i++)); do
-                    [ "$i" -eq "$real_idx" ] && continue
-                    next_rules+=("${RULES[$i]}")
-                done
-                RULES=()
-                if [ "${#next_rules[@]}" -gt 0 ]; then
-                    RULES=("${next_rules[@]}")
-                fi
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "已删除端口规则（返回主菜单选 6 使更改生效）"
-                ;;
-            4)
-                if [ "$ENABLE_FW" = "yes" ]; then
-                    ENABLE_FW="no"
-                else
-                    ENABLE_FW="yes"
-                fi
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "防火墙总开关已切换为: ${ENABLE_FW}（返回主菜单选 6 使更改生效）"
-                ;;
-            0)
-                return 0
-                ;;
-            *)
-                log_warn "无效选项"
-                ;;
-        esac
-    done
-}
-
-menu_manage_pf() {
-    while true; do
-        printf '\n%s--- 2. 管理端口转发加速（支持 Emby 等 TCP/UDP 与域名目标） ---%s\n' "$C_CYAN" "$C_RESET"
-        printf '端口转发总开关: %s | 域名 DNS 自动刷新: %s\n' "$ENABLE_PF" "$PF_DNS_CRON"
-
-        local i lport thost tport proto label geo_disp geo_tag
-        if [ "${#PF_RULES[@]}" -eq 0 ]; then
-            printf '  （暂无端口转发规则）\n'
-        else
-            for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
-                IFS='|' read -r lport thost tport proto label <<< "${PF_RULES[$i]}"
-                if geo_disp="$(_get_port_geoip_display "$lport")"; then
-                    geo_tag="${C_GREEN}地区限制: ${geo_disp}${C_RESET}"
-                else
-                    geo_tag="${C_DIM}未限地区${C_RESET}"
-                fi
-                printf '  [%d] %s/%-4s -> %s:%s [%s] | %s\n' "$((i + 1))" "$lport" "$proto" "$thost" "$tport" "${label:-pf_${lport}}" "$geo_tag"
-            done
-        fi
-
-        printf '\n  1) 添加端口转发规则（如 Emby 加速转发）\n'
-        printf '  2) 修改端口转发规则\n'
-        printf '  3) 删除端口转发规则\n'
-        printf '  4) 切换端口转发总开关 (当前: %s)\n' "$ENABLE_PF"
-        printf '  5) 立即刷新域名转发 DNS 解析 (pf-refresh)\n'
-        printf '  0) 返回主菜单\n'
-        printf '请选择: '
-        local act=""
-        if ! read -r act; then
-            return 0
-        fi
-
-        case "$act" in
-            1)
-                printf '请输入本机监听端口 (1-65535，例如 8096): '
-                local in_lport=""
-                read -r in_lport || return 0
-                if ! is_valid_port "$in_lport"; then
-                    log_err "监听端口无效（请输入 1-65535 之间的整数）"
-                    continue
-                fi
-                if _is_ssh_port "$in_lport"; then
-                    log_err "禁止转发当前 SSH 端口 (${in_lport})，避免导致 SSH 失联！"
-                    continue
-                fi
-                if pf_port_exists "$in_lport"; then
-                    log_err "端口冲突：监听端口 ${in_lport} 已存在于端口转发规则中"
-                    continue
-                fi
-                if _is_local_port_listening "$in_lport"; then
-                    log_warn "检测到本机已有服务正在监听端口 ${in_lport}，设置 DNAT 转发将拦截到达该端口的外部流量！"
-                    printf '仍确认要继续添加端口 %s 的转发规则吗？ [y/N]: ' "$in_lport"
-                    local listen_ans=""
-                    read -r listen_ans || return 0
-                    if [[ ! "${listen_ans,,}" =~ ^(y|yes)$ ]]; then
-                        log_info "已取消添加"
-                        continue
-                    fi
-                fi
-
-                printf '请输入目标服务器 IPv4 或域名（例如 emby.example.com 或 1.2.3.4）: '
-                local in_host=""
-                read -r in_host || return 0
-                if ! is_valid_pf_host "$in_host"; then
-                    log_err "目标地址无效（请输入合法 IPv4 或域名）"
-                    continue
-                fi
-
-                printf '请输入目标端口 [1-65535，直接回车默认 %s]: ' "$in_lport"
-                local in_tport=""
-                read -r in_tport || return 0
-                in_tport="${in_tport:-$in_lport}"
-                if ! is_valid_port "$in_tport"; then
-                    log_err "目标端口无效（请输入 1-65535 之间的整数）"
-                    continue
-                fi
-
-                printf '请选择转发协议:\n'
-                printf '  1) TCP [默认]\n'
-                printf '  2) UDP\n'
-                printf '  3) TCP+UDP\n'
-                printf '请选择 [1/2/3] (默认 1): '
-                local in_proto_sel="" in_proto="tcp"
-                read -r in_proto_sel || return 0
-                case "${in_proto_sel,,}" in
-                    ""|1|tcp) in_proto="tcp" ;;
-                    2|udp) in_proto="udp" ;;
-                    3|both|tcp+udp) in_proto="both" ;;
-                    *)
-                        log_err "协议选择无效"
-                        continue
-                        ;;
-                esac
-
-                printf '请输入备注名（仅支持字母/数字/下划线/横杠/点号，例如 emby，直接回车默认 pf_%s）: ' "$in_lport"
-                local in_label=""
-                read -r in_label || return 0
-                in_label="${in_label:-pf_${in_lport}}"
-                if ! _is_valid_pf_label "$in_label"; then
-                    log_err "备注名仅允许字母、数字、下划线、横杠或点号"
-                    continue
-                fi
-
-                PF_RULES+=("${in_lport}|${in_host}|${in_tport}|${in_proto}|${in_label}")
-                ENABLE_PF="yes"
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "已添加端口转发规则: ${in_lport}/${in_proto} -> ${in_host}:${in_tport} [${in_label}]"
-
-                if ! port_exists_in_rules "$in_lport"; then
-                    printf '是否同时限制转发端口 %s 的访问地区？ [y/N]: ' "$in_lport"
-                    local geo_ans=""
-                    read -r geo_ans || return 0
-                    if [[ "${geo_ans,,}" =~ ^(y|yes)$ ]]; then
-                        print_province_table
-                        printf '请输入允许访问转发端口 %s 的地区（如 gx 或 20,17,19 或 china）: ' "$in_lport"
-                        local reg_in="" parsed=""
-                        read -r reg_in || return 0
-                        if parsed="$(parse_regions_input "$reg_in")"; then
-                            RULES+=("${parsed}|${in_lport}")
-                            ENABLE_FW="yes"
-                            CONFIG_DIRTY=1
-                            save_config
-                            log_ok "已联动添加地区限制: 端口 ${in_lport} -> $(format_regions_display "$parsed")"
-                        fi
-                    fi
-                fi
-                log_info "提示：返回主菜单选 6 立即应用全部规则"
-                ;;
-            2)
-                if [ "${#PF_RULES[@]}" -eq 0 ]; then
-                    log_warn "当前没有可修改的端口转发规则"
-                    continue
-                fi
-                printf '请输入要修改的转发规则编号 [1-%d]: ' "${#PF_RULES[@]}"
-                local sel=""
-                read -r sel || return 0
-                if ! [[ "$sel" =~ ^[1-9][0-9]*$ ]] || [ "$((10#$sel))" -lt 1 ] || [ "$((10#$sel))" -gt "${#PF_RULES[@]}" ]; then
-                    log_err "编号无效"
-                    continue
-                fi
-                local real_idx=$((10#$sel - 1))
-                IFS='|' read -r lport thost tport proto label <<< "${PF_RULES[$real_idx]}"
-
-                printf '新监听端口（直接回车保留 %s）: ' "$lport"
-                local new_lport=""
-                read -r new_lport || return 0
-                new_lport="${new_lport:-$lport}"
-                if ! is_valid_port "$new_lport"; then
-                    log_err "监听端口无效"
-                    continue
-                fi
-                if _is_ssh_port "$new_lport"; then
-                    log_err "禁止转发当前 SSH 端口 (${new_lport})"
-                    continue
-                fi
-                if [ "$new_lport" != "$lport" ]; then
-                    if pf_port_exists "$new_lport" "$real_idx"; then
-                        log_err "端口冲突：监听端口 ${new_lport} 已被其他转发规则占用"
-                        continue
-                    fi
-                    if _is_local_port_listening "$new_lport"; then
-                        log_warn "检测到本机已有服务监听端口 ${new_lport}！"
-                        printf '仍确认修改为该端口吗？ [y/N]: '
-                        local l_ans=""
-                        read -r l_ans || return 0
-                        if [[ ! "${l_ans,,}" =~ ^(y|yes)$ ]]; then
-                            log_info "已取消修改"
-                            continue
-                        fi
-                    fi
-                fi
-
-                printf '新目标地址（直接回车保留 %s）: ' "$thost"
-                local new_host=""
-                read -r new_host || return 0
-                new_host="${new_host:-$thost}"
-                if ! is_valid_pf_host "$new_host"; then
-                    log_err "目标地址无效"
-                    continue
-                fi
-
-                printf '新目标端口（直接回车保留 %s）: ' "$tport"
-                local new_tport=""
-                read -r new_tport || return 0
-                new_tport="${new_tport:-$tport}"
-                if ! is_valid_port "$new_tport"; then
-                    log_err "目标端口无效"
-                    continue
-                fi
-
-                printf '新协议 [1) TCP  2) UDP  3) TCP+UDP]（直接回车保留 %s）: ' "$proto"
-                local new_proto_sel="" new_proto="$proto"
-                read -r new_proto_sel || return 0
-                case "${new_proto_sel,,}" in
-                    "") new_proto="$proto" ;;
-                    1|tcp) new_proto="tcp" ;;
-                    2|udp) new_proto="udp" ;;
-                    3|both|tcp+udp) new_proto="both" ;;
-                    *)
-                        log_err "协议选择无效"
-                        continue
-                        ;;
-                esac
-
-                printf '新备注名（仅支持字母/数字/下划线/横杠/点号，直接回车保留 %s）: ' "${label:-pf_${new_lport}}"
-                local new_label=""
-                read -r new_label || return 0
-                new_label="${new_label:-${label:-pf_${new_lport}}}"
-                if ! _is_valid_pf_label "$new_label"; then
-                    log_err "备注名仅允许字母、数字、下划线、横杠或点号"
-                    continue
-                fi
-
-                PF_RULES[$real_idx]="${new_lport}|${new_host}|${new_tport}|${new_proto}|${new_label}"
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "已修改转发规则: ${new_lport}/${new_proto} -> ${new_host}:${new_tport} [${new_label}]"
-
-                if [ "$new_lport" != "$lport" ] && port_exists_in_rules "$lport"; then
-                    if port_exists_in_rules "$new_lport"; then
-                        log_warn "新端口 ${new_lport} 已有独立的地区限制规则，原端口 ${lport} 的地区限制已保留（如需调整请前往菜单 1）"
-                    else
-                        printf '检测到原端口 %s 配置了地区限制规则，是否同步迁移至新端口 %s？ [Y/n]: ' "$lport" "$new_lport"
-                        local mig_geo=""
-                        read -r mig_geo || return 0
-                        if [[ ! "${mig_geo,,}" =~ ^(n|no)$ ]]; then
-                            _replace_port_in_fw_rules "$lport" "$new_lport"
-                            save_config
-                            log_ok "已将地区限制规则从端口 ${lport} 迁移至端口 ${new_lport}"
-                        fi
-                    fi
-                fi
-                log_info "提示：返回主菜单选 6 立即生效"
-                ;;
-            3)
-                if [ "${#PF_RULES[@]}" -eq 0 ]; then
-                    log_warn "当前没有可删除的端口转发规则"
-                    continue
-                fi
-                printf '请输入要删除的转发规则编号 [1-%d]: ' "${#PF_RULES[@]}"
-                local sel=""
-                read -r sel || return 0
-                if ! [[ "$sel" =~ ^[1-9][0-9]*$ ]] || [ "$((10#$sel))" -lt 1 ] || [ "$((10#$sel))" -gt "${#PF_RULES[@]}" ]; then
-                    log_err "编号无效"
-                    continue
-                fi
-                local real_idx=$((10#$sel - 1))
-                local del_lport=""
-                IFS='|' read -r del_lport _ _ _ _ <<< "${PF_RULES[$real_idx]}"
-                local -a next_pf=()
-                for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
-                    [ "$i" -eq "$real_idx" ] && continue
-                    next_pf+=("${PF_RULES[$i]}")
-                done
-                PF_RULES=()
-                if [ "${#next_pf[@]}" -gt 0 ]; then
-                    PF_RULES=("${next_pf[@]}")
-                fi
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "已删除端口 ${del_lport} 的转发规则"
-
-                if port_exists_in_rules "$del_lport"; then
-                    printf '检测到端口 %s 同时配置了地区限制规则，是否一并删除该端口的地区限制？ [y/N]: ' "$del_lport"
-                    local del_geo=""
-                    read -r del_geo || return 0
-                    if [[ "${del_geo,,}" =~ ^(y|yes)$ ]]; then
-                        remove_port_from_fw_rules "$del_lport" || true
-                        save_config
-                        log_ok "已同步删除端口 ${del_lport} 的地区限制规则"
-                    fi
-                fi
-                log_info "提示：返回主菜单选 6 使更改生效"
-                ;;
-            4)
-                if [ "$ENABLE_PF" = "yes" ]; then
-                    ENABLE_PF="no"
-                else
-                    ENABLE_PF="yes"
-                fi
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "端口转发总开关已切换为: ${ENABLE_PF}（返回主菜单选 6 使更改生效）"
-                ;;
-            5)
-                refresh_pf_dns || true
-                pause_if_tty
-                ;;
-            0)
-                return 0
-                ;;
-            *)
-                log_warn "无效选项"
-                ;;
-        esac
-    done
-}
-
-menu_manage_npm() {
-    while true; do
-        printf '\n%s--- 3. 管理 NPM 地区规则 ---%s\n' "$C_CYAN" "$C_RESET"
-        printf 'NPM 总开关 : %s | 运行方式: %s | 容器: %s\n' "$ENABLE_NPM" "$NPM_RUNTIME" "${NPM_CONTAINER:-无}"
-        printf '规则目录   : %s (引用前缀: %s)\n' "$NPM_OUT_DIR" "$NPM_INCLUDE_PREFIX"
-        if port_exists_in_rules "443"; then
-            printf '443 策略   : %s防火墙全局限制 443%s\n' "$C_YELLOW" "$C_RESET"
-        else
-            printf '443 策略   : %sNPM 按站点 include 模式（防火墙不拦截 443）%s\n' "$C_GREEN" "$C_RESET"
-        fi
-
-        local -a npm_indices=()
-        local i r codes target
-        for ((i = 0; i < ${#RULES[@]}; i++)); do
-            r="${RULES[$i]}"
-            IFS='|' read -r codes target <<< "$r"
-            if ! is_port_target "$target"; then
-                npm_indices+=("$i")
-                printf '  [%d] %s.conf -> %s\n' "${#npm_indices[@]}" "$target" "$(format_regions_display "$codes")"
-            fi
-        done
-        if [ "${#npm_indices[@]}" -eq 0 ]; then
-            printf '  （暂无自定义多省合并组）\n'
-        fi
-
-        printf '\n  1) 切换 NPM 规则总开关 (当前: %s)\n' "$ENABLE_NPM"
-        printf '  2) 自动检测 NPM 安装方式与目录（或手动修改）\n'
-        printf '  3) 一键配置 443 端口限制策略（NPM 按站点 vs 防火墙全局）\n'
-        printf '  4) 添加 NPM 多省合并自定义组（如 gx_hb_gd，添加后自动拉取应用）\n'
-        printf '  5) 删除 NPM 自定义组\n'
-        printf '  0) 返回主菜单\n'
-        printf '请选择: '
-        local act=""
-        if ! read -r act; then
-            return 0
-        fi
-
-        case "$act" in
-            1)
-                if [ "$ENABLE_NPM" = "yes" ]; then
-                    ENABLE_NPM="no"
-                    CONFIG_DIRTY=1
-                    save_config
-                    log_ok "NPM 规则总开关已切换为: no（返回主菜单选 6 使更改生效）"
-                else
-                    ENABLE_NPM="yes"
-                    detect_npm
-                    if [ "$DETECTED_NPM_FOUND" = "yes" ] && [ -n "$DETECTED_NPM_OUT_DIR" ] && [ "$DETECTED_NPM_OUT_DIR" != "$NPM_OUT_DIR" ]; then
-                        log_info "自动检测到 NPM 环境: ${DETECTED_NPM_RUNTIME}${DETECTED_NPM_CONTAINER:+:${DETECTED_NPM_CONTAINER}} -> ${DETECTED_NPM_OUT_DIR} (前缀: ${DETECTED_NPM_INCLUDE_PREFIX})"
-                        printf '检测到的规则目录与当前配置 (%s) 不同，是否采用检测结果？ [Y/n]: ' "$NPM_OUT_DIR"
-                        local adopt_det=""
-                        read -r adopt_det || return 0
-                        if [[ ! "${adopt_det,,}" =~ ^(n|no)$ ]]; then
-                            NPM_RUNTIME="$DETECTED_NPM_RUNTIME"
-                            NPM_CONTAINER="$DETECTED_NPM_CONTAINER"
-                            NPM_OUT_DIR="$DETECTED_NPM_OUT_DIR"
-                            NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
-                            log_ok "已更新为检测到的 NPM 路径配置"
-                        fi
-                    fi
-                    CONFIG_DIRTY=1
-                    save_config
-                    log_ok "NPM 规则总开关已切换为: yes（返回主菜单选 6 立即生效）"
-                fi
-                ;;
-            2)
-                print_npm_detection
-                if [ "$DETECTED_NPM_FOUND" = "yes" ]; then
-                    printf '是否采用以上自动检测结果？ [Y/n]: '
-                    local use_det=""
-                    read -r use_det || return 0
-                    if [[ ! "${use_det,,}" =~ ^(n|no)$ ]]; then
-                        NPM_RUNTIME="$DETECTED_NPM_RUNTIME"
-                        NPM_CONTAINER="$DETECTED_NPM_CONTAINER"
-                        NPM_OUT_DIR="$DETECTED_NPM_OUT_DIR"
-                        NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
-                        ENABLE_NPM="yes"
-                        CONFIG_DIRTY=1
-                        save_config
-                        log_ok "已保存自动检测到的 NPM 配置（返回主菜单选 6 立即生效）"
-                        continue
-                    fi
-                fi
-                local new_rt="$NPM_RUNTIME" new_ct="$NPM_CONTAINER" new_dir="$NPM_OUT_DIR" new_pre="$NPM_INCLUDE_PREFIX"
-                local in_rt="" in_ct="" in_dir="" in_pre=""
-                printf '手动设置运行方式 [docker/podman/native/auto] (当前 %s): ' "$NPM_RUNTIME"
-                read -r in_rt || return 0
-                if [ -n "$in_rt" ]; then
-                    in_rt="${in_rt,,}"
-                    if ! validate_npm_runtime "$in_rt"; then
-                        log_err "运行方式无效: '${in_rt}'（仅支持 auto / docker / podman / native）"
-                        continue
-                    fi
-                    new_rt="$in_rt"
-                elif ! validate_npm_runtime "$new_rt"; then
-                    log_err "当前运行方式无效: '${new_rt}'，请明确输入 auto / docker / podman / native"
-                    continue
-                fi
-
-                if [ "$new_rt" = "native" ]; then
-                    new_ct=""
-                else
-                    printf '容器名称 (当前 %s): ' "${new_ct:-无}"
-                    read -r in_ct || return 0
-                    if [ -n "$in_ct" ]; then
-                        if ! validate_npm_container "$in_ct"; then
-                            log_err "容器名称无效: '${in_ct}'（需以字母/数字开头，仅允许字母、数字、点、下划线、横杠）"
-                            continue
-                        fi
-                        new_ct="$in_ct"
-                    elif [ "$new_rt" = "docker" ] || [ "$new_rt" = "podman" ]; then
-                        if [ -z "$new_ct" ] || ! validate_npm_container "$new_ct"; then
-                            log_err "${new_rt} 模式需要合法的容器名称"
-                            continue
-                        fi
-                    fi
-                fi
-
-                printf '宿主机规则输出目录 (当前 %s): ' "$NPM_OUT_DIR"
-                read -r in_dir || return 0
-                if [ -n "$in_dir" ]; then
-                    new_dir="$(strip_trailing_slash "$in_dir")"
-                else
-                    new_dir="$(strip_trailing_slash "$new_dir")"
-                fi
-                if ! validate_safe_path "$new_dir"; then
-                    log_err "规则输出目录无效或不安全: '${new_dir}'（必须为非系统根目录的绝对路径）"
-                    continue
-                fi
-
-                printf 'Nginx include 前缀 (当前 %s): ' "$NPM_INCLUDE_PREFIX"
-                read -r in_pre || return 0
-                if [ -n "$in_pre" ]; then
-                    new_pre="$(strip_trailing_slash "$in_pre")"
-                else
-                    new_pre="$(strip_trailing_slash "$new_pre")"
-                fi
-
-                NPM_RUNTIME="$new_rt"
-                NPM_CONTAINER="$new_ct"
-                NPM_OUT_DIR="$new_dir"
-                NPM_INCLUDE_PREFIX="$new_pre"
-                ENABLE_NPM="yes"
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "NPM 路径配置已保存并启用 NPM 规则（返回主菜单选 6 立即生效）"
-                ;;
-            3)
-                printf '\n选择 443 端口限制策略:\n'
-                printf '  a) NPM 按站点 include 模式（推荐：从防火墙移除 443，交由 NPM 域名单独 include）\n'
-                printf '  b) 防火墙全局 443 限制模式（在 nftables 层面限制所有 443 流量）\n'
-                printf '请选择 [a/b]: '
-                local m443=""
-                read -r m443 || return 0
-                case "${m443,,}" in
-                    a)
-                        remove_port_from_fw_rules "443" || true
-                        ENABLE_NPM="yes"
-                        CONFIG_DIRTY=1
-                        save_config
-                        log_ok "已切换为 NPM 按站点 include 模式（防火墙已移除 443 限制；返回主菜单选 6 立即生效）"
-                        ;;
-                    b)
-                        print_province_table
-                        printf '请输入允许访问 443 端口的地区（例如 china 或 gx,hb）: '
-                        local r443="" p443=""
-                        read -r r443 || return 0
-                        if ! p443="$(parse_regions_input "$r443")"; then
-                            continue
-                        fi
-                        remove_port_from_fw_rules "443" || true
-                        RULES+=("${p443}|443")
-                        ENABLE_FW="yes"
-                        CONFIG_DIRTY=1
-                        save_config
-                        log_ok "已配置防火墙全局 443 限制: 443 -> $(format_regions_display "$p443")（返回主菜单选 6 立即生效）"
-                        ;;
-                    *)
-                        log_warn "无效选择"
-                        ;;
-                esac
-                ;;
-            4)
-                print_province_table
-                printf '请输入要合并的多个地区（如 20,17,19 或 gx,hb,gd 或 广西,湖北,广东）: '
-                local reg_in="" parsed="" suggested="" gname=""
-                read -r reg_in || return 0
-                if ! parsed="$(parse_regions_input "$reg_in")"; then
-                    continue
-                fi
-                suggested="$(suggest_group_name "$parsed")"
-                if ! is_valid_npm_group_name "$suggested"; then
-                    log_info "提示: ${suggested}.conf 为系统内置规则文件（无需新建即可直接 include），默认自定义组名将调整为 custom_${suggested}"
-                    suggested="custom_${suggested}"
-                fi
-                printf '请输入自定义组名（直接回车使用默认名 %s）: ' "$suggested"
-                read -r gname || return 0
-                gname="${gname:-$suggested}"
-                if ! is_valid_npm_group_name "$gname"; then
-                    log_err "组名 '${gname}' 无效（仅允许字母/数字/下划线/横杠，且不能为纯端口或内置保留名）"
-                    continue
-                fi
-                local prev_dirty="${CONFIG_DIRTY:-0}"
-                if [ "$ENABLE_NPM" != "yes" ] && [ "$NPM_RUNTIME" = "auto" ]; then
-                    detect_npm
-                    if [ "$DETECTED_NPM_FOUND" = "yes" ] && [ -n "$DETECTED_NPM_OUT_DIR" ]; then
-                        NPM_RUNTIME="$DETECTED_NPM_RUNTIME"
-                        NPM_CONTAINER="$DETECTED_NPM_CONTAINER"
-                        NPM_OUT_DIR="$DETECTED_NPM_OUT_DIR"
-                        if [ -n "$DETECTED_NPM_INCLUDE_PREFIX" ]; then
-                            NPM_INCLUDE_PREFIX="$DETECTED_NPM_INCLUDE_PREFIX"
-                        fi
-                    fi
-                fi
-                # 若同名自定义组已存在则覆盖更新
-                local updated=0
-                for ((i = 0; i < ${#RULES[@]}; i++)); do
-                    IFS='|' read -r _ target <<< "${RULES[$i]}"
-                    if [ "$target" = "$gname" ]; then
-                        RULES[$i]="${parsed}|${gname}"
-                        updated=1
-                        break
-                    fi
-                done
-                if [ "$updated" -eq 0 ]; then
-                    RULES+=("${parsed}|${gname}")
-                fi
-                ENABLE_NPM="yes"
-                save_config
-                log_info "正在自动拉取 IP 库并应用 NPM 规则..."
-                if apply_npm_only; then
-                    CONFIG_DIRTY="$prev_dirty"
-                    log_ok "已自动拉取并应用 NPM 组合 ${gname}.conf -> $(format_regions_display "$parsed")，可直接在 NPM 面板使用："
-                    printf '  include %s/%s.conf;\n' "$NPM_INCLUDE_PREFIX" "$gname"
-                else
-                    CONFIG_DIRTY=1
-                    log_warn "自定义组 ${gname} 已保存至配置，但自动拉取/应用 NPM 失败，请检查网络或 Nginx 状态后返回主菜单选 6 重试"
-                fi
-                pause_if_tty
-                ;;
-            5)
-                if [ "${#npm_indices[@]}" -eq 0 ]; then
-                    log_warn "当前没有自定义 NPM 组"
-                    continue
-                fi
-                printf '请输入要删除的组编号 [1-%d]: ' "${#npm_indices[@]}"
-                local sel=""
-                read -r sel || return 0
-                if ! [[ "$sel" =~ ^[1-9][0-9]*$ ]] || [ "$((10#$sel))" -lt 1 ] || [ "$((10#$sel))" -gt "${#npm_indices[@]}" ]; then
-                    log_err "编号无效"
-                    continue
-                fi
-                local real_idx="${npm_indices[$((10#$sel - 1))]}"
-                local -a next_rules=()
-                for ((i = 0; i < ${#RULES[@]}; i++)); do
-                    [ "$i" -eq "$real_idx" ] && continue
-                    next_rules+=("${RULES[$i]}")
-                done
-                RULES=()
-                if [ "${#next_rules[@]}" -gt 0 ]; then
-                    RULES=("${next_rules[@]}")
-                fi
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "已删除自定义组（返回主菜单选 6 同步清理对应 .conf 文件）"
-                ;;
-            0)
-                return 0
-                ;;
-            *)
-                log_warn "无效选项"
-                ;;
-        esac
-    done
-}
-
-menu_advanced_settings() {
-    while true; do
-        printf '\n%s--- 5. 高级设置 ---%s\n' "$C_CYAN" "$C_RESET"
-        printf '  1) 额外 IPv4 白名单 (EXTRA_ALLOW)        : %s\n' "${EXTRA_ALLOW:-无}"
-        printf '  2) IPv6 策略 (IPV6_MODE)                 : %s\n' "$IPV6_MODE"
-        printf '  3) 内网放行 (LOCAL_ALLOW)                : %s\n' "$LOCAL_ALLOW"
-        printf '  4) SSH 防锁死自动回滚 (ENABLE_SSH_ROLLBACK): %s (%ss)\n' "$ENABLE_SSH_ROLLBACK" "$SSH_ROLLBACK_TIMEOUT"
-        printf '  5) 下载代理 (PROXY)                      : %s\n' "${PROXY:-直连}"
-        printf '  6) 全 34 省 NPM 规则 (NPM_ALL_PROVINCES) : %s\n' "$NPM_ALL_PROVINCES"
-        printf '  7) IP 库定时自动更新 (ENABLE_CRON)       : %s (%s)\n' "$ENABLE_CRON" "$CRON_SCHEDULE"
-        printf '  8) 域名转发 5 分钟 DNS 刷新 (PF_DNS_CRON): %s\n' "$PF_DNS_CRON"
-        printf '  0) 返回主菜单\n'
-        printf '请选择: '
-        local act=""
-        if ! read -r act; then
-            return 0
-        fi
-        case "$act" in
-            1)
-                printf '请输入额外 IPv4 白名单（多个用空格或逗号分隔，如 1.2.3.4,5.6.7.0/24；留空清空）: '
-                local new_extra=""
-                read -r new_extra || return 0
-                new_extra="$(normalize_list_input "$new_extra")"
-                if validate_extra_allow "$new_extra"; then
-                    EXTRA_ALLOW="$new_extra"
-                    CONFIG_DIRTY=1
-                    save_config
-                    log_ok "已更新 EXTRA_ALLOW（返回主菜单选 6 立即生效）"
-                fi
-                ;;
-            2)
-                if [ "$IPV6_MODE" = "drop" ]; then
-                    IPV6_MODE="ignore"
-                else
-                    IPV6_MODE="drop"
-                fi
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "IPv6 策略已切换为: ${IPV6_MODE}（返回主菜单选 6 立即生效）"
-                ;;
-            3)
-                if [ "$LOCAL_ALLOW" = "yes" ]; then
-                    LOCAL_ALLOW="no"
-                else
-                    LOCAL_ALLOW="yes"
-                fi
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "内网放行已切换为: ${LOCAL_ALLOW}（返回主菜单选 6 立即生效）"
-                ;;
-            4)
-                if [ "$ENABLE_SSH_ROLLBACK" = "yes" ]; then
-                    printf '当前 SSH 自动回滚已开启（超时 %s 秒），请选择:\n' "$SSH_ROLLBACK_TIMEOUT"
-                    printf '  1) 修改自动回滚超时秒数\n'
-                    printf '  2) 关闭 SSH 防锁死自动回滚\n'
-                    printf '  0) 取消\n'
-                    printf '请选择 [1/2/0]: '
-                    local rb_act=""
-                    read -r rb_act || return 0
-                    case "$rb_act" in
-                        1)
-                            printf '请输入新的自动回滚超时秒数（15-300，当前 %s）: ' "$SSH_ROLLBACK_TIMEOUT"
-                            local new_timeout=""
-                            read -r new_timeout || return 0
-                            if [ -z "$new_timeout" ]; then
-                                continue
-                            fi
-                            if [[ "$new_timeout" =~ ^[1-9][0-9]*$ ]] && [ "$((10#$new_timeout))" -ge 15 ] && [ "$((10#$new_timeout))" -le 300 ]; then
-                                SSH_ROLLBACK_TIMEOUT="$((10#$new_timeout))"
-                                CONFIG_DIRTY=1
-                                save_config
-                                log_ok "已更新 SSH 自动回滚超时秒数为: ${SSH_ROLLBACK_TIMEOUT} 秒"
-                            else
-                                log_err "超时秒数需在 15-300 之间"
-                            fi
-                            ;;
-                        2)
-                            ENABLE_SSH_ROLLBACK="no"
-                            CONFIG_DIRTY=1
-                            save_config
-                            log_ok "已关闭 SSH 防锁死自动回滚"
-                            ;;
-                        0)
-                            ;;
-                        *)
-                            log_warn "无效选项"
-                            ;;
-                    esac
-                else
-                    printf '请输入自动回滚超时秒数（15-300，直接回车默认 %s）: ' "$SSH_ROLLBACK_TIMEOUT"
-                    local new_timeout=""
-                    read -r new_timeout || return 0
-                    if [ -n "$new_timeout" ]; then
-                        if [[ "$new_timeout" =~ ^[1-9][0-9]*$ ]] && [ "$((10#$new_timeout))" -ge 15 ] && [ "$((10#$new_timeout))" -le 300 ]; then
-                            SSH_ROLLBACK_TIMEOUT="$((10#$new_timeout))"
-                        else
-                            log_err "超时秒数需在 15-300 之间"
-                            continue
-                        fi
-                    fi
-                    ENABLE_SSH_ROLLBACK="yes"
-                    CONFIG_DIRTY=1
-                    save_config
-                    log_ok "已开启 SSH 防锁死自动回滚（${SSH_ROLLBACK_TIMEOUT} 秒）"
-                fi
-                ;;
-            5)
-                printf '请输入下载代理地址（例如 http://127.0.0.1:7890；留空改为直连）: '
-                local new_proxy=""
-                read -r new_proxy || return 0
-                PROXY="$new_proxy"
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "下载代理已更新为: ${PROXY:-直连}"
-                ;;
-            6)
-                if [ "$NPM_ALL_PROVINCES" = "yes" ]; then
-                    NPM_ALL_PROVINCES="no"
-                else
-                    NPM_ALL_PROVINCES="yes"
-                fi
-                CONFIG_DIRTY=1
-                save_config
-                log_ok "全 34 省 NPM 规则生成开关已切换为: ${NPM_ALL_PROVINCES}（返回主菜单选 6 立即生效）"
-                ;;
-            7)
-                local prev_cron_enable="$ENABLE_CRON" prev_cron_sched="$CRON_SCHEDULE"
-                local new_sched="" cand_sched=""
-                if [ "$ENABLE_CRON" = "yes" ]; then
-                    printf '当前 IP 库定时自动更新已开启（%s），请选择:\n' "$CRON_SCHEDULE"
-                    printf '  1) 修改 Cron 表达式\n'
-                    printf '  2) 关闭定时自动更新\n'
-                    printf '  0) 取消\n'
-                    printf '请选择 [1/2/0]: '
-                    local cron_act=""
-                    read -r cron_act || return 0
-                    case "$cron_act" in
-                        1)
-                            printf '请输入新的 5 段 Cron 表达式（直接回车保留 "%s"）: ' "$CRON_SCHEDULE"
-                            read -r new_sched || return 0
-                            cand_sched="${new_sched:-$CRON_SCHEDULE}"
-                            if ! validate_cron_schedule "$cand_sched"; then
-                                log_err "Cron 表达式无效: '${cand_sched}'（需为标准 5 段格式，例如 30 4 * * 2）"
-                                continue
-                            fi
-                            CRON_SCHEDULE="$cand_sched"
-                            ;;
-                        2)
-                            ENABLE_CRON="no"
-                            ;;
-                        0)
-                            continue
-                            ;;
-                        *)
-                            log_warn "无效选项"
-                            continue
-                            ;;
-                    esac
-                else
-                    printf '请输入 5 段 Cron 表达式（直接回车使用默认 "%s"，即每周二 04:30）: ' "$CRON_SCHEDULE"
-                    read -r new_sched || return 0
-                    cand_sched="${new_sched:-$CRON_SCHEDULE}"
-                    if ! validate_cron_schedule "$cand_sched"; then
-                        log_err "Cron 表达式无效: '${cand_sched}'（需为标准 5 段格式，例如 30 4 * * 2）"
-                        continue
-                    fi
-                    CRON_SCHEDULE="$cand_sched"
-                    ENABLE_CRON="yes"
-                fi
-
-                if sync_cron; then
-                    save_config
-                    if [ "$ENABLE_CRON" = "yes" ]; then
-                        log_ok "已更新 IP 库定时自动更新: ${CRON_SCHEDULE}"
-                    else
-                        log_ok "已关闭 IP 库定时自动更新"
-                    fi
-                else
-                    ENABLE_CRON="$prev_cron_enable"
-                    CRON_SCHEDULE="$prev_cron_sched"
-                    log_err "同步 crontab 失败，已回滚定时配置 (${ENABLE_CRON}: ${CRON_SCHEDULE})"
-                fi
-                ;;
-            8)
-                local prev_pf_cron="$PF_DNS_CRON"
-                if [ "$PF_DNS_CRON" = "yes" ]; then
-                    PF_DNS_CRON="no"
-                else
-                    PF_DNS_CRON="yes"
-                fi
-                if sync_cron; then
-                    save_config
-                    log_ok "域名转发 5 分钟 DNS 自动刷新已切换为: ${PF_DNS_CRON}"
-                else
-                    PF_DNS_CRON="$prev_pf_cron"
-                    log_err "同步 crontab 失败，已回滚 PF_DNS_CRON 为: ${PF_DNS_CRON}"
-                fi
-                ;;
-            0)
-                return 0
-                ;;
-            *)
-                log_warn "无效选项"
-                ;;
-        esac
-    done
-}
-
-interactive_menu() {
-    require_root
-    load_config
-
-    if [ -n "${SETIP_CONFIG_DIRTY:-}" ]; then
-        CONFIG_DIRTY="$SETIP_CONFIG_DIRTY"
-        unset SETIP_CONFIG_DIRTY
-    fi
-    if [ -n "${SETIP_UPDATED_NOTICE:-}" ]; then
-        log_ok "$SETIP_UPDATED_NOTICE"
-        unset SETIP_UPDATED_NOTICE
-    fi
-
-    while true; do
-        print_status_banner
-        printf '  1. 管理端口地区限制（防火墙，仅作用于配置端口）\n'
-        printf '  2. 管理端口转发加速（支持 Emby 等 TCP/UDP 与域名目标）\n'
-        printf '  3. 管理 NPM 地区规则（自动检测目录、443 策略、多省合并组）\n'
-        printf '  4. 查看 NPM 引用清单（直接复制 include /data/geoip/gx.conf; 等）\n'
-        printf '  5. 高级设置（白名单、IPv6、SSH 60秒防锁死回滚、代理、定时更新）\n'
-        printf '  6. 立即应用所有规则（更新 IP 库 + 防火墙 + 端口转发 + NPM）\n'
-        printf '  7. 清理旧规则与历史残留（geoip-region / geoip-all / 孤立 .conf）\n'
-        printf '  8. 查看当前详细状态与日志\n'
-        printf '  9. 更新 setip 到最新版本\n'
-        printf ' 10. 完全卸载 setip\n'
-        printf '  0. 退出\n'
-        printf '\n请输入选项 [0-10]: '
-
-        local choice=""
-        if ! read -r choice; then
-            printf '\n'
-            return 0
-        fi
-
-        case "$choice" in
-            1) menu_manage_fw ;;
-            2) menu_manage_pf ;;
-            3) menu_manage_npm ;;
-            4)
-                show_npm_cheatsheet
-                pause_if_tty
-                ;;
-            5) menu_advanced_settings ;;
-            6)
-                if apply_all; then
-                    CONFIG_DIRTY=0
-                fi
-                pause_if_tty
-                ;;
-            7)
-                local legacy_out=""
-                if legacy_out="$(detect_legacy_items 2>/dev/null)"; then
-                    printf '\n检测到以下旧版残留:\n'
-                    printf '%s\n' "$legacy_out" | sed 's/^/  - /'
-                    printf '是否一键清理以上旧版残留？ [y/N]: '
-                    local c_ans=""
-                    read -r c_ans || true
-                    if [[ "${c_ans,,}" =~ ^(y|yes)$ ]]; then
-                        cleanup_legacy || true
-                    else
-                        log_info "已取消清理"
-                    fi
-                else
-                    log_ok "未检测到任何旧版残留"
-                fi
-                pause_if_tty
-                ;;
-            8)
-                show_status || true
-                pause_if_tty
-                ;;
-            9)
-                if self_update; then
-                    if [ "${SELF_UPDATE_CHANGED:-0}" -eq 1 ]; then
-                        log_info "正在自动热重载最新版 setip v${SELF_UPDATE_NEW_VER} ..."
-                        cleanup_temp
-                        if [ -x "$SETIP_BIN_PATH" ]; then
-                            SETIP_CONFIG_DIRTY="${CONFIG_DIRTY:-0}" \
-                            SETIP_UPDATED_NOTICE="已自动热重载至最新版本 v${SELF_UPDATE_NEW_VER}（原版本 v${SETIP_VERSION}）" \
-                            exec "$SETIP_BIN_PATH"
-                        else
-                            SETIP_CONFIG_DIRTY="${CONFIG_DIRTY:-0}" \
-                            SETIP_UPDATED_NOTICE="已自动热重载至最新版本 v${SELF_UPDATE_NEW_VER}（原版本 v${SETIP_VERSION}）" \
-                            exec bash "$SETIP_BIN_PATH"
-                        fi
-                    fi
-                fi
-                pause_if_tty
-                ;;
-            10)
-                if uninstall_setip 0; then
-                    if [ ! -f "$CONF_FILE" ]; then
-                        return 0
-                    fi
-                fi
-                pause_if_tty
-                ;;
-            0)
-                if [ -t 0 ] && [ "${CONFIG_DIRTY:-0}" -eq 1 ]; then
-                    printf '%s有未应用的配置更改，退出前是否立即应用？ [Y/n]: %s' "$C_YELLOW" "$C_RESET"
-                    local exit_apply=""
-                    read -r exit_apply || true
-                    if [[ ! "${exit_apply,,}" =~ ^(n|no)$ ]]; then
-                        if apply_all; then
-                            CONFIG_DIRTY=0
-                        fi
-                    fi
-                fi
-                printf '已退出 setip。\n'
-                return 0
-                ;;
-            *)
-                log_warn "无效选项: ${choice}"
-                ;;
-        esac
-    done
-}
-
 # ==================== 帮助与入口 ====================
 print_help() {
     cat <<EOF
 setip v${SETIP_VERSION} - Linux / Debian GeoIP 地区访问限制 & 端口转发管理工具 (nftables + NPM)
 
 用法:
-  setip                     启动交互式管理菜单
-  setip apply [--force]     更新 IP 库并应用防火墙、端口转发与 NPM 规则
-  setip update [--force]    同 apply（供 crontab 定时任务调用）
-  setip pf-refresh          仅刷新域名端口转发的 DNS 解析并按需更新规则
-  setip status              查看当前规则、端口转发、nftables 与日志状态
-  setip detect-npm          自动检测 NPM 安装方式与目录
-  setip cleanup-legacy      自动清理旧版 geoip_region / geoip_all 残留
-  setip self-update         更新 setip 到最新版本
-  setip uninstall [--yes]   完全卸载 setip（清空规则、转发、服务、cron 与配置）
-  setip --version           显示版本号
-  setip --help              显示此帮助信息
+  setip                                        启动交互式管理菜单
+  setip apply [--fw|--pf|--npm] [--refresh] [--cache] [--force]
+                                               应用规则（无局部参数时更新 IP 库并全量同步；
+                                               指定 --fw/--pf/--npm 时默认复用缓存秒级生效，
+                                               加 --refresh 强制联网刷新 IP 库）
+  setip update [--force]                       强制联网更新 IP 库并全量同步（供 crontab 调用）
+  setip pf-refresh                             仅刷新域名端口转发的 DNS 解析并按需更新规则
+  setip test <IP> [端口]                       离线测试指定 IP 的归属地区及防火墙/NPM 放行结果
+  setip npm-list                               查看 NPM 站点地区规则引用清单与站点引用状态
+  setip status                                 查看模块同步状态、健康诊断、nftables 计数与日志
+  setip detect-npm                             自动检测 NPM 安装方式与目录
+  setip cleanup-legacy                         自动清理旧版 geoip_region / geoip_all 残留
+  setip self-update                            更新 setip 到最新版本
+  setip uninstall [--yes]                      完全卸载 setip（清空规则、转发、服务、cron 与配置）
+  setip --version                              显示版本号
+  setip --help                                 显示此帮助信息
 EOF
 }
 
@@ -5082,18 +8721,59 @@ main() {
             interactive_menu
             ;;
         apply|update)
+            local is_update=0
+            if [ "$cmd" = "update" ]; then
+                is_update=1
+            fi
             shift
+            local do_fw=0 do_pf=0 do_npm=0
+            local cache_mode=""
             while [ "$#" -gt 0 ]; do
                 case "$1" in
                     --force|-f) SETIP_FORCE="1" ;;
+                    --fw) do_fw=1 ;;
+                    --pf) do_pf=1 ;;
+                    --npm) do_npm=1 ;;
+                    --refresh) cache_mode="force_refresh" ;;
+                    --cache) cache_mode="prefer_cache" ;;
                     *) log_err "未知参数: $1"; exit 1 ;;
                 esac
                 shift
             done
-            apply_all
+            if [ "$is_update" -eq 1 ] && [ "$((do_fw + do_pf + do_npm))" -gt 0 ]; then
+                log_warn "update 子命令通常用于全量定时更新；将按指定模块执行局部同步"
+            fi
+            if [ "$do_fw" -eq 0 ] && [ "$do_pf" -eq 0 ] && [ "$do_npm" -eq 0 ]; then
+                apply_all "${cache_mode:-force_refresh}"
+            elif [ "$do_fw" -eq 1 ] && [ "$do_pf" -eq 1 ] && [ "$do_npm" -eq 1 ]; then
+                apply_all "${cache_mode:-prefer_cache}"
+            else
+                local eff_cache="${cache_mode:-prefer_cache}"
+                if [ "$do_fw" -eq 1 ]; then
+                    apply_fw_only "$eff_cache" || return 1
+                fi
+                if [ "$do_pf" -eq 1 ]; then
+                    apply_pf_only || return 1
+                fi
+                if [ "$do_npm" -eq 1 ]; then
+                    apply_npm_only "$eff_cache" || return 1
+                fi
+            fi
             ;;
         pf-refresh)
             refresh_pf_dns
+            ;;
+        test)
+            shift
+            if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+                log_err "用法: setip test <IP地址> [端口号]"
+                exit 1
+            fi
+            run_ip_test "$1" "${2:-}"
+            ;;
+        npm-list)
+            load_config_readonly
+            show_npm_cheatsheet
             ;;
         status)
             show_status
