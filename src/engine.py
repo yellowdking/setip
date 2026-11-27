@@ -1,9 +1,11 @@
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import socket
 import sys
+import threading
 from pathlib import Path
 
 PROVINCES = [
@@ -100,6 +102,23 @@ LOCAL_V6_NETS = [
     ipaddress.ip_network("fc00::/7"),
 ]
 
+META_TSV_FIELDS = (
+    "fw_rule_count",
+    "npm_rule_count",
+    "npm_file_count",
+    "pf_rule_count",
+    "pf_domain_count",
+    "pf_dns_changed",
+    "ssh_port_covered",
+    "ssh_risk",
+    "ssh_client_ip",
+    "ssh_server_port",
+    "ssh_client_unknown",
+    "ssh_policy_hash",
+)
+
+_FILE_NETS_CACHE = {}
+
 
 def validate_nft_table_name(name: str, env_key: str) -> str:
     val = name.strip()
@@ -155,6 +174,35 @@ def normalize_region(tok: str) -> str:
     raise SystemExit(f"未知的地区代码: {tok}")
 
 
+def load_file_nets(p: Path, warn_invalid: bool = True):
+    stat_res = p.stat()
+    cache_key = (str(p.resolve()), stat_res.st_mtime_ns)
+    cached = _FILE_NETS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    region_nets = []
+    with open(p, encoding="utf-8-sig") as f:
+        for lineno, line in enumerate(f, start=1):
+            v = line.split("#", 1)[0].strip()
+            if not v:
+                continue
+            try:
+                n = ipaddress.ip_network(v, strict=False)
+            except ValueError:
+                if warn_invalid:
+                    print(
+                        f"[WARN] 名单文件 {p.name} 第 {lineno} 行存在无效网段，已跳过: {v}",
+                        file=sys.stderr,
+                    )
+                continue
+            if n.version == 4:
+                region_nets.append(n)
+    result = tuple(region_nets)
+    _FILE_NETS_CACHE[cache_key] = result
+    return result
+
+
 def load_and_collapse(src: Path, shorts):
     nets = []
     for s in shorts:
@@ -162,22 +210,7 @@ def load_and_collapse(src: Path, shorts):
         p = src / f"{file_key}.txt"
         if not p.exists():
             raise SystemExit(f"缺少名单文件：{p}")
-        region_nets = []
-        with open(p, encoding="utf-8-sig") as f:
-            for lineno, line in enumerate(f, start=1):
-                v = line.split("#", 1)[0].strip()
-                if not v:
-                    continue
-                try:
-                    n = ipaddress.ip_network(v, strict=False)
-                except ValueError:
-                    print(
-                        f"[WARN] 名单文件 {p.name} 第 {lineno} 行存在无效网段，已跳过: {v}",
-                        file=sys.stderr,
-                    )
-                    continue
-                if n.version == 4:
-                    region_nets.append(n)
+        region_nets = load_file_nets(p, warn_invalid=True)
         if len(region_nets) < 5:
             raise SystemExit(
                 f"地区 {s} ({p.name}) 有效 IPv4 网段数异常（仅 {len(region_nets)} 条，小于安全阈值 5），中止更新"
@@ -207,6 +240,63 @@ def parse_extra_allow(extra_str: str):
             raise SystemExit(f"EXTRA_ALLOW 仅支持 IPv4 地址/CIDR，不支持 IPv6: {tok}")
         extra_v4.append(net)
     return list(ipaddress.collapse_addresses(extra_v4))
+
+
+def parse_rules_entries(rules_str: str):
+    parsed_fw_entries = []
+    parsed_npm_entries = []
+    used_ports = {}
+    used_npm_groups = {}
+
+    for idx, line in enumerate(rules_str.splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise SystemExit(
+                f"规则格式错误（应为 '地区|端口或文件名'）：{line}"
+            )
+
+        raw_codes = [c for c in LIST_SPLIT_RE.split(parts[0]) if c]
+        shorts = []
+        for rc in raw_codes:
+            s = normalize_region(rc)
+            if s not in shorts:
+                shorts.append(s)
+        if not shorts:
+            raise SystemExit(f"规则缺少有效地区：{line}")
+
+        target = parts[1]
+        tokens = [t for t in LIST_SPLIT_RE.split(target) if t]
+
+        if tokens and all(ASCII_DIGITS_RE.fullmatch(t) for t in tokens):
+            norm_ports = []
+            for t in tokens:
+                p = parse_port(t, "防火墙端口")
+                if p in used_ports:
+                    raise SystemExit(f"端口冲突：端口 {p} 被重复配置！")
+                used_ports[p] = line
+                norm_ports.append(p)
+            parsed_fw_entries.append((idx, norm_ports, shorts))
+        else:
+            if not NPM_GROUP_RE.fullmatch(target):
+                raise SystemExit(
+                    f"无效的 NPM 组名 '{target}'（仅支持字母、数字、下划线、横杠）"
+                )
+            target_key = target.lower()
+            if target_key in RESERVED_NPM_NAMES:
+                raise SystemExit(
+                    f"NPM 组名 '{target}' 为内置保留名称（china/cn/allow/省简码/6位代码），禁止覆盖！"
+                )
+            if target_key in used_npm_groups:
+                raise SystemExit(
+                    f"NPM 组名冲突：'{target}' 被重复配置（不区分大小写）！"
+                )
+            used_npm_groups[target_key] = line
+            parsed_npm_entries.append((target, shorts))
+
+    return parsed_fw_entries, parsed_npm_entries
 
 
 def write_nginx_conf(gen_npm: Path, name: str, nets, extra_v4, desc: str = ""):
@@ -278,17 +368,17 @@ def write_geoip_nft(
             if ipv6_drop:
                 f.write("        ip6 saddr { ::1/128, fe80::/10, fc00::/7 } accept\n")
         if extra_v4:
-            f.write("        ip saddr @extra accept\n")
+            f.write("        ip saddr @extra counter accept\n")
         for proto in ("tcp", "udp"):
             for set_name, nets, ports, _ in fw_rules:
                 if not nets:
                     continue
                 f.write(
-                    f"        {proto} dport {port_expr(ports)} ip saddr != @{set_name} drop\n"
+                    f"        {proto} dport {port_expr(ports)} ip saddr != @{set_name} counter drop\n"
                 )
             if ipv6_drop and all_ports:
                 f.write(
-                    f"        meta nfproto ipv6 {proto} dport {port_expr(all_ports)} drop\n"
+                    f"        meta nfproto ipv6 {proto} dport {port_expr(all_ports)} counter drop\n"
                 )
         f.write("    }\n")
         f.write("}\n")
@@ -348,6 +438,10 @@ def validate_ipv4_str(ip_str: str, context: str) -> str:
         raise SystemExit(
             f"{context} 不允许使用回环地址 127.0.0.0/8 ({addr})：内核 route_localnet=0 时 DNAT 会被静默丢弃"
         )
+    if addr.is_unspecified:
+        raise SystemExit(
+            f"{context} 不允许使用未指定地址 0.0.0.0 ({addr})：无法作为有效的端口转发目标"
+        )
     return str(addr)
 
 
@@ -370,6 +464,10 @@ def resolve_pf_host(host: str, mock_dns_map, cached_dns_map, run_dns_cache=None)
         if addr.is_loopback:
             raise SystemExit(
                 f"端口转发目标不允许使用回环地址 127.0.0.0/8 ({addr})：内核 route_localnet=0 时 DNAT 会被静默丢弃"
+            )
+        if addr.is_unspecified:
+            raise SystemExit(
+                f"端口转发目标不允许使用未指定地址 0.0.0.0 ({addr})：无法作为有效的端口转发目标"
             )
         return str(addr), False, str(addr)
 
@@ -502,7 +600,7 @@ def write_pf_nft(
                 f.write(
                     f"        fib daddr type local {p} dport {r['lport']} "
                     f"ct mark set ct mark | {pf_connmark} "
-                    f"dnat to {r['resolved_ip']}:{r['tport']}\n"
+                    f"counter dnat to {r['resolved_ip']}:{r['tport']}\n"
                 )
         f.write("    }\n")
         f.write("    chain postrouting {\n")
@@ -510,7 +608,7 @@ def write_pf_nft(
         for resolved_ip, p, tport in unique_targets:
             f.write(
                 f"        ct mark & {pf_connmark_mask} == {pf_connmark} "
-                f"ip daddr {resolved_ip} {p} dport {tport} masquerade\n"
+                f"ip daddr {resolved_ip} {p} dport {tport} counter masquerade\n"
             )
         f.write("    }\n")
         f.write("}\n")
@@ -617,8 +715,437 @@ def analyze_ssh_lockout(
     return ssh_port_covered, ssh_risk, ssh_client_ip, ssh_server_port
 
 
-def main():
+def compute_ssh_policy_hash(
+    fw_enabled: bool,
+    fw_rules,
+    detected_ports,
+    extra_v4,
+    local_allow: bool,
+    ipv6_drop: bool,
+) -> str:
+    if not fw_enabled or not fw_rules or not detected_ports:
+        return ""
+
+    covered_rules = []
+    for _, nets, ports, _ in fw_rules:
+        ssh_ports_in_rule = sorted(
+            (p for p in set(ports) if p in detected_ports),
+            key=int,
+        )
+        if ssh_ports_in_rule:
+            collapsed_cidrs = [str(n) for n in ipaddress.collapse_addresses(nets)]
+            covered_rules.append(
+                {
+                    "ports": ssh_ports_in_rule,
+                    "cidrs": collapsed_cidrs,
+                }
+            )
+
+    if not covered_rules:
+        return ""
+
+    covered_rules.sort(
+        key=lambda item: ([int(p) for p in item["ports"]], item["cidrs"])
+    )
+    payload = {
+        "fw_enabled": bool(fw_enabled),
+        "local_allow": bool(local_allow),
+        "ipv6_drop": bool(ipv6_drop),
+        "extra_v4": sorted(str(n) for n in extra_v4),
+        "rules": covered_rules,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def write_meta_tsv(out_meta_tsv: Path, meta: dict):
+    out_meta_tsv.parent.mkdir(parents=True, exist_ok=True)
+    cols = []
+    for key in META_TSV_FIELDS:
+        val = meta.get(key, "")
+        text = "" if val is None else str(val)
+        text = text.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+        cols.append(text)
+    with open(out_meta_tsv, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\t".join(cols) + "\n")
+
+
+def parse_ip_unwrap(raw_ip: str):
+    addr = ipaddress.ip_address(raw_ip.strip())
+    mapped_from = ""
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        mapped_from = str(addr)
+        addr = addr.ipv4_mapped
+    return addr, mapped_from
+
+
+def is_local_ip(addr) -> bool:
+    if addr.version == 4:
+        return any(addr in n for n in LOCAL_V4_NETS)
+    return any(addr in n for n in LOCAL_V6_NETS)
+
+
+def check_ip_in_shorts(addr, src: Path, shorts):
+    if addr.version != 4:
+        return False, [], []
+    matched_shorts = []
+    missing_files = []
+    for s in shorts:
+        file_key = SHORT_TO_CODE[s]
+        p = src / f"{file_key}.txt"
+        if not p.is_file():
+            missing_files.append(f"{file_key}.txt")
+            continue
+        nets = load_file_nets(p, warn_invalid=False)
+        if any(addr in n for n in nets):
+            matched_shorts.append(s)
+    return bool(matched_shorts), matched_shorts, missing_files
+
+
+def run_lookup_ip_province_mode():
+    raw_ip = os.environ.get("TEST_IP", "").strip()
+    if not raw_ip:
+        return
+    try:
+        addr, _ = parse_ip_unwrap(raw_ip)
+    except ValueError:
+        return
+
+    if is_local_ip(addr):
+        print("内网")
+        return
+
+    if addr.version == 6:
+        print("IPv6")
+        return
+
+    src_str = os.environ.get("SRC_DIR", "").strip()
+    if not src_str:
+        return
+    src = Path(src_str)
+    if not src.is_dir():
+        return
+
+    found_any_file = False
+    for code, name, short in PROVINCES:
+        p = src / f"{code}.txt"
+        if not p.is_file():
+            continue
+        found_any_file = True
+        try:
+            nets = load_file_nets(p, warn_invalid=False)
+        except OSError:
+            continue
+        if any(addr in n for n in nets):
+            print(f"{name}({short})")
+            return
+
+    p_china = src / "china.txt"
+    if p_china.is_file():
+        found_any_file = True
+        try:
+            if any(addr in n for n in load_file_nets(p_china, warn_invalid=False)):
+                print("中国大陆")
+                return
+        except OSError:
+            pass
+
+    p_cn = src / "cn.txt"
+    if p_cn.is_file():
+        found_any_file = True
+        try:
+            if any(addr in n for n in load_file_nets(p_cn, warn_invalid=False)):
+                print("中国含港澳台")
+                return
+        except OSError:
+            pass
+
+    if found_any_file:
+        print("海外")
+
+
+def run_test_ip_mode():
+    raw_ip = os.environ.get("TEST_IP", "").strip()
+    if not raw_ip:
+        raise SystemExit("请提供要测试的 IP 地址 (TEST_IP)")
+    try:
+        addr, mapped_from = parse_ip_unwrap(raw_ip)
+    except ValueError:
+        raise SystemExit(f"无效的 IP 地址: {raw_ip}")
+
+    raw_port = os.environ.get("TEST_PORT", "").strip()
+    test_port = parse_port(raw_port, "测试端口") if raw_port else ""
+
+    src_str = os.environ.get("SRC_DIR", "").strip()
+    src = Path(src_str) if src_str else Path(".")
+    fw_enabled = os.environ.get("ENABLE_FW", "yes").strip().lower() == "yes"
+    npm_enabled = os.environ.get("ENABLE_NPM", "no").strip().lower() == "yes"
+    npm_all_provinces = (
+        os.environ.get("NPM_ALL_PROVINCES", "yes").strip().lower() == "yes"
+    )
+    local_allow = os.environ.get("LOCAL_ALLOW", "yes").strip().lower() == "yes"
+    ipv6_drop = os.environ.get("IPV6_MODE", "drop").strip().lower() == "drop"
+
+    extra_v4 = parse_extra_allow(os.environ.get("EXTRA_ALLOW", ""))
+    parsed_fw_entries, parsed_npm_entries = parse_rules_entries(
+        os.environ.get("RULES_STR", "")
+    )
+    detected_ssh_ports = get_detected_ssh_ports()
+
+    in_local = is_local_ip(addr)
+    in_extra = (addr.version == 4) and any(addr in n for n in extra_v4)
+
+    matched_provinces = []
+    in_china = False
+    in_cn = False
+    scanned_files = 0
+
+    if addr.version == 4 and src.is_dir():
+        for code, name, short in PROVINCES:
+            p = src / f"{code}.txt"
+            if not p.is_file():
+                continue
+            scanned_files += 1
+            nets = load_file_nets(p, warn_invalid=False)
+            if any(addr in n for n in nets):
+                matched_provinces.append((name, short))
+        p_china = src / "china.txt"
+        if p_china.is_file():
+            scanned_files += 1
+            in_china = any(
+                addr in n for n in load_file_nets(p_china, warn_invalid=False)
+            )
+        p_cn = src / "cn.txt"
+        if p_cn.is_file():
+            scanned_files += 1
+            in_cn = any(addr in n for n in load_file_nets(p_cn, warn_invalid=False))
+
+    if in_local:
+        geo_label = "内网/本地地址"
+    elif addr.version == 6:
+        geo_label = "公网 IPv6（GeoIP 名单仅含 IPv4）"
+    else:
+        geo_parts = []
+        if matched_provinces:
+            geo_parts.append(
+                " / ".join(f"{name}({short})" for name, short in matched_provinces)
+            )
+        if in_china:
+            geo_parts.append("中国大陆(china)")
+        elif in_cn:
+            geo_parts.append("中国含港澳台(cn)")
+        if geo_parts:
+            geo_label = "，".join(geo_parts)
+        elif scanned_files > 0:
+            geo_label = "海外"
+        else:
+            geo_label = "未知（未在本地缓存目录找到 IP 名单文件）"
+
+    port_to_rule = {}
+    for _, norm_ports, shorts in parsed_fw_entries:
+        for p in norm_ports:
+            port_to_rule[p] = shorts
+
+    def eval_fw_port(port: str):
+        if not fw_enabled:
+            return "ALLOW", "防火墙已关闭 (ENABLE_FW=no)"
+        shorts = port_to_rule.get(port)
+        if shorts is None:
+            return "ALLOW", "端口未配置防火墙地区限制（默认放行）"
+        if local_allow and in_local:
+            return "ALLOW", "命中内网放行规则 (LOCAL_ALLOW=yes)"
+        if addr.version == 6:
+            if ipv6_drop:
+                return "DROP", "IPv6 拦截策略生效 (IPV6_MODE=drop)"
+            return "ALLOW", "IPv6 未拦截 (IPV6_MODE=ignore)"
+        if in_extra:
+            return "ALLOW", "命中额外白名单 (EXTRA_ALLOW)"
+        region_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
+        matched, matched_shorts, missing_files = check_ip_in_shorts(addr, src, shorts)
+        if matched:
+            hit_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in matched_shorts)
+            return "ALLOW", f"命中允许地区 {hit_desc}（规则: {region_desc}）"
+        if missing_files:
+            return (
+                "DROP",
+                f"未命中允许地区 {region_desc}（缺少名单文件: {', '.join(missing_files)}）",
+            )
+        return "DROP", f"不在允许地区 {region_desc} 内"
+
+    def eval_npm_group(shorts):
+        if addr.version == 6:
+            return "DROP", "NPM GeoIP 规则仅放行 IPv4，匹配 deny all"
+        if in_extra:
+            return "ALLOW", "命中额外白名单 (EXTRA_ALLOW)"
+        region_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
+        matched, matched_shorts, missing_files = check_ip_in_shorts(addr, src, shorts)
+        if matched:
+            hit_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in matched_shorts)
+            return "ALLOW", f"命中 {hit_desc}（规则: {region_desc}）"
+        if missing_files:
+            return (
+                "DROP",
+                f"未命中 {region_desc}（缺少名单文件: {', '.join(missing_files)}）",
+            )
+        return "DROP", f"未命中 {region_desc}，匹配 deny all"
+
+    ip_display = f"{addr} (由 {mapped_from} 解包)" if mapped_from else str(addr)
+    print(f"测试 IP    : {ip_display}")
+    print(f"归属地区   : {geo_label}")
+    print(
+        f"内网/本地  : {'是' if in_local else '否'} (LOCAL_ALLOW={'yes' if local_allow else 'no'})"
+    )
+    print(f"额外白名单 : {'命中' if in_extra else '未命中'}")
+
+    print("\n[防火墙端口判定]")
+    if test_port:
+        verdict, reason = eval_fw_port(test_port)
+        ssh_tag = " [SSH]" if test_port in detected_ssh_ports else ""
+        print(f"  端口 {test_port}{ssh_tag}: {verdict} — {reason}")
+    else:
+        if not fw_enabled:
+            print("  防火墙已关闭 (ENABLE_FW=no)，所有端口默认 ALLOW")
+        elif not parsed_fw_entries:
+            print("  未配置防火墙端口规则，所有端口默认 ALLOW")
+        else:
+            for _, norm_ports, _ in parsed_fw_entries:
+                for p in norm_ports:
+                    verdict, reason = eval_fw_port(p)
+                    ssh_tag = " [SSH]" if p in detected_ssh_ports else ""
+                    print(f"  端口 {p}{ssh_tag}: {verdict} — {reason}")
+            print("  其余未配置端口: ALLOW — 默认放行 (policy accept)")
+
+    print("\n[NPM 地区规则判定]")
+    if not npm_enabled:
+        if parsed_npm_entries:
+            print(
+                f"  NPM 规则未启用 (ENABLE_NPM=no，已配置 {len(parsed_npm_entries)} 个自定义组)"
+            )
+        else:
+            print("  NPM 规则未启用 (ENABLE_NPM=no)")
+    else:
+        for builtin_name, builtin_shorts in (("china", ["china"]), ("cn", ["cn"])):
+            verdict, reason = eval_npm_group(builtin_shorts)
+            print(f"  {builtin_name}.conf: {verdict} — {reason}")
+        for conf_name, shorts in parsed_npm_entries:
+            verdict, reason = eval_npm_group(shorts)
+            print(f"  {conf_name}.conf: {verdict} — {reason}")
+        if npm_all_provinces:
+            if addr.version == 6:
+                print("  单省规则 (34省): 全部 DROP — NPM GeoIP 规则仅放行 IPv4")
+            elif in_extra:
+                print(
+                    "  单省规则 (34省): 全部 ALLOW — 命中额外白名单 (EXTRA_ALLOW)"
+                )
+            elif matched_provinces:
+                hits = ", ".join(
+                    f"{short}.conf({name})" for name, short in matched_provinces
+                )
+                print(f"  单省规则 (34省): {hits} 为 ALLOW，其余单省为 DROP")
+            else:
+                print("  单省规则 (34省): 全部 DROP — 未命中任何省级名单")
+
+
+def _probe_err(msg: str):
+    clean = str(msg).replace("\r", " ").replace("\n", " ").strip()
+    print(f"ERR|{clean}", flush=True)
+    raise SystemExit(1)
+
+
+def run_probe_dns_mode():
+    host = os.environ.get("PROBE_HOST", "").strip()
+    if not host or any(c.isspace() for c in host):
+        _probe_err(f"无效的目标主机: {host!r}")
+
+    timeout_raw = os.environ.get("PROBE_TIMEOUT", "3").strip()
+    try:
+        timeout = float(timeout_raw) if timeout_raw else 3.0
+        if timeout <= 0:
+            timeout = 3.0
+    except ValueError:
+        timeout = 3.0
+
+    # Direct IP literal check
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+
+    if addr is not None:
+        if addr.version != 4:
+            _probe_err(
+                f"仅支持 IPv4 地址或可解析为 IPv4 的域名，不支持 IPv6: {host}"
+            )
+        if addr.is_loopback:
+            _probe_err(
+                f"不允许使用回环地址 127.0.0.0/8 ({addr})：内核 route_localnet=0 时 DNAT 会被静默丢弃"
+            )
+        if addr.is_unspecified:
+            _probe_err(
+                f"不允许使用未指定地址 0.0.0.0 ({addr})：无法作为有效的端口转发目标"
+            )
+        print(f"OK|{addr}|1", flush=True)
+        return
+
+    norm = normalize_domain(host)
+    if not norm:
+        _probe_err(f"无效的目标域名: {host!r}")
+
+    try:
+        mock_dns_map = load_mock_dns_map()
+    except SystemExit as exc:
+        _probe_err(exc)
+
+    if norm in mock_dns_map:
+        try:
+            resolved = validate_ipv4_str(mock_dns_map[norm], f"Mock DNS ({host})")
+        except SystemExit as exc:
+            _probe_err(exc)
+        print(f"OK|{resolved}|1", flush=True)
+        return
+
+    result_box = {"ips": None, "err": None}
+
+    def _resolve():
+        try:
+            infos = socket.getaddrinfo(norm, None, socket.AF_INET)
+            result_box["ips"] = sorted(
+                {info[4][0] for info in infos if info and info[4]}
+            )
+        except BaseException as exc:
+            result_box["err"] = exc
+
+    old_timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(timeout)
+    try:
+        worker = threading.Thread(target=_resolve, daemon=True)
+        worker.start()
+        worker.join(timeout=timeout)
+    finally:
+        socket.setdefaulttimeout(old_timeout)
+
+    if worker.is_alive():
+        _probe_err(f"域名 {host} DNS 解析超时（>{timeout:g}s）")
+    if result_box["err"] is not None:
+        _probe_err(f"域名 {host} DNS 解析失败: {result_box['err']}")
+
+    ips = result_box["ips"] or []
+    if not ips:
+        _probe_err(f"域名 {host} 未返回任何 IPv4 A 记录")
+
+    try:
+        resolved = validate_ipv4_str(ips[0], f"域名 {host}")
+    except SystemExit as exc:
+        _probe_err(exc)
+
+    print(f"OK|{resolved}|{len(ips)}", flush=True)
+
+
+def run_generate_mode():
     pf_only = os.environ.get("PF_ONLY", "0").strip() == "1"
+    validate_rules_syntax = (
+        os.environ.get("VALIDATE_RULES_SYNTAX", "0").strip() == "1"
+    )
     force = os.environ.get("SETIP_FORCE", "0").strip() == "1"
     fw_enabled = os.environ.get("ENABLE_FW", "yes").strip().lower() == "yes"
     npm_enabled = os.environ.get("ENABLE_NPM", "no").strip().lower() == "yes"
@@ -647,6 +1174,7 @@ def main():
     )
 
     out_meta_str = os.environ.get("OUT_META", "").strip()
+    out_meta_tsv_str = os.environ.get("OUT_META_TSV", "").strip()
     out_nft_str = os.environ.get("OUT_NFT", "").strip()
     out_pf_nft_str = os.environ.get("OUT_PF_NFT", "").strip()
     out_pf_dns_state_str = os.environ.get("OUT_PF_DNS_STATE", "").strip()
@@ -660,70 +1188,28 @@ def main():
     ssh_risk = "none"
     ssh_client_ip = ""
     ssh_server_port = ""
+    ssh_policy_hash = ""
 
-    # 1. GeoIP Firewall + NPM Generation (skipped in PF_ONLY mode)
+    # 1. GeoIP Firewall + NPM Generation (skipped in PF_ONLY mode; optional syntax check)
     if not pf_only:
         src = Path(os.environ.get("SRC_DIR", ""))
         gen_npm_str = os.environ.get("GEN_NPM", "").strip()
         gen_npm = Path(gen_npm_str) if gen_npm_str else Path(".")
 
         extra_v4 = parse_extra_allow(os.environ.get("EXTRA_ALLOW", ""))
-        used_ports = {}
-        used_npm_groups = {}
+        parsed_fw_entries, parsed_npm_entries = parse_rules_entries(
+            os.environ.get("RULES_STR", "")
+        )
 
-        for idx, line in enumerate(
-            os.environ.get("RULES_STR", "").splitlines(), start=1
-        ):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = [p.strip() for p in line.split("|")]
-            if len(parts) != 2 or not parts[0] or not parts[1]:
-                raise SystemExit(
-                    f"规则格式错误（应为 '地区|端口或文件名'）：{line}"
-                )
+        for idx, norm_ports, shorts in parsed_fw_entries:
+            if fw_enabled:
+                nets = load_and_collapse(src, shorts)
+                fw_rules.append((f"fw_{idx}", nets, norm_ports, shorts))
 
-            raw_codes = [c for c in LIST_SPLIT_RE.split(parts[0]) if c]
-            shorts = []
-            for rc in raw_codes:
-                s = normalize_region(rc)
-                if s not in shorts:
-                    shorts.append(s)
-            if not shorts:
-                raise SystemExit(f"规则缺少有效地区：{line}")
-
-            target = parts[1]
-            tokens = [t for t in LIST_SPLIT_RE.split(target) if t]
-
-            if tokens and all(ASCII_DIGITS_RE.fullmatch(t) for t in tokens):
-                norm_ports = []
-                for t in tokens:
-                    p = parse_port(t, "防火墙端口")
-                    if p in used_ports:
-                        raise SystemExit(f"端口冲突：端口 {p} 被重复配置！")
-                    used_ports[p] = line
-                    norm_ports.append(p)
-                if fw_enabled:
-                    nets = load_and_collapse(src, shorts)
-                    fw_rules.append((f"fw_{idx}", nets, norm_ports, shorts))
-            else:
-                if not NPM_GROUP_RE.fullmatch(target):
-                    raise SystemExit(
-                        f"无效的 NPM 组名 '{target}'（仅支持字母、数字、下划线、横杠）"
-                    )
-                target_key = target.lower()
-                if target_key in RESERVED_NPM_NAMES:
-                    raise SystemExit(
-                        f"NPM 组名 '{target}' 为内置保留名称（china/cn/allow/省简码/6位代码），禁止覆盖！"
-                    )
-                if target_key in used_npm_groups:
-                    raise SystemExit(
-                        f"NPM 组名冲突：'{target}' 被重复配置（不区分大小写）！"
-                    )
-                used_npm_groups[target_key] = line
-                if npm_enabled:
-                    nets = load_and_collapse(src, shorts)
-                    npm_rules.append((target, nets, shorts))
+        for target, shorts in parsed_npm_entries:
+            if npm_enabled:
+                nets = load_and_collapse(src, shorts)
+                npm_rules.append((target, nets, shorts))
 
         # Generate NPM .conf files
         if npm_enabled:
@@ -741,10 +1227,14 @@ def main():
             record_npm("cn", load_and_collapse(src, ["cn"]), "[中国含港澳台]")
             if npm_all_provinces:
                 for code, name, short in PROVINCES:
-                    if (src / f"{code}.txt").exists():
-                        record_npm(
-                            short, load_and_collapse(src, [short]), f"[{name}]"
+                    prov_file = src / f"{code}.txt"
+                    if not prov_file.exists():
+                        raise SystemExit(
+                            f"NPM_ALL_PROVINCES=yes 模式下缺少省份名单文件：{prov_file}（{name}/{short}），中止生成以防止误删已有规则"
                         )
+                    record_npm(
+                        short, load_and_collapse(src, [short]), f"[{name}]"
+                    )
             for conf_name, nets, shorts in npm_rules:
                 label = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
                 record_npm(conf_name, nets, f"[组合: {label}]")
@@ -762,7 +1252,7 @@ def main():
                 all_fw_ports,
             )
 
-        # SSH lockout risk analysis
+        # SSH lockout risk analysis & policy hash
         (
             ssh_port_covered,
             ssh_risk,
@@ -776,6 +1266,19 @@ def main():
             local_allow,
             ipv6_drop,
         )
+        if ssh_port_covered:
+            detected_ssh_ports = get_detected_ssh_ports(ssh_server_port)
+            ssh_policy_hash = compute_ssh_policy_hash(
+                fw_enabled,
+                fw_rules,
+                detected_ssh_ports,
+                extra_v4,
+                local_allow,
+                ipv6_drop,
+            )
+    elif validate_rules_syntax:
+        parse_extra_allow(os.environ.get("EXTRA_ALLOW", ""))
+        parse_rules_entries(os.environ.get("RULES_STR", ""))
 
     # 2. Port Forwarding (always runs when ENABLE_PF == "yes")
     cached_dns_map = load_json_dict(pf_dns_cache_file)
@@ -812,7 +1315,7 @@ def main():
             json.dump(pf_dns_map, f, ensure_ascii=False, indent=2, sort_keys=True)
             f.write("\n")
 
-    # 3. Metadata JSON
+    # 3. Metadata JSON & optional TSV
     meta = {
         "fw_rule_count": len(fw_rules),
         "npm_rule_count": len(npm_rules),
@@ -826,12 +1329,15 @@ def main():
         "ssh_client_ip": ssh_client_ip,
         "ssh_server_port": ssh_server_port,
         "ssh_client_unknown": bool(ssh_port_covered and not ssh_client_ip),
+        "ssh_policy_hash": ssh_policy_hash,
     }
     if out_meta_str:
         out_meta_path = Path(out_meta_str)
         out_meta_path.parent.mkdir(parents=True, exist_ok=True)
         with open(out_meta_path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(meta, f, ensure_ascii=False)
+    if out_meta_tsv_str:
+        write_meta_tsv(Path(out_meta_tsv_str), meta)
 
     if pf_only:
         if pf_dns_changed:
@@ -843,6 +1349,23 @@ def main():
             f"[OK] 解析完成：防火墙规则 {len(fw_rules)} 条，端口转发规则 {len(pf_rules)} 条，"
             f"NPM 自定义组合 {len(npm_rules)} 个，生成 NPM 文件 {len(npm_generated)} 个"
         )
+
+
+def main():
+    mode = (
+        os.environ.get("SETIP_ENGINE_MODE", "generate").strip().lower()
+        or "generate"
+    )
+    if mode == "generate":
+        run_generate_mode()
+    elif mode == "test_ip":
+        run_test_ip_mode()
+    elif mode == "lookup_ip_province":
+        run_lookup_ip_province_mode()
+    elif mode == "probe_dns":
+        run_probe_dns_mode()
+    else:
+        raise SystemExit(f"未知的 SETIP_ENGINE_MODE: {mode}")
 
 
 if __name__ == "__main__":
