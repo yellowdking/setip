@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
+import re
 import stat
 import sys
 from pathlib import Path
 
 EMBED_MARKER = "# @@EMBED_ENGINE_PY@@"
+EXPECTED_PROVINCE_COUNT = 34
 
 
 def read_lf(path: Path) -> str:
@@ -29,6 +32,129 @@ def strip_shebang(text: str) -> str:
         while lines and lines[0] == "\n":
             lines = lines[1:]
     return "".join(lines)
+
+
+def parse_header_provinces(header_text: str) -> list[tuple[str, str, str]]:
+    """Parse PROVINCE_LIST from src/header.sh into [(code, name, short), ...]."""
+    match = re.search(
+        r"(?m)^[ \t]*PROVINCE_LIST=\(\s*\n(.*?)\n[ \t]*\)",
+        header_text,
+        re.DOTALL,
+    )
+    if not match:
+        raise ValueError("PROVINCE_LIST array not found in src/header.sh")
+
+    provinces: list[tuple[str, str, str]] = []
+    for raw_line in match.group(1).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        item_match = re.fullmatch(r'["\']([^"\']+)["\']', line)
+        if not item_match:
+            raise ValueError(
+                f"Malformed PROVINCE_LIST entry in src/header.sh: {line!r}"
+            )
+        parts = item_match.group(1).split("|")
+        if len(parts) != 4:
+            raise ValueError(
+                f"Invalid PROVINCE_LIST entry in src/header.sh "
+                f"(expected 4 '|'-separated fields): {item_match.group(1)!r}"
+            )
+        num, code, name, short = parts
+        expected_num = str(len(provinces) + 1)
+        if num != expected_num:
+            raise ValueError(
+                f"PROVINCE_LIST sequence mismatch in src/header.sh at entry {expected_num}: "
+                f"got index {num!r} for {item_match.group(1)!r}"
+            )
+        provinces.append((code, name, short))
+
+    return provinces
+
+
+def parse_engine_provinces(engine_text: str) -> list[tuple[str, str, str]]:
+    """Parse PROVINCES from src/engine.py into [(code, name, short), ...]."""
+    try:
+        tree = ast.parse(engine_text, filename="src/engine.py")
+    except SyntaxError as exc:
+        raise ValueError(f"Failed to parse src/engine.py: {exc}") from exc
+
+    value_node = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "PROVINCES":
+                    value_node = node.value
+                    break
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "PROVINCES":
+                value_node = node.value
+        if value_node is not None:
+            break
+
+    if value_node is None:
+        raise ValueError("PROVINCES constant not found in src/engine.py")
+
+    try:
+        raw_value = ast.literal_eval(value_node)
+    except (ValueError, SyntaxError) as exc:
+        raise ValueError(
+            f"PROVINCES in src/engine.py is not a literal list/tuple: {exc}"
+        ) from exc
+
+    if not isinstance(raw_value, (list, tuple)):
+        raise ValueError("PROVINCES in src/engine.py must be a list or tuple")
+
+    provinces: list[tuple[str, str, str]] = []
+    for idx, item in enumerate(raw_value, start=1):
+        if (
+            not isinstance(item, (tuple, list))
+            or len(item) != 3
+            or not all(isinstance(field, str) for field in item)
+        ):
+            raise ValueError(
+                f"Invalid PROVINCES entry #{idx} in src/engine.py "
+                f"(expected 3-tuple of str): {item!r}"
+            )
+        provinces.append((item[0], item[1], item[2]))
+
+    return provinces
+
+
+def verify_province_consistency(header_text: str, engine_text: str) -> None:
+    """Assert that src/header.sh PROVINCE_LIST and src/engine.py PROVINCES match exactly."""
+    header_provinces = parse_header_provinces(header_text)
+    engine_provinces = parse_engine_provinces(engine_text)
+
+    if len(header_provinces) != EXPECTED_PROVINCE_COUNT:
+        raise ValueError(
+            f"src/header.sh PROVINCE_LIST has {len(header_provinces)} entries "
+            f"(expected {EXPECTED_PROVINCE_COUNT})"
+        )
+    if len(engine_provinces) != EXPECTED_PROVINCE_COUNT:
+        raise ValueError(
+            f"src/engine.py PROVINCES has {len(engine_provinces)} entries "
+            f"(expected {EXPECTED_PROVINCE_COUNT})"
+        )
+    if header_provinces != engine_provinces:
+        diffs: list[str] = []
+        for idx, (h_item, e_item) in enumerate(
+            zip(header_provinces, engine_provinces), start=1
+        ):
+            if h_item != e_item:
+                diffs.append(
+                    f"#{idx}: header.sh={h_item!r} != engine.py={e_item!r}"
+                )
+        raise ValueError(
+            "Province table mismatch between src/header.sh and src/engine.py: "
+            + "; ".join(diffs)
+        )
+    for field_idx, field_name in enumerate(("code", "name", "short")):
+        values = [item[field_idx] for item in header_provinces]
+        if len(set(values)) != EXPECTED_PROVINCE_COUNT:
+            raise ValueError(
+                f"Duplicate province {field_name} detected in PROVINCE_LIST/PROVINCES"
+            )
 
 
 def embed_engine(fw_text: str, engine_text: str) -> str:
@@ -58,15 +184,20 @@ def assemble(repo_root: Path) -> bytes:
     src_dir = repo_root / "src"
     header_text = read_lf(src_dir / "header.sh")
     fw_text = strip_shebang(read_lf(src_dir / "fw_forward.sh"))
-    npm_ui_text = strip_shebang(read_lf(src_dir / "npm_ui.sh"))
+    npm_text = strip_shebang(read_lf(src_dir / "npm.sh"))
+    ui_text = strip_shebang(read_lf(src_dir / "ui.sh"))
+    cli_text = strip_shebang(read_lf(src_dir / "cli.sh"))
     engine_text = read_lf(src_dir / "engine.py")
 
+    verify_province_consistency(header_text, engine_text)
     fw_embedded = embed_engine(fw_text, engine_text)
 
     parts = [
         header_text.rstrip("\n"),
         fw_embedded.rstrip("\n"),
-        npm_ui_text.rstrip("\n"),
+        npm_text.rstrip("\n"),
+        ui_text.rstrip("\n"),
+        cli_text.rstrip("\n"),
     ]
     assembled = "\n\n".join(parts) + "\n"
     if "\r" in assembled:

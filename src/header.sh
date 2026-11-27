@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="1.2.0"
+SETIP_VERSION="1.3.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 
@@ -32,6 +32,11 @@ PF_NFT="${SETIP_DIR}/pf-rules.nft"
 PF_DNS_STATE="${SETIP_DIR}/pf-dns.json"
 LOG_FILE="${SETIP_DIR}/update.log"
 PF_LOG_FILE="${SETIP_DIR}/pf-dns.log"
+APPLIED_STATE_FILE="${SETIP_DIR}/.applied_state"
+FW_UNCONFIRMED_FILE="${SETIP_DIR}/.fw_unconfirmed"
+FW_LAST_GOOD_FILE="${SETIP_DIR}/.fw_last_good.json"
+LOCK_FILE="${SETIP_DIR}/.setip.lock"
+IP_CACHE_TTL="${SETIP_IP_CACHE_TTL:-604800}"
 
 NFT_TABLE="setip_geoip"
 PF_NFT_TABLE="setip_forward"
@@ -44,7 +49,8 @@ PF_CRON_TAG="# setip-pf-dns-refresh"
 
 # 运行时配置默认值（加载 geoip.conf 前初始化，避免 set -u 与 ShellCheck 告警）
 PROXY=""
-BASE_URL="${SETIP_BASE_URL:-https://metowolf.github.io/iplist/data}"
+BASE_URL="https://metowolf.github.io/iplist/data"
+RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
 ENABLE_NPM="no"
 NPM_RUNTIME="auto"
 NPM_CONTAINER="npm"
@@ -66,6 +72,19 @@ PF_RULES=()
 CONFIG_DIRTY=0
 SELF_UPDATE_CHANGED=0
 SELF_UPDATE_NEW_VER=""
+LAST_NOTICE=""
+LAST_NOTICE_LEVEL=""
+CACHED_SSH_PORTS=""
+CACHED_LEGACY_CHECKED=0
+CACHED_LEGACY_OUT=""
+PROXY_HOST_DIR_FOUND=1
+
+# 已生效模块状态缓存（由 read_applied_state 加载）
+APPLIED_FW_HASH=""
+APPLIED_PF_HASH=""
+APPLIED_NPM_HASH=""
+APPLIED_SSH_POLICY_HASH=""
+APPLIED_AT=""
 
 # NPM 检测结果变量
 DETECTED_NPM_FOUND="no"
@@ -310,8 +329,19 @@ format_regions_display() {
     printf '%s' "$out"
 }
 
-# 显示美观的多列中文 34 省菜单
+# 显示美观的多列中文 34 省菜单（支持 compact 紧凑提示与 full 完整列表）
 print_province_table() {
+    local mode="${1:-full}"
+    if [ "$mode" = "compact" ]; then
+        printf '\n%s=== 地区快捷提示（支持序号 1-34 / 简码 / 中文省名 / 6位代码，逗号或空格分隔）===%s\n' "$C_CYAN" "$C_RESET"
+        printf '  常用: %schina%s(中国大陆)  %scn%s(含港澳台)  %sbj%s(北京)  %ssh%s(上海)  %sgd%s(广东)  %szj%s(浙江)  %sjs%s(江苏)\n' \
+            "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+        printf '        %ssc%s(四川)  %shb%s(湖北)  %sgx%s(广西)  %sfj%s(福建)  %ssd%s(山东)  %shk%s(香港)  %stw%s(台湾)\n' \
+            "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+        printf '  示例: gx  |  20,17,19  |  广西,湖北,广东  |  450000  |  china\n'
+        printf '  %s提示: 输入 ? 展开全部 34 省列表，输入 q 取消%s\n\n' "$C_DIM" "$C_RESET"
+        return 0
+    fi
     printf '\n%s=== 中国 34 省级地区列表（可混用序号 / 简码 / 中文名 / 6位代码，逗号或空格分隔）===%s\n' "$C_CYAN" "$C_RESET"
     local rows=9 r c idx item num name short cell pad
     for ((r = 0; r < rows; r++)); do
@@ -480,9 +510,7 @@ load_config() {
         save_config || return 1
     fi
 
-    if [ -n "${SETIP_BASE_URL:-}" ]; then
-        BASE_URL="$SETIP_BASE_URL"
-    fi
+    RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
 }
 
 load_config_readonly() {
@@ -495,9 +523,124 @@ load_config_readonly() {
         log_warn "配置文件 ${CONF_FILE} 不可读（可能需要 root 权限），当前展示默认配置"
     fi
 
-    if [ -n "${SETIP_BASE_URL:-}" ]; then
-        BASE_URL="$SETIP_BASE_URL"
+    RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
+}
+
+# ==================== 公共输入、提示与会话状态辅助 ====================
+trim_str() {
+    local v="${1:-}"
+    v="${v//$'\r'/}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "$v"
+}
+
+set_last_notice() {
+    local level="${1:-info}"
+    local msg="${2:-}"
+    if [ -z "$msg" ]; then
+        LAST_NOTICE_LEVEL=""
+        LAST_NOTICE=""
+        return 0
     fi
+    case "$level" in
+        ok|warn|err|info) ;;
+        *) level="info" ;;
+    esac
+    LAST_NOTICE_LEVEL="$level"
+    LAST_NOTICE="$msg"
+}
+
+invalidate_session_caches() {
+    CACHED_SSH_PORTS=""
+    CACHED_LEGACY_CHECKED=0
+    CACHED_LEGACY_OUT=""
+}
+
+# 读取一行并做 trim_str；EOF 返回 2，allow_cancel=1 且输入 q/Q 返回 1，否则写入 $var_name 返回 0
+prompt_read() {
+    local _pr_var="$1"
+    local _pr_prompt="${2:-}"
+    local _pr_default="${3:-}"
+    local _pr_allow_cancel="${4:-1}"
+    [[ "$_pr_var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    if [ -n "$_pr_prompt" ]; then
+        printf '%s' "$_pr_prompt"
+    fi
+    local _pr_raw=""
+    if ! IFS= read -r _pr_raw; then
+        [ -n "$_pr_raw" ] || return 2
+    fi
+    local _pr_val
+    _pr_val="$(trim_str "$_pr_raw")"
+    if [ "$_pr_allow_cancel" = "1" ]; then
+        case "${_pr_val,,}" in
+            q) return 1 ;;
+        esac
+    fi
+    if [ -z "$_pr_val" ]; then
+        _pr_val="$_pr_default"
+    fi
+    printf -v "$_pr_var" '%s' "$_pr_val"
+    return 0
+}
+
+# 二次确认读取并做 trim_str；default_yn=y 仅 n/no 返回 1，其余非 EOF 返回 0；default_yn=n 仅 y/yes 返回 0；EOF 返回 1
+prompt_confirm() {
+    local _pc_prompt="${1:-}"
+    local _pc_def="${2:-n}"
+    if [ -n "$_pc_prompt" ]; then
+        printf '%s' "$_pc_prompt"
+    fi
+    local _pc_raw=""
+    if ! IFS= read -r _pc_raw; then
+        [ -n "$_pc_raw" ] || return 1
+    fi
+    local _pc_ans
+    _pc_ans="$(trim_str "$_pc_raw")"
+    _pc_ans="${_pc_ans,,}"
+    if [ "${_pc_def,,}" = "y" ] || [ "${_pc_def,,}" = "yes" ]; then
+        case "$_pc_ans" in
+            n|no) return 1 ;;
+            *) return 0 ;;
+        esac
+    else
+        case "$_pc_ans" in
+            y|yes) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
+# 校验 1..max 序号输入；支持 q 取消（返回 1）、EOF 返回 2，合法时输出十进制编号到 $var_name 返回 0
+prompt_select_index() {
+    local _psi_var="$1"
+    local _psi_prompt="${2:-}"
+    local _psi_max="${3:-0}"
+    [[ "$_psi_var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$_psi_max" =~ ^[1-9][0-9]*$ ]] || return 1
+
+    local _psi_raw="" _psi_rc=0 _psi_num=0 _psi_clean=""
+    while true; do
+        _psi_rc=0
+        prompt_read _psi_raw "$_psi_prompt" "" 1 || _psi_rc=$?
+        if [ "$_psi_rc" -eq 2 ]; then
+            return 2
+        elif [ "$_psi_rc" -eq 1 ]; then
+            return 1
+        fi
+        if [[ "$_psi_raw" =~ ^0*([1-9][0-9]*)$ ]]; then
+            _psi_clean="${BASH_REMATCH[1]}"
+            if [ "${#_psi_clean}" -le 9 ]; then
+                _psi_num=$((10#$_psi_clean))
+                if [ "$_psi_num" -ge 1 ] && [ "$_psi_num" -le "$_psi_max" ]; then
+                    printf -v "$_psi_var" '%d' "$_psi_num"
+                    return 0
+                fi
+            fi
+        fi
+        log_err "编号无效，请输入 1-${_psi_max} 之间的数字（输入 q 取消）"
+    done
 }
 
 # ==================== 规则分类、端口与地址校验辅助 ====================
@@ -582,6 +725,19 @@ validate_safe_path() {
     return 0
 }
 
+validate_include_prefix() {
+    local p="${1:-}"
+    [ -n "$p" ] || return 1
+    [[ "$p" == /* ]] || return 1
+    [ "$p" != "/" ] || return 1
+    case "$p" in
+        *[[:space:]]*|*$'\r'*|*$'\n'*|*'"'*|*"'"*|*";"*|*..*)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 is_valid_port() {
     local p="$1"
     [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ]
@@ -610,8 +766,11 @@ normalize_port_list() {
 }
 
 is_valid_npm_group_name() {
-    local name="$1"
+    local name="${1:-}"
     [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    if [[ "$name" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
     if is_port_target "$name"; then
         return 1
     fi
@@ -665,9 +824,12 @@ is_ipv4_addr() {
 }
 
 is_valid_pf_host() {
-    local host="$1"
+    local host="${1:-}"
     [ -n "$host" ] || return 1
     if is_ipv4_addr "$host"; then
+        if [ "$host" = "0.0.0.0" ] || [[ "$host" == 127.* ]]; then
+            return 1
+        fi
         return 0
     fi
     [ "${#host}" -le 253 ] || return 1
@@ -741,20 +903,47 @@ remove_port_from_fw_rules() {
     return 0
 }
 
-# 检查监听端口是否已在现有端口转发规则中存在（可选跳过索引 skip_idx）
-pf_port_exists() {
-    local check_port="$1"
-    local skip_idx="${2:--1}"
-    local i r lport
+# 按监听端口与协议检查端口转发规则冲突（可选跳过索引 skip_idx）
+# tcp 与 tcp/both 冲突；udp 与 udp/both 冲突；both 与任意同端口规则冲突
+pf_port_proto_exists() {
+    local check_port="${1:-}"
+    local check_proto="${2:-both}"
+    local skip_idx="${3:--1}"
+    check_proto="${check_proto,,}"
+    local i r lport proto
     for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
         [ "$i" -eq "$skip_idx" ] && continue
         r="${PF_RULES[$i]}"
-        IFS='|' read -r lport _ <<< "$r"
-        if [ "$lport" = "$check_port" ]; then
-            return 0
+        [ -z "$r" ] && continue
+        IFS='|' read -r lport _ _ proto _ <<< "$r"
+        lport="$(trim_str "$lport")"
+        proto="$(trim_str "${proto:-both}")"
+        proto="${proto,,}"
+        if [ "$lport" != "$check_port" ]; then
+            continue
         fi
+        case "$check_proto" in
+            tcp)
+                if [ "$proto" = "tcp" ] || [ "$proto" = "both" ]; then
+                    return 0
+                fi
+                ;;
+            udp)
+                if [ "$proto" = "udp" ] || [ "$proto" = "both" ]; then
+                    return 0
+                fi
+                ;;
+            both|*)
+                return 0
+                ;;
+        esac
     done
     return 1
+}
+
+# 检查监听端口是否已在现有端口转发规则中存在（可选跳过索引 skip_idx，兼容保留）
+pf_port_exists() {
+    pf_port_proto_exists "${1:-}" "both" "${2:--1}"
 }
 
 # 检测 SSH 客户端环境变量（当 sudo/su 清除 SSH_CONNECTION/SSH_CLIENT 时从祖先进程只读回溯）
@@ -978,4 +1167,267 @@ detect_ssh_ports() {
     fi
 
     printf '%s\n' "${ports[*]}"
+}
+
+# 会话级缓存 SSH 端口检测结果（可通过 invalidate_session_caches 清空）
+detect_ssh_ports_cached() {
+    if [ -z "${CACHED_SSH_PORTS:-}" ]; then
+        CACHED_SSH_PORTS="$(detect_ssh_ports 2>/dev/null || printf '22')"
+        [ -n "$CACHED_SSH_PORTS" ] || CACHED_SSH_PORTS="22"
+    fi
+    printf '%s\n' "$CACHED_SSH_PORTS"
+}
+
+# ==================== 模块配置指纹与跨会话生效状态 ====================
+_hash_stdin_sha256() {
+    local out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out="$(sha256sum)" || return 1
+        printf '%s\n' "${out%% *}"
+    elif command -v shasum >/dev/null 2>&1; then
+        out="$(shasum -a 256)" || return 1
+        printf '%s\n' "${out%% *}"
+    else
+        python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+    fi
+}
+
+_header_nft_table_exists() {
+    local fam="$1"
+    local tbl="$2"
+    if declare -F _nft_table_exists >/dev/null 2>&1; then
+        _nft_table_exists "$fam" "$tbl"
+        return $?
+    fi
+    command -v nft >/dev/null 2>&1 || return 1
+    nft list tables 2>/dev/null | grep -qx "table ${fam} ${tbl}"
+}
+
+_has_fw_port_rules() {
+    local r target
+    for r in ${RULES[@]+"${RULES[@]}"}; do
+        [ -z "$r" ] && continue
+        IFS='|' read -r _ target <<< "$r"
+        if is_port_target "$target"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+_has_pf_rules() {
+    local r trimmed
+    for r in ${PF_RULES[@]+"${PF_RULES[@]}"}; do
+        trimmed="$(trim_str "$r")"
+        [ -n "$trimmed" ] && return 0
+    done
+    return 1
+}
+
+compute_module_hash() {
+    local mod="${1:-}"
+    local payload="" r codes target norm_extra
+    norm_extra="$(normalize_list_input "${EXTRA_ALLOW:-}")"
+    case "$mod" in
+        fw)
+            payload="$(
+                printf 'v1|fw\n'
+                printf 'ENABLE_FW=%s\n' "${ENABLE_FW:-}"
+                printf 'LOCAL_ALLOW=%s\n' "${LOCAL_ALLOW:-}"
+                printf 'IPV6_MODE=%s\n' "${IPV6_MODE:-}"
+                printf 'EXTRA_ALLOW=%s\n' "$norm_extra"
+                for r in ${RULES[@]+"${RULES[@]}"}; do
+                    [ -z "$r" ] && continue
+                    IFS='|' read -r codes target <<< "$r"
+                    if is_port_target "$target"; then
+                        printf 'RULE=%s|%s\n' "$(trim_str "$codes")" "$(normalize_list_input "$target")"
+                    fi
+                done
+            )"
+            ;;
+        pf)
+            payload="$(
+                printf 'v1|pf\n'
+                printf 'ENABLE_PF=%s\n' "${ENABLE_PF:-}"
+                for r in ${PF_RULES[@]+"${PF_RULES[@]}"}; do
+                    [ -z "$r" ] && continue
+                    printf 'PF=%s\n' "$(trim_str "$r")"
+                done
+            )"
+            ;;
+        npm)
+            payload="$(
+                printf 'v1|npm\n'
+                printf 'ENABLE_NPM=%s\n' "${ENABLE_NPM:-}"
+                printf 'NPM_RUNTIME=%s\n' "${NPM_RUNTIME:-}"
+                printf 'NPM_CONTAINER=%s\n' "${NPM_CONTAINER:-}"
+                printf 'NPM_OUT_DIR=%s\n' "$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
+                printf 'NPM_INCLUDE_PREFIX=%s\n' "$(strip_trailing_slash "${NPM_INCLUDE_PREFIX:-}")"
+                printf 'NPM_ALL_PROVINCES=%s\n' "${NPM_ALL_PROVINCES:-}"
+                printf 'EXTRA_ALLOW=%s\n' "$norm_extra"
+                for r in ${RULES[@]+"${RULES[@]}"}; do
+                    [ -z "$r" ] && continue
+                    IFS='|' read -r codes target <<< "$r"
+                    if ! is_port_target "$target"; then
+                        printf 'NPM=%s|%s\n' "$(trim_str "$codes")" "$(trim_str "$target")"
+                    fi
+                done
+            )"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$payload" | _hash_stdin_sha256
+}
+
+read_applied_state() {
+    APPLIED_FW_HASH=""
+    APPLIED_PF_HASH=""
+    APPLIED_NPM_HASH=""
+    APPLIED_SSH_POLICY_HASH=""
+    APPLIED_AT=""
+    if [ ! -f "$APPLIED_STATE_FILE" ] || [ ! -r "$APPLIED_STATE_FILE" ]; then
+        return 0
+    fi
+    local line key val
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            ""|\#*) continue ;;
+            *=*)
+                key="${line%%=*}"
+                val="${line#*=}"
+                key="$(trim_str "$key")"
+                val="$(trim_str "$val")"
+                if [[ "$val" == \"*\" ]] && [ "${#val}" -ge 2 ]; then
+                    val="${val#\"}"
+                    val="${val%\"}"
+                fi
+                case "$key" in
+                    APPLIED_FW_HASH) APPLIED_FW_HASH="$val" ;;
+                    APPLIED_PF_HASH) APPLIED_PF_HASH="$val" ;;
+                    APPLIED_NPM_HASH) APPLIED_NPM_HASH="$val" ;;
+                    APPLIED_SSH_POLICY_HASH) APPLIED_SSH_POLICY_HASH="$val" ;;
+                    APPLIED_AT) APPLIED_AT="$val" ;;
+                esac
+                ;;
+        esac
+    done < "$APPLIED_STATE_FILE"
+    return 0
+}
+
+write_applied_state_field() {
+    local key="${1:-}"
+    local val="${2:-}"
+    read_applied_state
+    case "$key" in
+        APPLIED_FW_HASH|fw) APPLIED_FW_HASH="$val" ;;
+        APPLIED_PF_HASH|pf) APPLIED_PF_HASH="$val" ;;
+        APPLIED_NPM_HASH|npm) APPLIED_NPM_HASH="$val" ;;
+        APPLIED_SSH_POLICY_HASH|ssh_policy_hash) APPLIED_SSH_POLICY_HASH="$val" ;;
+        APPLIED_AT|applied_at) APPLIED_AT="$val" ;;
+        *) return 1 ;;
+    esac
+    if [ "$key" != "APPLIED_AT" ] && [ "$key" != "applied_at" ]; then
+        APPLIED_AT="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+    fi
+
+    mkdir -p "$SETIP_DIR" || return 1
+    local tmp_state
+    tmp_state="$(mktemp "${APPLIED_STATE_FILE}.tmp.XXXXXX")" || return 1
+    if ! {
+        printf 'APPLIED_FW_HASH="%s"\n' "$(escape_conf_val "$APPLIED_FW_HASH")"
+        printf 'APPLIED_PF_HASH="%s"\n' "$(escape_conf_val "$APPLIED_PF_HASH")"
+        printf 'APPLIED_NPM_HASH="%s"\n' "$(escape_conf_val "$APPLIED_NPM_HASH")"
+        printf 'APPLIED_SSH_POLICY_HASH="%s"\n' "$(escape_conf_val "$APPLIED_SSH_POLICY_HASH")"
+        printf 'APPLIED_AT="%s"\n' "$(escape_conf_val "$APPLIED_AT")"
+    } > "$tmp_state"; then
+        rm -f -- "$tmp_state"
+        return 1
+    fi
+    if ! chmod 0600 "$tmp_state" || ! mv -f -- "$tmp_state" "$APPLIED_STATE_FILE"; then
+        rm -f -- "$tmp_state"
+        return 1
+    fi
+    return 0
+}
+
+# 对比当前模块配置与已生效状态，返回 0=有待应用改动，1=已同步
+module_is_dirty() {
+    local mod="${1:-}"
+    read_applied_state
+    local cur_hash=""
+    case "$mod" in
+        fw)
+            local table_loaded=0 has_rules=0
+            if _header_nft_table_exists inet "$NFT_TABLE"; then
+                table_loaded=1
+            fi
+            if _has_fw_port_rules; then
+                has_rules=1
+            fi
+            if [ "$ENABLE_FW" != "yes" ] || [ "$has_rules" -eq 0 ]; then
+                [ "$table_loaded" -eq 1 ] && return 0
+                return 1
+            fi
+            [ "$table_loaded" -eq 0 ] && return 0
+            cur_hash="$(compute_module_hash fw)" || return 0
+            if [ -n "$APPLIED_FW_HASH" ] && [ "$cur_hash" = "$APPLIED_FW_HASH" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+        pf)
+            local table_loaded=0 has_rules=0
+            if _header_nft_table_exists ip "$PF_NFT_TABLE"; then
+                table_loaded=1
+            fi
+            if _has_pf_rules; then
+                has_rules=1
+            fi
+            if [ "$ENABLE_PF" != "yes" ] || [ "$has_rules" -eq 0 ]; then
+                [ "$table_loaded" -eq 1 ] && return 0
+                return 1
+            fi
+            [ "$table_loaded" -eq 0 ] && return 0
+            cur_hash="$(compute_module_hash pf)" || return 0
+            if [ -n "$APPLIED_PF_HASH" ] && [ "$cur_hash" = "$APPLIED_PF_HASH" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+        npm)
+            if [ "$ENABLE_NPM" != "yes" ]; then
+                return 1
+            fi
+            local out_dir
+            out_dir="$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
+            if [ -z "$out_dir" ] || [ ! -f "${out_dir}/china.conf" ]; then
+                return 0
+            fi
+            cur_hash="$(compute_module_hash npm)" || return 0
+            if [ -n "$APPLIED_NPM_HASH" ] && [ "$cur_hash" = "$APPLIED_NPM_HASH" ]; then
+                return 1
+            fi
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+get_dirty_modules() {
+    local -a dirty=()
+    if module_is_dirty fw; then
+        dirty+=("FW")
+    fi
+    if module_is_dirty pf; then
+        dirty+=("PF")
+    fi
+    if module_is_dirty npm; then
+        dirty+=("NPM")
+    fi
+    printf '%s' "${dirty[*]:-}"
 }
