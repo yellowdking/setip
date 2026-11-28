@@ -34,12 +34,25 @@ detect_npm() {
                     continue
                     ;;
             esac
+            case "$lower_name" in
+                *[-_]db|[-_]db[-_]*|*[-_]db[-_]*|*[-_]redis*|*[-_]mysql*|*[-_]mariadb*|*[-_]postgres*)
+                    if [[ "$lower_img" != *nginx-proxy-manager* ]] && [[ "$lower_img" != *npmplus* ]]; then
+                        continue
+                    fi
+                    ;;
+            esac
 
             local img_match=0 name_match=0
             if [[ "$lower_img" == *nginx-proxy-manager* ]] || [[ "$lower_img" == *npmplus* ]]; then
                 img_match=1
             fi
-            if [[ "$lower_name" == "npm" ]] || [[ "$lower_name" == *nginx-proxy-manager* ]] || [[ "$lower_name" == *npmplus* ]] || [[ "$lower_name" == npm[-_]* ]] || [[ "$lower_name" == *[-_]npm ]]; then
+            if [[ "$lower_name" == "npm" ]] \
+                || [[ "$lower_name" == *nginx-proxy-manager* ]] \
+                || [[ "$lower_name" == *nginxproxymanager* ]] \
+                || [[ "$lower_name" == *npmplus* ]] \
+                || [[ "$lower_name" == npm[-_]* ]] \
+                || [[ "$lower_name" == *[-_]npm ]] \
+                || [[ "$lower_name" == *[-_]npm[-_]* ]]; then
                 name_match=1
             fi
             if [ "$img_match" -eq 0 ] && [ "$name_match" -eq 0 ]; then
@@ -78,22 +91,24 @@ detect_npm() {
             done <<< "$mounts_out"
 
             local cand_data="" cand_out="" cand_mtype="" cand_has_mount=0
-            if [ -n "$geoip_src" ] && [ -d "$geoip_src" ]; then
+            if [ -n "$geoip_src" ]; then
                 cand_out="$geoip_src"
-                cand_data="$(dirname "$geoip_src")"
+                if [ -n "$data_src" ]; then
+                    cand_data="$data_src"
+                else
+                    cand_data="$(dirname "$geoip_src")"
+                fi
                 cand_mtype="$geoip_type"
-                cand_has_mount=1
-                score=$((score + 40))
+                if [ -d "$geoip_src" ] || [ -d "$(dirname "$geoip_src")" ]; then
+                    cand_has_mount=1
+                    score=$((score + 40))
+                fi
             elif [ -n "$data_src" ] && [ -d "$data_src" ]; then
                 cand_data="$data_src"
                 cand_out="${data_src}/geoip"
                 cand_mtype="$data_type"
                 cand_has_mount=1
                 score=$((score + 30))
-            elif [ -n "$geoip_src" ]; then
-                cand_out="$geoip_src"
-                cand_data="$(dirname "$geoip_src")"
-                cand_mtype="$geoip_type"
             elif [ -n "$data_src" ]; then
                 cand_data="$data_src"
                 cand_out="${data_src}/geoip"
@@ -193,22 +208,91 @@ print_npm_detection() {
     fi
 }
 
+# 判断目标 .conf 文件是否为 setip 管理的 GeoIP ACL 规则文件（防误删/误覆盖用户自建站点 .conf）
+_is_managed_geoip_conf() {
+    local f="${1:-}"
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+        return 1
+    fi
+    local first_line=""
+    IFS= read -r first_line < "$f" || [ -n "$first_line" ] || true
+    first_line="${first_line%$'\r'}"
+    first_line="${first_line#$'\xef\xbb\xbf'}"
+    if [[ "$first_line" == "# GeoIP:"* ]]; then
+        return 0
+    fi
+    local base=""
+    base="$(basename "$f")"
+    if [[ "$base" =~ ^([0-9]{6}|allow)\.conf$ ]]; then
+        if awk '
+            {
+                line = $0
+                sub(/\r$/, "", line)
+                sub(/^[ \t]+/, "", line)
+                if (line == "" || substr(line, 1, 1) == "#") next
+                if (line ~ /^(allow|deny)[ \t]+[^;{}]+[ \t]*;[ \t]*(#.*)?$/) next
+                exit 1
+            }
+        ' "$f" 2>/dev/null; then
+            return 0
+        fi
+        return 1
+    fi
+    # 兼容仅含注释 + allow ...; + deny ...;（至少含一条 ACL 指令且不含 server/location 等站点配置）的纯 ACL 片段
+    awk '
+        BEGIN { has_acl = 0 }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/^[ \t]+/, "", line)
+            if (line == "" || substr(line, 1, 1) == "#") next
+            if (line ~ /^(allow|deny)[ \t]+[^;{}]+[ \t]*;[ \t]*(#.*)?$/) {
+                has_acl = 1
+                next
+            }
+            exit 1
+        }
+        END { exit(has_acl ? 0 : 1) }
+    ' "$f" 2>/dev/null
+}
+
+_persist_failed_npm_backup() {
+    local backup_dir="$1"
+    local persist_dir="${SETIP_DIR%/}/npm-rollback-backup.$$"
+    if [ -d "$backup_dir" ] && mkdir -p "$(dirname "$persist_dir")" 2>/dev/null; then
+        rm -rf -- "$persist_dir" 2>/dev/null || true
+        if cp -a "$backup_dir" "$persist_dir" 2>/dev/null; then
+            printf '%s' "$persist_dir"
+            return 0
+        fi
+    fi
+    printf '%s' "$backup_dir"
+    return 1
+}
+
 _restore_npm_backup() {
     local target_out_dir="$1"
     local backup_dir="$2"
-    if ! validate_safe_path "$target_out_dir"; then
+    if ! validate_npm_out_dir "$target_out_dir"; then
         return 1
     fi
     local ng_was_set=0
     shopt -q nullglob && ng_was_set=1
     shopt -s nullglob
-    local -a cur_files=("$target_out_dir"/*.conf)
+    local -a all_cur_files=("$target_out_dir"/*.conf)
     local -a bak_files=("$backup_dir"/*.conf)
     if [ "$ng_was_set" -eq 0 ]; then
         shopt -u nullglob
     fi
-    if [ "${#cur_files[@]}" -gt 0 ]; then
-        rm -f -- "${cur_files[@]}" || true
+    local -a managed_cur_files=()
+    local cf
+    for cf in ${all_cur_files[@]+"${all_cur_files[@]}"}; do
+        if _is_managed_geoip_conf "$cf"; then
+            managed_cur_files+=("$cf")
+        fi
+    done
+    if [ "${#managed_cur_files[@]}" -gt 0 ]; then
+        rm -f -- "${managed_cur_files[@]}" || true
     fi
     if [ "${#bak_files[@]}" -gt 0 ]; then
         cp -a "${bak_files[@]}" "$target_out_dir/" || return 1
@@ -223,11 +307,11 @@ deploy_npm_confs() {
     # 先确定 NPM 运行方式与目标目录（NPM_RUNTIME=auto 时仅存局部变量，待校验与部署全部成功后再回写持久化）
     local runtime="$NPM_RUNTIME"
     local container="$NPM_CONTAINER"
-    local target_out_dir
+    local target_out_dir=""
     target_out_dir="$(strip_trailing_slash "$NPM_OUT_DIR")"
-    local eff_include_prefix
+    local eff_include_prefix=""
     eff_include_prefix="$(strip_trailing_slash "$NPM_INCLUDE_PREFIX")"
-    local auto_detected_dir_changed=0
+    local auto_detected_cfg_changed=0
     local detected_new_out_dir=""
     local detected_new_include_prefix=""
 
@@ -240,48 +324,73 @@ deploy_npm_confs() {
             elif [ "$runtime" = "native" ]; then
                 container=""
             fi
-            if [ "$target_out_dir" = "/opt/npm/data/geoip" ] && [ -n "$DETECTED_NPM_OUT_DIR" ]; then
-                local clean_detected_out
-                clean_detected_out="$(strip_trailing_slash "$DETECTED_NPM_OUT_DIR")"
-                if [ -n "$clean_detected_out" ] && [ "$clean_detected_out" != "$target_out_dir" ]; then
-                    target_out_dir="$clean_detected_out"
-                    detected_new_out_dir="$target_out_dir"
-                    if [ -n "$DETECTED_NPM_INCLUDE_PREFIX" ]; then
-                        eff_include_prefix="$(strip_trailing_slash "$DETECTED_NPM_INCLUDE_PREFIX")"
-                        detected_new_include_prefix="$eff_include_prefix"
+            if [ "$target_out_dir" = "/opt/npm/data/geoip" ]; then
+                if [ -n "$DETECTED_NPM_OUT_DIR" ]; then
+                    local clean_detected_out=""
+                    clean_detected_out="$(strip_trailing_slash "$DETECTED_NPM_OUT_DIR")"
+                    if [ -n "$clean_detected_out" ] && [ "$clean_detected_out" != "$target_out_dir" ]; then
+                        target_out_dir="$clean_detected_out"
+                        detected_new_out_dir="$target_out_dir"
+                        auto_detected_cfg_changed=1
+                        log_info "NPM_RUNTIME=auto 自动检测到规则输出目录: ${target_out_dir}"
                     fi
-                    auto_detected_dir_changed=1
-                    log_info "NPM_RUNTIME=auto 自动检测到规则输出目录: ${target_out_dir}"
+                fi
+                if [ -n "$DETECTED_NPM_INCLUDE_PREFIX" ]; then
+                    local clean_detected_pre=""
+                    clean_detected_pre="$(strip_trailing_slash "$DETECTED_NPM_INCLUDE_PREFIX")"
+                    if [ -n "$clean_detected_pre" ] && [ "$clean_detected_pre" != "$eff_include_prefix" ]; then
+                        eff_include_prefix="$clean_detected_pre"
+                        detected_new_include_prefix="$eff_include_prefix"
+                        auto_detected_cfg_changed=1
+                    fi
                 fi
             fi
         fi
     fi
 
-    if ! validate_safe_path "$target_out_dir"; then
-        log_err "NPM_OUT_DIR 路径无效或不安全: '${target_out_dir}'，已中止部署以防误删文件"
+    if ! validate_npm_out_dir "$target_out_dir"; then
+        log_err "NPM_OUT_DIR 路径无效或属于受保护的站点配置目录: '${target_out_dir}'，已中止部署以防误删文件（请改用独立子目录如 /opt/npm/data/geoip 或 /etc/nginx/geoip）"
         return 1
     fi
 
     mkdir -p "$backup_dir" "$target_out_dir" || return 1
     chmod 0755 "$target_out_dir" 2>/dev/null || true
 
-    # 备份当前已有 .conf（调用其他函数前先恢复 nullglob 状态）
+    # 收集当前已有文件与待部署文件（调用其他函数前先恢复 nullglob 状态）
     local ng_was_set=0
     shopt -q nullglob && ng_was_set=1
     shopt -s nullglob
-    local -a existing_files=("$target_out_dir"/*.conf)
+    local -a raw_existing_files=("$target_out_dir"/*.conf)
     local -a new_files=("$gen_npm"/*.conf)
     if [ "$ng_was_set" -eq 0 ]; then
         shopt -u nullglob
     fi
 
+    # 预检：拒绝覆盖目标目录中已有的非 setip 管理的同名站点配置文件
+    local nf nf_base
+    for nf in ${new_files[@]+"${new_files[@]}"}; do
+        nf_base="$(basename "$nf")"
+        if [ -e "${target_out_dir}/${nf_base}" ] && ! _is_managed_geoip_conf "${target_out_dir}/${nf_base}"; then
+            log_err "目标目录中已存在非 setip 管理的同名配置文件: ${target_out_dir}/${nf_base}，已中止部署以保护现有站点配置"
+            return 1
+        fi
+    done
+
+    # 仅将受 setip 管理的 GeoIP ACL 文件纳入备份与陈旧清理范围，绝不触碰用户自建站点 .conf
+    local -a existing_files=()
+    local f base
+    for f in ${raw_existing_files[@]+"${raw_existing_files[@]}"}; do
+        if _is_managed_geoip_conf "$f"; then
+            existing_files+=("$f")
+        fi
+    done
+
     if [ "${#existing_files[@]}" -gt 0 ]; then
         cp -a "${existing_files[@]}" "$backup_dir/" || return 1
     fi
 
-    # 检查并清理陈旧/已删除的 .conf 文件（单次扫描全量引用映射表，循环内 O(1) 查表）
+    # 检查并清理陈旧/已删除的受管 .conf 文件（单次扫描全量引用映射表，循环内 O(1) 查表）
     local -a stale_files=()
-    local f base
     for f in ${existing_files[@]+"${existing_files[@]}"}; do
         base="$(basename "$f")"
         if [ ! -f "${gen_npm}/${base}" ]; then
@@ -291,7 +400,6 @@ deploy_npm_confs() {
 
     if [ "${#stale_files[@]}" -gt 0 ]; then
         local -A ref_map=()
-        local -A ref_seen=()
         local ref_tmp=""
         if ! ref_tmp="$(mktemp "${TMPDIR:-/tmp}/setip-npm-refs.XXXXXX")"; then
             log_err "创建站点引用扫描临时文件失败"
@@ -306,18 +414,18 @@ deploy_npm_confs() {
         NPM_OUT_DIR="$saved_npm_out_dir"
         NPM_RUNTIME="$saved_npm_runtime"
 
-        local ref_base ref_path ref_key
+        local ref_base ref_path
         while IFS=$'\t' read -r ref_base ref_path || [ -n "${ref_base:-}" ]; do
             [ -z "${ref_base:-}" ] && continue
             [ -z "${ref_path:-}" ] && continue
-            ref_key="${ref_base}"$'\t'"${ref_path}"
-            if [ -z "${ref_seen[$ref_key]:-}" ]; then
-                ref_seen[$ref_key]=1
-                if [ -n "${ref_map[$ref_base]:-}" ]; then
-                    ref_map[$ref_base]="${ref_map[$ref_base]}, ${ref_path}"
-                else
-                    ref_map[$ref_base]="$ref_path"
-                fi
+            [[ "$ref_base" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] || continue
+            if [ -n "${ref_map[$ref_base]:-}" ]; then
+                case ", ${ref_map[$ref_base]}, " in
+                    *", ${ref_path}, "*) ;;
+                    *) ref_map[$ref_base]="${ref_map[$ref_base]}, ${ref_path}" ;;
+                esac
+            else
+                ref_map[$ref_base]="$ref_path"
             fi
         done < "$ref_tmp"
         rm -f -- "$ref_tmp"
@@ -329,13 +437,14 @@ deploy_npm_confs() {
             done
             log_warn "未检测到 NPM/Nginx 站点配置目录，为防误删已保守保留旧规则文件: ${kept_stale_names[*]}（如需自动清理，请确保宿主机挂载完整 /data 目录或显式设置 SETIP_NPM_PROXY_HOST_DIR）"
         else
-            local stem refs
+            local stem refs saved_bak=""
             for f in "${stale_files[@]}"; do
                 base="$(basename "$f")"
+                [[ "$base" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] || continue
                 refs="${ref_map[$base]:-}"
                 if [ -n "$refs" ]; then
                     stem="${base%.conf}"
-                    if [ "$NPM_ALL_PROVINCES" != "yes" ] && [ -n "$stem" ] && [ "${stem,,}" != "china" ] && [ "${stem,,}" != "cn" ] && [ -n "${PROV_SHORT_TO_CODE[${stem,,}]:-}" ]; then
+                    if [ "$NPM_ALL_PROVINCES" != "yes" ] && [[ "${stem,,}" =~ ^[a-z]{2}$ ]] && [ -n "${PROV_SHORT_TO_CODE[${stem,,}]:-}" ]; then
                         log_warn "保留单省规则文件 ${base}：检测到站点配置仍在引用 (${refs})；注意：关闭 NPM_ALL_PROVINCES 后该文件将停止自动更新！如需保持自动更新，请在菜单 3 -> 7 重新开启全 34 省生成或将其添加为自定义组。"
                     else
                         log_warn "保留旧规则文件 ${base}：检测到 NPM 站点配置仍在引用 (${refs})！请先在 NPM 面板更新引用路径，避免 Nginx 报错。"
@@ -346,7 +455,8 @@ deploy_npm_confs() {
                         if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
                             log_warn "已回滚到之前的 NPM 规则文件，请检查目录权限"
                         else
-                            log_err "自动回滚 NPM 规则文件失败，备份仍保留于 ${backup_dir}"
+                            saved_bak="$(_persist_failed_npm_backup "$backup_dir" || true)"
+                            log_err "自动回滚 NPM 规则文件失败，备份已转存保留于 ${saved_bak:-$backup_dir}"
                         fi
                         return 1
                     fi
@@ -362,7 +472,9 @@ deploy_npm_confs() {
             if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
                 log_warn "已回滚到之前的 NPM 规则文件，请检查磁盘空间与目录权限"
             else
-                log_err "自动回滚 NPM 规则文件失败，备份仍保留于 ${backup_dir}"
+                local saved_cp_bak=""
+                saved_cp_bak="$(_persist_failed_npm_backup "$backup_dir" || true)"
+                log_err "自动回滚 NPM 规则文件失败，备份已转存保留于 ${saved_cp_bak:-$backup_dir}"
             fi
             return 1
         fi
@@ -371,10 +483,10 @@ deploy_npm_confs() {
     local reload_needed=0
     local check_ok=1
     if [ "$runtime" = "docker" ] || [ "$runtime" = "podman" ]; then
-        if [ -n "$container" ] && validate_npm_container "$container" && command -v "$runtime" >/dev/null 2>&1 && "$runtime" inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -qx true; then
+        if [ -n "$container" ] && validate_npm_container "$container" "$runtime" && command -v "$runtime" >/dev/null 2>&1 && "$runtime" inspect -f '{{.State.Running}}' "$container" 2>/dev/null 9>&- | grep -qx true; then
             reload_needed=1
-            if "$runtime" exec "$container" nginx -t; then
-                if "$runtime" exec "$container" nginx -s reload; then
+            if "$runtime" exec "$container" nginx -t 9>&-; then
+                if "$runtime" exec "$container" nginx -s reload 9>&-; then
                     log_ok "NPM (${runtime}:${container}) 配置校验通过并已重载"
                 else
                     log_warn "NPM (${runtime}:${container}) 配置校验通过，但 nginx -s reload 执行失败（请检查容器内 Nginx 进程状态）"
@@ -382,7 +494,7 @@ deploy_npm_confs() {
                 # 容器内挂载可达性探针（仅告警不阻断）
                 local probe_prefix="${eff_include_prefix:-/data/geoip}"
                 local probe_file="${probe_prefix%/}/china.conf"
-                if ! "$runtime" exec "$container" test -f "$probe_file" >/dev/null 2>&1; then
+                if ! "$runtime" exec "$container" test -f "$probe_file" >/dev/null 2>&1 9>&-; then
                     log_warn "容器 '${container}' 内未找到 ${probe_file}：宿主机规则目录 (${target_out_dir}) 与容器内 NPM_INCLUDE_PREFIX (${probe_prefix}) 可能映射不一致，请核对容器挂载配置！"
                 fi
             else
@@ -394,8 +506,8 @@ deploy_npm_confs() {
     elif [ "$runtime" = "native" ]; then
         if command -v nginx >/dev/null 2>&1; then
             reload_needed=1
-            if nginx -t; then
-                if nginx -s reload 2>/dev/null; then
+            if nginx -t 9>&-; then
+                if nginx -s reload 2>/dev/null 9>&-; then
                     log_ok "原生 Nginx 配置校验通过并已重载"
                 else
                     log_warn "原生 Nginx 配置校验通过，但 nginx -s reload 失败（Nginx 服务可能未启动），.conf 文件已写入 ${target_out_dir}"
@@ -415,14 +527,18 @@ deploy_npm_confs() {
         if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
             log_warn "已回滚到之前的 NPM 规则文件，请检查 NPM 配置"
         else
-            log_err "自动回滚 NPM 规则文件失败，备份仍保留于 ${backup_dir}"
+            local saved_ngx_bak=""
+            saved_ngx_bak="$(_persist_failed_npm_backup "$backup_dir" || true)"
+            log_err "自动回滚 NPM 规则文件失败，备份已转存保留于 ${saved_ngx_bak:-$backup_dir}"
         fi
         return 1
     fi
 
     # 仅在路径校验、文件部署与 Nginx 校验全部成功后回写自动检测目录并持久化配置
-    if [ "$auto_detected_dir_changed" -eq 1 ]; then
-        NPM_OUT_DIR="$detected_new_out_dir"
+    if [ "$auto_detected_cfg_changed" -eq 1 ]; then
+        if [ -n "$detected_new_out_dir" ]; then
+            NPM_OUT_DIR="$detected_new_out_dir"
+        fi
         if [ -n "$detected_new_include_prefix" ]; then
             NPM_INCLUDE_PREFIX="$detected_new_include_prefix"
         fi
@@ -434,36 +550,47 @@ deploy_npm_confs() {
 
 # ==================== NPM 引用清单 ====================
 show_npm_cheatsheet() {
-    local out_dir inc_prefix
+    local out_dir="" inc_prefix=""
     out_dir="$(strip_trailing_slash "$NPM_OUT_DIR")"
     inc_prefix="$(strip_trailing_slash "$NPM_INCLUDE_PREFIX")"
 
     # 单次扫描全部 NPM/Nginx 站点配置，获取每个 .conf 被引用的站点数量与配置文件名
     local -A ref_counts=()
     local -A ref_files=()
-    local -A ref_seen=()
+    local -A ref_paths_raw=()
     local -A known_geoip_confs=()
     known_geoip_confs[china.conf]=1
     known_geoip_confs[cn.conf]=1
+    known_geoip_confs[allow.conf]=1
+    local p_item p_short
+    for p_item in "${PROVINCE_LIST[@]}"; do
+        IFS='|' read -r _ _ _ p_short <<< "$p_item"
+        known_geoip_confs["${p_short}.conf"]=1
+    done
 
     local ref_tmp=""
     if ref_tmp="$(mktemp "${TMPDIR:-/tmp}/setip-npm-refs.XXXXXX" 2>/dev/null)"; then
         collect_proxy_host_ref_map > "$ref_tmp" || true
-        local ref_base ref_path ref_key ref_file_name ref_cur
+        local ref_base ref_path ref_file_name ref_cur
         while IFS=$'\t' read -r ref_base ref_path || [ -n "${ref_base:-}" ]; do
             [ -z "${ref_base:-}" ] && continue
             [ -z "${ref_path:-}" ] && continue
-            ref_key="${ref_base}"$'\t'"${ref_path}"
-            if [ -z "${ref_seen[$ref_key]:-}" ]; then
-                ref_seen[$ref_key]=1
-                ref_cur="${ref_counts[$ref_base]:-0}"
-                ref_counts[$ref_base]=$((ref_cur + 1))
-                ref_file_name="$(basename "$ref_path")"
-                if [ -n "${ref_files[$ref_base]:-}" ]; then
-                    ref_files[$ref_base]="${ref_files[$ref_base]}, ${ref_file_name}"
-                else
-                    ref_files[$ref_base]="$ref_file_name"
-                fi
+            [[ "$ref_base" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] || continue
+            case $'\n'"${ref_paths_raw[$ref_base]:-}"$'\n' in
+                *$'\n'"${ref_path}"$'\n'*) continue ;;
+            esac
+            if [ -n "${ref_paths_raw[$ref_base]:-}" ]; then
+                ref_paths_raw[$ref_base]="${ref_paths_raw[$ref_base]}"$'\n'"${ref_path}"
+            else
+                ref_paths_raw[$ref_base]="$ref_path"
+            fi
+            ref_cur="${ref_counts[$ref_base]:-0}"
+            ref_counts[$ref_base]=$((ref_cur + 1))
+            ref_file_name="$(basename "$ref_path")"
+            if [ -n "${ref_files[$ref_base]:-}" ]; then
+                ref_files[$ref_base]="${ref_files[$ref_base]}, ${ref_file_name}"
+            else
+                ref_files[$ref_base]="$ref_file_name"
             fi
         done < "$ref_tmp"
         rm -f -- "$ref_tmp"
@@ -475,6 +602,8 @@ show_npm_cheatsheet() {
     printf '\n%s==================== NPM 面板引用清单 ====================%s\n' "$C_CYAN" "$C_RESET"
     if [ "$ENABLE_NPM" != "yes" ]; then
         printf '%s[注意] 当前 NPM 规则开关为关闭状态，以下引用清单仅作预览；请先在菜单 3 开启 NPM 并确认生效（或主菜单选 5 同步应用）。%s\n\n' "$C_YELLOW" "$C_RESET"
+    elif module_is_dirty npm; then
+        printf '%s[提示] 当前 NPM 规则配置有未应用的更改，请在菜单 3 确认生效或执行 setip apply --npm 更新磁盘文件。%s\n\n' "$C_YELLOW" "$C_RESET"
     fi
     printf '在 NPM 后台 -> Proxy Hosts -> 目标域名 -> Advanced -> Custom Nginx Configuration 中粘贴:\n\n'
 
@@ -496,26 +625,50 @@ show_npm_cheatsheet() {
     done
     printf '\n'
 
-    local r codes target has_custom=0
+    local r codes target has_custom=0 max_custom_len=10
     for r in ${RULES[@]+"${RULES[@]}"}; do
+        [ -z "${r//[[:space:]]/}" ] && continue
         IFS='|' read -r codes target <<< "$r"
+        target="$(trim_str "${target:-}")"
+        [ -z "$target" ] && continue
+        if ! is_port_target "$target"; then
+            fname="${target}.conf"
+            if [ "${#fname}" -gt "$max_custom_len" ]; then
+                max_custom_len="${#fname}"
+            fi
+        fi
+    done
+
+    local custom_pad_len custom_pad
+    for r in ${RULES[@]+"${RULES[@]}"}; do
+        [ -z "${r//[[:space:]]/}" ] && continue
+        IFS='|' read -r codes target <<< "$r"
+        target="$(trim_str "${target:-}")"
+        [ -z "$target" ] && continue
         if ! is_port_target "$target"; then
             if [ "$has_custom" -eq 0 ]; then
                 printf '%s[自定义多省合并组]%s\n' "$C_BOLD" "$C_RESET"
                 has_custom=1
             fi
             fname="${target}.conf"
-            known_geoip_confs[$fname]=1
+            if [[ "$fname" =~ ^[A-Za-z0-9_.-]+\.conf$ ]]; then
+                known_geoip_confs[$fname]=1
+            fi
             suffix=""
             if [ ! -f "${out_dir%/}/${fname}" ]; then
                 suffix="${suffix} [待生成]"
                 has_pending=1
             fi
-            ref_n="${ref_counts[$fname]:-0}"
+            ref_n=0
+            if [[ "$fname" =~ ^[A-Za-z0-9_.-]+\.conf$ ]]; then
+                ref_n="${ref_counts[$fname]:-0}"
+            fi
             if [ "$ref_n" -gt 0 ]; then
                 suffix="${suffix} (已被 ${ref_n} 个站点引用)"
             fi
-            printf '  include %s/%s;    # %s%s\n' "${inc_prefix%/}" "$fname" "$(format_regions_display "$codes")" "$suffix"
+            custom_pad_len=$((max_custom_len - ${#fname} + 3))
+            printf -v custom_pad '%*s' "$custom_pad_len" ''
+            printf '  include %s/%s;%s # %s%s\n' "${inc_prefix%/}" "$fname" "$custom_pad" "$(format_regions_display "$codes")" "$suffix"
         fi
     done
     if [ "$has_custom" -eq 1 ]; then
@@ -529,7 +682,6 @@ show_npm_cheatsheet() {
         for item in "${PROVINCE_LIST[@]}"; do
             IFS='|' read -r _ _ _ short <<< "$item"
             fname="${short}.conf"
-            known_geoip_confs[$fname]=1
             if [ ! -f "${out_dir%/}/${fname}" ] || [ "${ref_counts[$fname]:-0}" -gt 0 ]; then
                 prov_has_extra=1
             fi
@@ -544,7 +696,7 @@ show_npm_cheatsheet() {
                 if [ $((count % 2)) -eq 0 ]; then
                     printf '\n'
                 else
-                    if [ "${#name}" -eq 3 ]; then
+                    if [ "$short" = "nm" ] || [ "$short" = "hl" ]; then
                         printf '   '
                     else
                         printf '     '
@@ -580,7 +732,7 @@ show_npm_cheatsheet() {
         local -a matched_ref_keys=()
         local k
         for k in "${!ref_counts[@]}"; do
-            if [ -n "${known_geoip_confs[$k]:-}" ] || [ -f "${out_dir%/}/${k}" ]; then
+            if [ -n "${known_geoip_confs[$k]:-}" ] || [[ "$k" =~ ^[0-9]{6}\.conf$ ]] || _is_managed_geoip_conf "${out_dir%/}/${k}"; then
                 matched_ref_keys+=("$k")
             fi
         done
