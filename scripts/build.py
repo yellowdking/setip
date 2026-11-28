@@ -12,26 +12,68 @@ import sys
 from pathlib import Path
 
 EMBED_MARKER = "# @@EMBED_ENGINE_PY@@"
+HEREDOC_DELIM = "PY"
 EXPECTED_PROVINCE_COUNT = 34
+TOP_FUNC_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
+VERSION_RE = re.compile(r'(?m)^SETIP_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"[ \t]*$')
 
 
 def read_lf(path: Path) -> str:
-    """Read a UTF-8 file and normalize line endings to Unix LF."""
+    """Read a UTF-8 file (rejecting BOM) and normalize line endings to Unix LF."""
     if not path.is_file():
         raise FileNotFoundError(f"Missing required source file: {path}")
     raw = path.read_bytes()
     text = raw.decode("utf-8")
+    if "\ufeff" in text:
+        raise ValueError(f"UTF-8 BOM (U+FEFF) detected in source file: {path}")
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def strip_shebang_with_offset(text: str) -> tuple[str, int]:
+    """Strip a leading #! shebang (and immediately following blank lines), returning (stripped,start_line)."""
+    lines = text.splitlines(keepends=True)
+    skipped = 0
+    if lines and lines[0].startswith("#!"):
+        lines = lines[1:]
+        skipped += 1
+        while lines and lines[0] == "\n":
+            lines = lines[1:]
+            skipped += 1
+    return "".join(lines), skipped + 1
 
 
 def strip_shebang(text: str) -> str:
     """Strip a leading #!/bin/bash (or any #!) shebang line if present."""
-    lines = text.splitlines(keepends=True)
-    if lines and lines[0].startswith("#!"):
-        lines = lines[1:]
-        while lines and lines[0] == "\n":
-            lines = lines[1:]
-    return "".join(lines)
+    stripped, _ = strip_shebang_with_offset(text)
+    return stripped
+
+
+def verify_header_metadata(header_text: str) -> None:
+    """Ensure src/header.sh begins with #!/bin/bash and defines a valid SETIP_VERSION."""
+    if not header_text.startswith("#!/bin/bash\n"):
+        raise ValueError("src/header.sh must start with '#!/bin/bash'")
+    if not VERSION_RE.search(header_text):
+        raise ValueError(
+            'Valid SETIP_VERSION="X.Y.Z" assignment not found in src/header.sh'
+        )
+
+
+def verify_unique_bash_functions(modules: list[tuple[str, str]]) -> None:
+    """Ensure top-level Bash function definitions do not silently collide across src/*.sh."""
+    seen: dict[str, tuple[str, int]] = {}
+    for rel_name, text in modules:
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            match = TOP_FUNC_RE.match(line)
+            if not match:
+                continue
+            fn_name = match.group(1)
+            if fn_name in seen:
+                prev_file, prev_line = seen[fn_name]
+                raise ValueError(
+                    f"Duplicate top-level Bash function '{fn_name}' in "
+                    f"{rel_name}:{lineno} (already defined in {prev_file}:{prev_line})"
+                )
+            seen[fn_name] = (rel_name, lineno)
 
 
 def parse_header_provinces(header_text: str) -> list[tuple[str, str, str]]:
@@ -157,14 +199,23 @@ def verify_province_consistency(header_text: str, engine_text: str) -> None:
             )
 
 
-def embed_engine(fw_text: str, engine_text: str) -> str:
-    """Replace the exact # @@EMBED_ENGINE_PY@@ marker line with src/engine.py."""
+def embed_engine_with_info(fw_text: str, engine_text: str) -> tuple[str, int, int]:
+    """Replace # @@EMBED_ENGINE_PY@@ with src/engine.py and return (embedded_text, marker_idx_0based, engine_line_count)."""
+    for lineno, raw_line in enumerate(engine_text.splitlines(), start=1):
+        if raw_line == HEREDOC_DELIM:
+            raise ValueError(
+                f"src/engine.py:{lineno} contains standalone heredoc delimiter '{HEREDOC_DELIM}'"
+            )
+
     engine_body = engine_text.rstrip("\n") + "\n"
+    engine_line_count = engine_body.count("\n")
     out_lines: list[str] = []
     found = 0
-    for line in fw_text.splitlines(keepends=True):
+    marker_idx = -1
+    for idx, line in enumerate(fw_text.splitlines(keepends=True)):
         if line.strip() == EMBED_MARKER:
             found += 1
+            marker_idx = idx
             out_lines.append(engine_body)
         else:
             out_lines.append(line)
@@ -176,43 +227,171 @@ def embed_engine(fw_text: str, engine_text: str) -> str:
         raise ValueError(
             f"Marker line '{EMBED_MARKER}' appeared {found} times in src/fw_forward.sh (expected 1)"
         )
-    return "".join(out_lines)
+    return "".join(out_lines), marker_idx, engine_line_count
+
+
+def embed_engine(fw_text: str, engine_text: str) -> str:
+    """Replace the exact # @@EMBED_ENGINE_PY@@ marker line with src/engine.py."""
+    embedded, _, _ = embed_engine_with_info(fw_text, engine_text)
+    return embedded
+
+
+def build_with_sourcemap(
+    repo_root: Path,
+) -> tuple[bytes, list[tuple[int, int, str, int]]]:
+    """Build setip.sh bytes and a 1-based line mapping table [(out_start, out_end, src_file, src_start), ...]."""
+    src_dir = repo_root / "src"
+    raw_header = read_lf(src_dir / "header.sh")
+    raw_fw = read_lf(src_dir / "fw_forward.sh")
+    raw_npm = read_lf(src_dir / "npm.sh")
+    raw_ui = read_lf(src_dir / "ui.sh")
+    raw_cli = read_lf(src_dir / "cli.sh")
+    engine_text = read_lf(src_dir / "engine.py")
+
+    verify_header_metadata(raw_header)
+    verify_unique_bash_functions(
+        [
+            ("src/header.sh", raw_header),
+            ("src/fw_forward.sh", raw_fw),
+            ("src/npm.sh", raw_npm),
+            ("src/ui.sh", raw_ui),
+            ("src/cli.sh", raw_cli),
+        ]
+    )
+    verify_province_consistency(raw_header, engine_text)
+
+    fw_text, fw_start = strip_shebang_with_offset(raw_fw)
+    npm_text, npm_start = strip_shebang_with_offset(raw_npm)
+    ui_text, ui_start = strip_shebang_with_offset(raw_ui)
+    cli_text, cli_start = strip_shebang_with_offset(raw_cli)
+
+    fw_embedded, marker_idx, engine_lines = embed_engine_with_info(fw_text, engine_text)
+
+    header_clean = raw_header.rstrip("\n")
+    fw_clean = fw_embedded.rstrip("\n")
+    npm_clean = npm_text.rstrip("\n")
+    ui_clean = ui_text.rstrip("\n")
+    cli_clean = cli_text.rstrip("\n")
+
+    parts = [header_clean, fw_clean, npm_clean, ui_clean, cli_clean]
+    assembled = "\n\n".join(parts) + "\n"
+    if "\r" in assembled:
+        raise ValueError("CR byte detected in assembled output")
+    if EMBED_MARKER in assembled:
+        raise ValueError(f"Unexpanded marker '{EMBED_MARKER}' detected in assembled output")
+
+    segments: list[tuple[int, int, str, int]] = []
+    cur_line = 1
+
+    def _count_lines(block: str) -> int:
+        return block.count("\n") + 1 if block else 0
+
+    h_cnt = _count_lines(header_clean)
+    segments.append((cur_line, cur_line + h_cnt - 1, "src/header.sh", 1))
+    cur_line += h_cnt + 1  # +1 for blank separator line
+
+    fw_total_cnt = _count_lines(fw_clean)
+    if marker_idx > 0:
+        segments.append(
+            (cur_line, cur_line + marker_idx - 1, "src/fw_forward.sh", fw_start)
+        )
+    eng_out_start = cur_line + marker_idx
+    eng_out_end = eng_out_start + engine_lines - 1
+    segments.append((eng_out_start, eng_out_end, "src/engine.py", 1))
+    fw_after_cnt = fw_total_cnt - marker_idx - engine_lines
+    if fw_after_cnt > 0:
+        after_out_start = eng_out_end + 1
+        segments.append(
+            (
+                after_out_start,
+                after_out_start + fw_after_cnt - 1,
+                "src/fw_forward.sh",
+                fw_start + marker_idx + 1,
+            )
+        )
+    cur_line += fw_total_cnt + 1
+
+    for rel_name, block, src_offset in (
+        ("src/npm.sh", npm_clean, npm_start),
+        ("src/ui.sh", ui_clean, ui_start),
+        ("src/cli.sh", cli_clean, cli_start),
+    ):
+        cnt = _count_lines(block)
+        segments.append((cur_line, cur_line + cnt - 1, rel_name, src_offset))
+        cur_line += cnt + 1
+
+    return assembled.encode("utf-8"), segments
 
 
 def assemble(repo_root: Path) -> bytes:
     """Build the full setip.sh content as UTF-8 bytes with strict LF endings."""
-    src_dir = repo_root / "src"
-    header_text = read_lf(src_dir / "header.sh")
-    fw_text = strip_shebang(read_lf(src_dir / "fw_forward.sh"))
-    npm_text = strip_shebang(read_lf(src_dir / "npm.sh"))
-    ui_text = strip_shebang(read_lf(src_dir / "ui.sh"))
-    cli_text = strip_shebang(read_lf(src_dir / "cli.sh"))
-    engine_text = read_lf(src_dir / "engine.py")
+    built, _ = build_with_sourcemap(repo_root)
+    return built
 
-    verify_province_consistency(header_text, engine_text)
-    fw_embedded = embed_engine(fw_text, engine_text)
 
-    parts = [
-        header_text.rstrip("\n"),
-        fw_embedded.rstrip("\n"),
-        npm_text.rstrip("\n"),
-        ui_text.rstrip("\n"),
-        cli_text.rstrip("\n"),
-    ]
-    assembled = "\n\n".join(parts) + "\n"
-    if "\r" in assembled:
-        raise ValueError("CR byte detected in assembled output")
-    return assembled.encode("utf-8")
+def resolve_source_line(
+    target_line: int,
+    total_lines: int,
+    segments: list[tuple[int, int, str, int]],
+) -> str:
+    """Map a 1-based setip.sh line number back to src/<file>:<line>."""
+    if target_line < 1 or target_line > total_lines:
+        raise ValueError(
+            f"Line {target_line} out of range (assembled setip.sh has 1..{total_lines} lines)"
+        )
+    for idx, (out_start, out_end, src_file, src_start) in enumerate(segments):
+        if out_start <= target_line <= out_end:
+            src_line = src_start + (target_line - out_start)
+            return f"setip.sh:{target_line} -> {src_file}:{src_line}"
+        if idx + 1 < len(segments):
+            next_start, _, next_file, _ = segments[idx + 1]
+            if out_end < target_line < next_start:
+                return (
+                    f"setip.sh:{target_line} -> <module separator blank line between "
+                    f"{src_file} and {next_file}>"
+                )
+    raise ValueError(f"Unable to map setip.sh line {target_line}")
+
+
+def write_executable_atomic(out_path: Path, content: bytes) -> None:
+    """Atomically write bytes to out_path with 0755 permissions."""
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+    try:
+        tmp_path.write_bytes(content)
+        try:
+            os.chmod(
+                tmp_path,
+                stat.S_IRWXU
+                | stat.S_IRGRP
+                | stat.S_IXGRP
+                | stat.S_IROTH
+                | stat.S_IXOTH,
+            )
+        except OSError:
+            pass
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build or verify setip.sh from modular src/ files."
+        description="Build, verify, or map lines for setip.sh from modular src/ files."
     )
     parser.add_argument(
         "--check",
         action="store_true",
         help="Verify that existing setip.sh matches freshly assembled output.",
+    )
+    parser.add_argument(
+        "--map",
+        type=int,
+        metavar="LINE",
+        help="Map a 1-based setip.sh line number back to exact src/<file>:<line>.",
     )
     args = parser.parse_args(argv)
 
@@ -220,10 +399,21 @@ def main(argv: list[str] | None = None) -> int:
     out_path = repo_root / "setip.sh"
 
     try:
-        built = assemble(repo_root)
+        built, segments = build_with_sourcemap(repo_root)
     except (FileNotFoundError, ValueError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
+
+    line_count = built.count(b"\n")
+
+    if args.map is not None:
+        try:
+            mapped = resolve_source_line(args.map, line_count, segments)
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+        print(mapped)
+        return 0
 
     if args.check:
         if not out_path.is_file():
@@ -240,20 +430,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"OK: {out_path.name} is up to date ({len(built)} bytes).")
         return 0
 
-    out_path.write_bytes(built)
-    try:
-        os.chmod(
-            out_path,
-            stat.S_IRWXU
-            | stat.S_IRGRP
-            | stat.S_IXGRP
-            | stat.S_IROTH
-            | stat.S_IXOTH,
-        )
-    except OSError:
-        pass
-
-    line_count = built.count(b"\n")
+    write_executable_atomic(out_path, built)
     print(f"Built {out_path.name}: {line_count} lines, {len(built)} bytes (LF, 0755).")
     return 0
 

@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="1.3.0"
+SETIP_VERSION="1.3.1"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 
@@ -96,8 +96,9 @@ DETECTED_NPM_INCLUDE_PREFIX="/data/geoip"
 DETECTED_NPM_STATUS=""
 DETECTED_NPM_MOUNT_TYPE=""
 
-# 临时目录清理列表
+# 临时目录清理列表与异常退出锁回收
 CLEANUP_DIRS=()
+_SETIP_LOCK_DEPTH=0
 cleanup_temp() {
     local d
     for d in ${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}; do
@@ -106,9 +107,26 @@ cleanup_temp() {
         fi
     done
     CLEANUP_DIRS=()
+    if [ "${_SETIP_LOCK_DEPTH:-0}" -gt 0 ]; then
+        _SETIP_LOCK_DEPTH=0
+        if command -v flock >/dev/null 2>&1; then
+            flock -u 9 2>/dev/null || true
+        fi
+        exec 9>&- 2>/dev/null || true
+    fi
+}
+_cleanup_on_signal() {
+    local sig="$1"
+    local code="$2"
+    trap - EXIT HUP INT TERM
+    cleanup_temp
+    kill -s "$sig" "$$" 2>/dev/null || exit "$code"
 }
 if [ "${SETIP_LIB_ONLY:-0}" != "1" ]; then
     trap 'cleanup_temp' EXIT
+    trap '_cleanup_on_signal HUP 129' HUP
+    trap '_cleanup_on_signal INT 130' INT
+    trap '_cleanup_on_signal TERM 143' TERM
 fi
 
 # ==================== 终端颜色与日志 ====================
@@ -351,7 +369,7 @@ print_province_table() {
                 item="${PROVINCE_LIST[$idx]}"
                 IFS='|' read -r num _ name short <<< "$item"
                 cell="$(printf '%2s) %s(%s)' "$num" "$name" "$short")"
-                if [ "${#name}" -eq 3 ]; then
+                if [ "$short" = "nm" ] || [ "$short" = "hl" ]; then
                     pad="   "
                 else
                     pad="     "
@@ -381,54 +399,215 @@ ensure_dependencies() {
     if [ "$SETIP_SKIP_DEPS" = "1" ]; then
         return 0
     fi
-    local -a need_pkgs=()
+    local -a missing_cmds=()
     local cmd
     for cmd in curl python3 nft crontab; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
-            case "$cmd" in
-                nft) need_pkgs+=(nftables) ;;
-                crontab) need_pkgs+=(cron) ;;
-                *) need_pkgs+=("$cmd") ;;
-            esac
+            missing_cmds+=("$cmd")
         fi
     done
 
-    if [ "${#need_pkgs[@]}" -eq 0 ]; then
+    if [ "${#missing_cmds[@]}" -eq 0 ]; then
         return 0
     fi
 
-    log_info "检测到缺失依赖，准备自动安装: ${need_pkgs[*]}"
+    local pkg_mgr=""
     if command -v apt-get >/dev/null 2>&1; then
-        apt-get update -qq
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need_pkgs[@]}"
-        log_ok "依赖安装完成"
+        pkg_mgr="apt"
     elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y -q "${need_pkgs[@]}"
-        log_ok "依赖安装完成"
+        pkg_mgr="dnf"
     elif command -v yum >/dev/null 2>&1; then
-        yum install -y -q "${need_pkgs[@]}"
-        log_ok "依赖安装完成"
-    else
+        pkg_mgr="yum"
+    fi
+
+    local -a need_pkgs=()
+    for cmd in "${missing_cmds[@]}"; do
+        case "$cmd" in
+            nft) need_pkgs+=(nftables) ;;
+            crontab)
+                if [ "$pkg_mgr" = "dnf" ] || [ "$pkg_mgr" = "yum" ]; then
+                    need_pkgs+=(cronie)
+                else
+                    need_pkgs+=(cron)
+                fi
+                ;;
+            *) need_pkgs+=("$cmd") ;;
+        esac
+    done
+
+    if [ -z "$pkg_mgr" ]; then
         log_err "未找到支持的包管理器，请手动安装: ${need_pkgs[*]}"
         return 1
     fi
+
+    log_info "检测到缺失依赖，准备自动安装: ${need_pkgs[*]}"
+    if [ "$pkg_mgr" = "apt" ]; then
+        if ! apt-get update -qq; then
+            log_warn "apt-get update 返回非零状态，继续尝试安装依赖..."
+        fi
+        if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need_pkgs[@]}"; then
+            log_err "依赖自动安装失败: ${need_pkgs[*]}"
+            return 1
+        fi
+    elif [ "$pkg_mgr" = "dnf" ]; then
+        if ! dnf install -y -q "${need_pkgs[@]}"; then
+            log_err "依赖自动安装失败: ${need_pkgs[*]}"
+            return 1
+        fi
+    elif [ "$pkg_mgr" = "yum" ]; then
+        if ! yum install -y -q "${need_pkgs[@]}"; then
+            log_err "依赖自动安装失败: ${need_pkgs[*]}"
+            return 1
+        fi
+    fi
+
+    local -a still_missing=()
+    for cmd in "${missing_cmds[@]}"; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            still_missing+=("$cmd")
+        fi
+    done
+    if [ "${#still_missing[@]}" -gt 0 ]; then
+        log_err "依赖安装后仍缺少必要命令: ${still_missing[*]}"
+        return 1
+    fi
+    log_ok "依赖安装完成"
+    return 0
 }
 
 # ==================== 配置文件读写 ====================
 escape_conf_val() {
     local v="${1:-}"
+    local bt='`'
     v="${v//$'\r'/}"
     v="${v//$'\n'/}"
-    v="${v//\\/\\\\}"
-    v="${v//\"/\\\"}"
-    v="${v//\$/\\\$}"
-    v="${v//\`/\\\`}"
-    printf '%s' "$v"
+    if [[ "$v" != *\\* && "$v" != *\"* && "$v" != *\$* && "$v" != *"$bt"* ]]; then
+        printf '%s' "$v"
+        return 0
+    fi
+    local out="" i ch len="${#v}"
+    for ((i = 0; i < len; i++)); do
+        ch="${v:i:1}"
+        case "$ch" in
+            \\|\"|\$|"$bt") out+="\\${ch}" ;;
+            *) out+="$ch" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+_reset_config_defaults() {
+    PROXY=""
+    BASE_URL="https://metowolf.github.io/iplist/data"
+    ENABLE_NPM="no"
+    NPM_RUNTIME="auto"
+    NPM_CONTAINER="npm"
+    NPM_OUT_DIR="/opt/npm/data/geoip"
+    NPM_INCLUDE_PREFIX="/data/geoip"
+    NPM_ALL_PROVINCES="yes"
+    ENABLE_FW="yes"
+    LOCAL_ALLOW="yes"
+    IPV6_MODE="drop"
+    EXTRA_ALLOW=""
+    ENABLE_SSH_ROLLBACK="yes"
+    SSH_ROLLBACK_TIMEOUT="60"
+    ENABLE_PF="yes"
+    PF_DNS_CRON="yes"
+    ENABLE_CRON="yes"
+    CRON_SCHEDULE="30 4 * * 2"
+    RULES=()
+    PF_RULES=()
+}
+
+_source_conf_file_safe() {
+    local conf_path="$1"
+    local _orig_setip_dir="$SETIP_DIR"
+    local _orig_bin_path="$SETIP_BIN_PATH"
+    local _orig_systemd_dir="$SETIP_SYSTEMD_DIR"
+    local _orig_sysctl_dir="$SETIP_SYSCTL_DIR"
+    local _orig_legacy_dir="$SETIP_LEGACY_ROOT_DIR"
+    local _orig_conf="$CONF_FILE"
+    local _orig_cache="$CACHE_DIR"
+    local _orig_rules_nft="$RULES_NFT"
+    local _orig_pf_nft="$PF_NFT"
+    local _orig_pf_dns="$PF_DNS_STATE"
+    local _orig_log="$LOG_FILE"
+    local _orig_pf_log="$PF_LOG_FILE"
+    local _orig_applied="$APPLIED_STATE_FILE"
+    local _orig_unconf="$FW_UNCONFIRMED_FILE"
+    local _orig_last_good="$FW_LAST_GOOD_FILE"
+    local _orig_lock="$LOCK_FILE"
+    local _orig_nft_tbl="$NFT_TABLE"
+    local _orig_pf_tbl="$PF_NFT_TABLE"
+
+    _reset_config_defaults
+
+    local src_target="$conf_path"
+    local tmp_clean=""
+    local raw_conf=""
+    raw_conf="$(< "$conf_path")" || return 1
+    if [[ "$raw_conf" == *$'\r'* ]]; then
+        tmp_clean="$(mktemp "${TMPDIR:-/tmp}/setip-conf.XXXXXX")" || return 1
+        chmod 0600 "$tmp_clean" 2>/dev/null || true
+        if ! printf '%s\n' "${raw_conf//$'\r'/}" > "$tmp_clean"; then
+            rm -f -- "$tmp_clean"
+            return 1
+        fi
+        src_target="$tmp_clean"
+    fi
+
+    local preflight_ok=1
+    if ! bash -n "$src_target" 2>/dev/null; then
+        preflight_ok=0
+    else
+        # shellcheck source=/dev/null
+        if ! ( set -e -u; source "$src_target" >/dev/null 2>&1 ); then
+            preflight_ok=0
+        fi
+    fi
+
+    local src_rc=0
+    if [ "$preflight_ok" -eq 1 ]; then
+        # shellcheck source=/dev/null
+        source "$src_target" || src_rc=$?
+    else
+        src_rc=1
+    fi
+
+    if [ -n "$tmp_clean" ]; then
+        rm -f -- "$tmp_clean" 2>/dev/null || true
+    fi
+
+    SETIP_DIR="$_orig_setip_dir"
+    SETIP_BIN_PATH="$_orig_bin_path"
+    SETIP_SYSTEMD_DIR="$_orig_systemd_dir"
+    SETIP_SYSCTL_DIR="$_orig_sysctl_dir"
+    SETIP_LEGACY_ROOT_DIR="$_orig_legacy_dir"
+    CONF_FILE="$_orig_conf"
+    CACHE_DIR="$_orig_cache"
+    RULES_NFT="$_orig_rules_nft"
+    PF_NFT="$_orig_pf_nft"
+    PF_DNS_STATE="$_orig_pf_dns"
+    LOG_FILE="$_orig_log"
+    PF_LOG_FILE="$_orig_pf_log"
+    APPLIED_STATE_FILE="$_orig_applied"
+    FW_UNCONFIRMED_FILE="$_orig_unconf"
+    FW_LAST_GOOD_FILE="$_orig_last_good"
+    LOCK_FILE="$_orig_lock"
+    NFT_TABLE="$_orig_nft_tbl"
+    PF_NFT_TABLE="$_orig_pf_tbl"
+
+    if [ "$src_rc" -ne 0 ]; then
+        _reset_config_defaults
+        return 1
+    fi
+    [ -n "${BASE_URL:-}" ] || BASE_URL="https://metowolf.github.io/iplist/data"
+    return 0
 }
 
 save_config() {
     mkdir -p "$SETIP_DIR" "$CACHE_DIR" || return 1
-    local tmp_conf
+    local tmp_conf=""
     tmp_conf="$(mktemp "${CONF_FILE}.tmp.XXXXXX")" || return 1
     if ! {
         printf '# =====================================================================\n'
@@ -488,11 +667,13 @@ save_config() {
 load_config() {
     mkdir -p "$SETIP_DIR" "$CACHE_DIR" || return 1
     if [ -f "$CONF_FILE" ]; then
-        RULES=()
-        PF_RULES=()
-        # shellcheck source=/dev/null
-        source "$CONF_FILE"
+        if ! _source_conf_file_safe "$CONF_FILE"; then
+            RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
+            log_err "配置文件语法或内容异常，加载失败: ${CONF_FILE}"
+            return 1
+        fi
     else
+        _reset_config_defaults
         detect_npm
         if [ "$DETECTED_NPM_FOUND" = "yes" ]; then
             ENABLE_NPM="yes"
@@ -515,12 +696,14 @@ load_config() {
 
 load_config_readonly() {
     if [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ]; then
-        RULES=()
-        PF_RULES=()
-        # shellcheck source=/dev/null
-        source "$CONF_FILE"
+        if ! _source_conf_file_safe "$CONF_FILE"; then
+            log_warn "配置文件 ${CONF_FILE} 存在语法错误或损坏，当前降级展示默认配置"
+        fi
     elif [ -f "$CONF_FILE" ] && [ ! -r "$CONF_FILE" ]; then
+        _reset_config_defaults
         log_warn "配置文件 ${CONF_FILE} 不可读（可能需要 root 权限），当前展示默认配置"
+    else
+        _reset_config_defaults
     fi
 
     RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
@@ -553,8 +736,22 @@ set_last_notice() {
 
 invalidate_session_caches() {
     CACHED_SSH_PORTS=""
+    # shellcheck disable=SC2034
     CACHED_LEGACY_CHECKED=0
+    # shellcheck disable=SC2034
     CACHED_LEGACY_OUT=""
+    # shellcheck disable=SC2034
+    _BANNER_CACHED_CLIENT_IP=""
+    # shellcheck disable=SC2034
+    _BANNER_CACHED_CLIENT_PROV=""
+    # shellcheck disable=SC2034
+    _BANNER_CLIENT_IP_CHECKED=0
+    # shellcheck disable=SC2034
+    _BANNER_CLIENT_PROV_KEY=""
+    # shellcheck disable=SC2034
+    _BANNER_DIRTY_MODS=""
+    # shellcheck disable=SC2034
+    _BANNER_DIRTY_VALID=0
 }
 
 # 读取一行并做 trim_str；EOF 返回 2，allow_cancel=1 且输入 q/Q 返回 1，否则写入 $var_name 返回 0
@@ -585,7 +782,7 @@ prompt_read() {
     return 0
 }
 
-# 二次确认读取并做 trim_str；default_yn=y 仅 n/no 返回 1，其余非 EOF 返回 0；default_yn=n 仅 y/yes 返回 0；EOF 返回 1
+# 二次确认读取并做 trim_str；default_yn=y 仅空回车或 y/yes 返回 0，其余（含 n/no/q 等）返回 1；default_yn=n 仅 y/yes 返回 0；EOF 返回 1
 prompt_confirm() {
     local _pc_prompt="${1:-}"
     local _pc_def="${2:-n}"
@@ -596,13 +793,13 @@ prompt_confirm() {
     if ! IFS= read -r _pc_raw; then
         [ -n "$_pc_raw" ] || return 1
     fi
-    local _pc_ans
+    local _pc_ans=""
     _pc_ans="$(trim_str "$_pc_raw")"
     _pc_ans="${_pc_ans,,}"
     if [ "${_pc_def,,}" = "y" ] || [ "${_pc_def,,}" = "yes" ]; then
         case "$_pc_ans" in
-            n|no) return 1 ;;
-            *) return 0 ;;
+            ""|y|yes) return 0 ;;
+            *) return 1 ;;
         esac
     else
         case "$_pc_ans" in
@@ -700,25 +897,54 @@ validate_npm_container() {
     [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]
 }
 
-validate_safe_path() {
+_normalize_check_path() {
     local raw="${1:-}"
-    [ -n "$raw" ] || return 1
-    case "$raw" in
-        *$'\n'*|*$'\r'*) return 1 ;;
-    esac
-    [[ "$raw" == /* ]] || return 1
-    local p
+    local p=""
     p="$(strip_trailing_slash "$raw")"
     while [[ "$p" == *//* ]]; do
         p="${p//\/\//\/}"
     done
     p="$(strip_trailing_slash "$p")"
+    printf '%s' "$p"
+}
+
+validate_safe_path() {
+    local raw="${1:-}"
+    [ -n "$raw" ] || return 1
+    case "$raw" in
+        *$'\n'*|*$'\r'*|*[[:cntrl:]]*) return 1 ;;
+    esac
+    [[ "$raw" == /* ]] || return 1
+    local p=""
+    p="$(_normalize_check_path "$raw")"
     case "$p" in
         */..|*/../*|*/.|*/./*) return 1 ;;
     esac
     [[ "$p" =~ ^/.+ ]] || return 1
     case "$p" in
-        /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run)
+        /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run|\
+        /usr/local|/usr/local/bin|/usr/local/sbin|/usr/bin|/usr/sbin|/usr/lib|/usr/lib64|\
+        /var/lib|/var/log|/var/run|/var/tmp|\
+        /etc/systemd|/etc/systemd/system|/etc/sysctl.d|/etc/ssh)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+validate_npm_out_dir() {
+    local raw="${1:-}"
+    validate_safe_path "$raw" || return 1
+    local p="" setip_clean="" cache_clean=""
+    p="$(_normalize_check_path "$raw")"
+    setip_clean="$(_normalize_check_path "${SETIP_DIR:-/opt/geoip}")"
+    cache_clean="$(_normalize_check_path "${CACHE_DIR:-/opt/geoip/cache}")"
+    if [ "$p" = "$setip_clean" ] || [ "$p" = "$cache_clean" ]; then
+        return 1
+    fi
+    case "$p" in
+        /etc/nginx|/etc/nginx/conf.d|/etc/nginx/sites-enabled|/etc/nginx/sites-available|/etc/nginx/modules-enabled|\
+        */nginx/proxy_host|*/nginx/redirection_host|*/nginx/dead_host|*/nginx/stream|*/nginx/custom)
             return 1
             ;;
     esac
@@ -726,14 +952,21 @@ validate_safe_path() {
 }
 
 validate_include_prefix() {
-    local p="${1:-}"
-    [ -n "$p" ] || return 1
-    [[ "$p" == /* ]] || return 1
-    [ "$p" != "/" ] || return 1
-    case "$p" in
-        *[[:space:]]*|*$'\r'*|*$'\n'*|*'"'*|*"'"*|*";"*|*..*)
+    local raw="${1:-}"
+    [ -n "$raw" ] || return 1
+    [[ "$raw" == /* ]] || return 1
+    case "$raw" in
+        *[[:cntrl:]]*|*[[:space:]]*|*$'\r'*|*$'\n'*|*'"'*|*"'"*|*";"*|*"#"*|*"{"*|*"}"*|*\$*|*\\*|*"*"*|*"?"*|*..*)
             return 1
             ;;
+    esac
+    local p=""
+    p="$(_normalize_check_path "$raw")"
+    if [ -z "$p" ] || [ "$p" = "/" ]; then
+        return 1
+    fi
+    case "$p" in
+        */.|*/./*) return 1 ;;
     esac
     return 0
 }
@@ -767,10 +1000,8 @@ normalize_port_list() {
 
 is_valid_npm_group_name() {
     local name="${1:-}"
-    [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || return 1
-    if [[ "$name" =~ ^[0-9]+$ ]]; then
-        return 1
-    fi
+    [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || return 1
+    [[ "$name" =~ [A-Za-z] ]] || return 1
     if is_port_target "$name"; then
         return 1
     fi
@@ -786,22 +1017,60 @@ is_valid_npm_group_name() {
 }
 
 validate_extra_allow() {
-    local val
+    local val=""
     val="$(normalize_list_input "${1:-}")"
     [ -z "$val" ] && return 0
-    EXTRA_VAL="$val" python3 - <<'PY'
-import ipaddress, os, sys
-raw = os.environ["EXTRA_VAL"].strip()
-for tok in raw.split():
-    try:
-        net = ipaddress.ip_network(tok, strict=False)
-    except ValueError:
-        sys.stderr.write(f"无效的 IP/CIDR: {tok}\n")
-        sys.exit(1)
-    if net.version != 4:
-        sys.stderr.write(f"EXTRA_ALLOW 仅支持 IPv4 地址或网段，不支持 IPv6: {tok}\n")
-        sys.exit(1)
-PY
+    local -a toks=()
+    local tok="" ip_part="" prefix_part=""
+    IFS=' ' read -ra toks <<< "$val" || true
+    for tok in ${toks[@]+"${toks[@]}"}; do
+        [ -z "$tok" ] && continue
+        if [[ "$tok" == *:* ]]; then
+            log_err "EXTRA_ALLOW 仅支持 IPv4 地址或网段，不支持 IPv6: ${tok}"
+            return 1
+        fi
+        if [[ "$tok" == */* ]]; then
+            if [[ "$tok" == */*/* ]]; then
+                log_err "无效的 IP/CIDR: ${tok}"
+                return 1
+            fi
+            ip_part="${tok%%/*}"
+            prefix_part="${tok#*/}"
+            if ! is_ipv4_addr "$ip_part"; then
+                log_err "无效的 IP/CIDR: ${tok}"
+                return 1
+            fi
+            if [ "$prefix_part" = "0" ]; then
+                log_err "EXTRA_ALLOW 禁止配置 /0 全网放行网段: ${tok}"
+                return 1
+            fi
+            if ! [[ "$prefix_part" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]; then
+                log_err "无效的 CIDR 掩码长度 (须为 1-32): ${tok}"
+                return 1
+            fi
+        else
+            ip_part="$tok"
+            prefix_part="32"
+            if ! is_ipv4_addr "$ip_part"; then
+                log_err "无效的 IP/CIDR: ${tok}"
+                return 1
+            fi
+        fi
+
+        local o1=0 o2=0 o3=0 o4=0
+        IFS='.' read -r o1 o2 o3 o4 <<< "$ip_part"
+        local ip_int=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
+        local mask_int=$(( (0xFFFFFFFF << (32 - prefix_part)) & 0xFFFFFFFF ))
+        local net_int=$(( ip_int & mask_int ))
+        local bcast_int=$(( net_int | ((~mask_int) & 0xFFFFFFFF) ))
+        local net_first=$(( (net_int >> 24) & 0xFF ))
+        local bcast_first=$(( (bcast_int >> 24) & 0xFF ))
+        if [ "$net_first" -eq 0 ] || [ "$net_first" -ge 224 ] || [ "$bcast_first" -ge 224 ]; then
+            log_err "EXTRA_ALLOW 不支持未指定/保留/多播/广播地址段: ${tok}"
+            return 1
+        fi
+    done
+    return 0
 }
 
 is_ipv4_addr() {
@@ -827,13 +1096,22 @@ is_valid_pf_host() {
     local host="${1:-}"
     [ -n "$host" ] || return 1
     if is_ipv4_addr "$host"; then
-        if [ "$host" = "0.0.0.0" ] || [[ "$host" == 127.* ]]; then
+        local o1=0 o2=0
+        IFS='.' read -r o1 o2 _ <<< "$host"
+        if [ "$o1" -eq 0 ] || [ "$o1" -eq 127 ] || [ "$o1" -ge 224 ]; then
+            return 1
+        fi
+        if [ "$o1" -eq 169 ] && [ "$o2" -eq 254 ]; then
             return 1
         fi
         return 0
     fi
+    if [[ "$host" != *.. ]] && [[ "$host" == *. ]]; then
+        host="${host%.}"
+    fi
+    [ -n "$host" ] || return 1
     [ "${#host}" -le 253 ] || return 1
-    [[ "$host" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+    [[ "$host" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
     [[ "$host" == .* || "$host" == *. || "$host" == *..* ]] && return 1
     local IFS='.'
     local -a labels=()
@@ -842,7 +1120,7 @@ is_valid_pf_host() {
     [ "${#labels[@]}" -ge 1 ] || return 1
     for lbl in "${labels[@]}"; do
         [ "${#lbl}" -ge 1 ] && [ "${#lbl}" -le 63 ] || return 1
-        [[ "$lbl" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || return 1
+        [[ "$lbl" =~ ^[A-Za-z0-9_]([A-Za-z0-9_-]*[A-Za-z0-9_])?$ ]] || return 1
     done
     local last_lbl="${labels[${#labels[@]}-1]}"
     [[ "$last_lbl" =~ [A-Za-z] ]] || return 1
@@ -917,7 +1195,8 @@ pf_port_proto_exists() {
         [ -z "$r" ] && continue
         IFS='|' read -r lport _ _ proto _ <<< "$r"
         lport="$(trim_str "$lport")"
-        proto="$(trim_str "${proto:-both}")"
+        proto="$(trim_str "$proto")"
+        proto="${proto:-both}"
         proto="${proto,,}"
         if [ "$lport" != "$check_port" ]; then
             continue
@@ -965,20 +1244,22 @@ detect_ssh_client_env() {
     while [ -n "$p" ] && [[ "$p" =~ ^[1-9][0-9]*$ ]] && [ "$p" -gt 1 ] && [ "$depth" -lt 16 ]; do
         depth=$((depth + 1))
         if [ -r "/proc/${p}/environ" ]; then
-            while IFS= read -r line || [ -n "$line" ]; do
+            while IFS= read -r -d '' line || [ -n "$line" ]; do
                 case "$line" in
                     SSH_CONNECTION=*)
                         if [ -z "$found_conn" ] && [ -n "${line#SSH_CONNECTION=}" ]; then
-                            found_conn="$line"
+                            found_conn="${line//$'\r'/}"
+                            found_conn="${found_conn%%$'\n'*}"
                         fi
                         ;;
                     SSH_CLIENT=*)
                         if [ -z "$found_cli" ] && [ -n "${line#SSH_CLIENT=}" ]; then
-                            found_cli="$line"
+                            found_cli="${line//$'\r'/}"
+                            found_cli="${found_cli%%$'\n'*}"
                         fi
                         ;;
                 esac
-            done < <({ tr '\0' '\n' < "/proc/${p}/environ"; } 2>/dev/null || true)
+            done 2>/dev/null < "/proc/${p}/environ" || true
             if [ -n "$found_conn" ]; then
                 printf '%s\n' "$found_conn"
                 return 0
@@ -1005,6 +1286,50 @@ detect_ssh_client_env() {
         fi
         p="$ppid"
     done
+    return 1
+}
+
+_parse_sshd_directive_port() {
+    local raw_line="${1:-}"
+    raw_line="${raw_line%$'\r'}"
+    raw_line="${raw_line%%#*}"
+    raw_line="${raw_line#"${raw_line%%[![:space:]]*}"}"
+    [ -n "$raw_line" ] || return 1
+
+    local kw="" rest="" addr_tok="" port_cand=""
+    if [[ "$raw_line" =~ ^([A-Za-z]+)[[:space:]=]+(.+)$ ]]; then
+        kw="${BASH_REMATCH[1],,}"
+        rest="${BASH_REMATCH[2]}"
+    else
+        return 1
+    fi
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    addr_tok="${rest%%[[:space:]]*}"
+    addr_tok="${addr_tok#\"}"
+    addr_tok="${addr_tok%\"}"
+
+    case "$kw" in
+        port)
+            if [[ "$addr_tok" =~ ^([0-9]+)$ ]]; then
+                port_cand="${BASH_REMATCH[1]}"
+            fi
+            ;;
+        listenaddress)
+            if [[ "$addr_tok" =~ ^\[[^]]+\]:([0-9]+)$ ]]; then
+                port_cand="${BASH_REMATCH[1]}"
+            elif [[ "$addr_tok" =~ ^[^:]+:([0-9]+)$ ]]; then
+                port_cand="${BASH_REMATCH[1]}"
+            fi
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    if [ -n "$port_cand" ] && is_valid_port "$port_cand"; then
+        printf '%s' "$port_cand"
+        return 0
+    fi
     return 1
 }
 
@@ -1049,26 +1374,32 @@ detect_ssh_ports() {
         fi
     fi
 
-    # 检查 systemd socket 激活模式（Ubuntu 22.10+/Debian ssh.socket）
+    # 检查 systemd socket 激活模式（Ubuntu 22.10+/Debian ssh.socket，兼容同行多 ListenStream）
     if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
-        local sock_unit sock_out sock_line
+        local sock_unit sock_out sock_line sock_tok
+        local -a sock_toks=()
         for sock_unit in ssh.socket sshd.socket; do
             if systemctl is-active -q "$sock_unit" 2>/dev/null; then
                 sock_out="$(systemctl show -p Listen --value "$sock_unit" 2>/dev/null || true)"
                 if [ -n "$sock_out" ]; then
                     while IFS= read -r sock_line || [ -n "$sock_line" ]; do
                         sock_line="${sock_line#Listen=}"
-                        sock_line="${sock_line%% *}"
-                        p=""
-                        if [[ "$sock_line" =~ ^([0-9]+)$ ]]; then
-                            p="${BASH_REMATCH[1]}"
-                        elif [[ "$sock_line" =~ :([0-9]+)$ ]]; then
-                            p="${BASH_REMATCH[1]}"
-                        fi
-                        if [ -n "$p" ] && is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
-                            seen[$p]=1
-                            ports+=("$p")
-                        fi
+                        sock_toks=()
+                        read -ra sock_toks <<< "$sock_line" || true
+                        for sock_tok in ${sock_toks[@]+"${sock_toks[@]}"}; do
+                            p=""
+                            if [[ "$sock_tok" =~ ^([0-9]+)$ ]]; then
+                                p="${BASH_REMATCH[1]}"
+                            elif [[ "$sock_tok" =~ ^\[[^]]+\]:([0-9]+)$ ]]; then
+                                p="${BASH_REMATCH[1]}"
+                            elif [[ "$sock_tok" =~ ^[^:()]+:([0-9]+)$ ]]; then
+                                p="${BASH_REMATCH[1]}"
+                            fi
+                            if [ -n "$p" ] && is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
+                                seen[$p]=1
+                                ports+=("$p")
+                            fi
+                        done
                     done <<< "$sock_out"
                 fi
             fi
@@ -1106,16 +1437,7 @@ detect_ssh_ports() {
         sshd_out="$(sshd -T 2>/dev/null || true)"
         if [ -n "$sshd_out" ]; then
             while IFS= read -r line || [ -n "$line" ]; do
-                line="${line%$'\r'}"
-                p=""
-                if [[ "$line" =~ ^[Pp]ort[[:space:]]+([0-9]+)$ ]]; then
-                    p="${BASH_REMATCH[1]}"
-                elif [[ "$line" =~ ^[Ll]isten[Aa]ddress[[:space:]]+\[[0-9A-Za-z:.%_-]+\]:([0-9]+)$ ]]; then
-                    p="${BASH_REMATCH[1]}"
-                elif [[ "$line" =~ ^[Ll]isten[Aa]ddress[[:space:]]+([0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]+)$ ]]; then
-                    p="${BASH_REMATCH[2]}"
-                fi
-                if [ -n "$p" ] && is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
+                if p="$(_parse_sshd_directive_port "$line")" && [ -z "${seen[$p]:-}" ]; then
                     seen[$p]=1
                     ports+=("$p")
                 fi
@@ -1144,17 +1466,7 @@ detect_ssh_ports() {
         fi
         for cfg in ${cfg_files[@]+"${cfg_files[@]}"}; do
             while IFS= read -r line || [ -n "$line" ]; do
-                line="${line%$'\r'}"
-                line="${line%%#*}"
-                p=""
-                if [[ "$line" =~ ^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]=]+([0-9]+)[[:space:]]*$ ]]; then
-                    p="${BASH_REMATCH[1]}"
-                elif [[ "$line" =~ ^[[:space:]]*[Ll][Ii][Ss][Tt][Ee][Nn][Aa][Dd][Dd][Rr][Ee][Ss][Ss][[:space:]=]+\[[0-9A-Za-z:.%_-]+\]:([0-9]+)[[:space:]]*$ ]]; then
-                    p="${BASH_REMATCH[1]}"
-                elif [[ "$line" =~ ^[[:space:]]*[Ll][Ii][Ss][Tt][Ee][Nn][Aa][Dd][Dd][Rr][Ee][Ss][Ss][[:space:]=]+([0-9]{1,3}\.){3}[0-9]{1,3}:([0-9]+)[[:space:]]*$ ]]; then
-                    p="${BASH_REMATCH[2]}"
-                fi
-                if [ -n "$p" ] && is_valid_port "$p" && [ -z "${seen[$p]:-}" ]; then
+                if p="$(_parse_sshd_directive_port "$line")" && [ -z "${seen[$p]:-}" ]; then
                     seen[$p]=1
                     ports+=("$p")
                 fi
@@ -1169,18 +1481,23 @@ detect_ssh_ports() {
     printf '%s\n' "${ports[*]}"
 }
 
-# 会话级缓存 SSH 端口检测结果（可通过 invalidate_session_caches 清空）
-detect_ssh_ports_cached() {
+# 在当前 Shell 预热 SSH 端口会话缓存（无参调用，禁止引用位置参数以免触发 SC2119/SC2120）
+ensure_ssh_ports_cached() {
     if [ -z "${CACHED_SSH_PORTS:-}" ]; then
         CACHED_SSH_PORTS="$(detect_ssh_ports 2>/dev/null || printf '22')"
         [ -n "$CACHED_SSH_PORTS" ] || CACHED_SSH_PORTS="22"
     fi
+}
+
+# 会话级缓存 SSH 端口检测结果（可通过 invalidate_session_caches 清空）
+detect_ssh_ports_cached() {
+    ensure_ssh_ports_cached
     printf '%s\n' "$CACHED_SSH_PORTS"
 }
 
 # ==================== 模块配置指纹与跨会话生效状态 ====================
 _hash_stdin_sha256() {
-    local out
+    local out=""
     if command -v sha256sum >/dev/null 2>&1; then
         out="$(sha256sum)" || return 1
         printf '%s\n' "${out%% *}"
@@ -1195,12 +1512,20 @@ _hash_stdin_sha256() {
 _header_nft_table_exists() {
     local fam="$1"
     local tbl="$2"
+    if [ "${_SETIP_NFT_SNAPSHOT_SET:-0}" = "1" ]; then
+        [ -n "${_SETIP_NFT_TABLES_SNAPSHOT:-}" ] || return 1
+        grep -qxF -- "table ${fam} ${tbl}" <<< "$_SETIP_NFT_TABLES_SNAPSHOT"
+        return $?
+    fi
     if declare -F _nft_table_exists >/dev/null 2>&1; then
         _nft_table_exists "$fam" "$tbl"
         return $?
     fi
     command -v nft >/dev/null 2>&1 || return 1
-    nft list tables 2>/dev/null | grep -qx "table ${fam} ${tbl}"
+    local tables_out=""
+    tables_out="$(nft list tables 2>/dev/null || true)"
+    [ -n "$tables_out" ] || return 1
+    grep -qxF -- "table ${fam} ${tbl}" <<< "$tables_out"
 }
 
 _has_fw_port_rules() {
@@ -1290,7 +1615,7 @@ read_applied_state() {
     if [ ! -f "$APPLIED_STATE_FILE" ] || [ ! -r "$APPLIED_STATE_FILE" ]; then
         return 0
     fi
-    local line key val
+    local line="" key="" val=""
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%$'\r'}"
         case "$line" in
@@ -1298,8 +1623,10 @@ read_applied_state() {
             *=*)
                 key="${line%%=*}"
                 val="${line#*=}"
-                key="$(trim_str "$key")"
-                val="$(trim_str "$val")"
+                key="${key#"${key%%[![:space:]]*}"}"
+                key="${key%"${key##*[![:space:]]}"}"
+                val="${val#"${val%%[![:space:]]*}"}"
+                val="${val%"${val##*[![:space:]]}"}"
                 if [[ "$val" == \"*\" ]] && [ "${#val}" -ge 2 ]; then
                     val="${val#\"}"
                     val="${val%\"}"
@@ -1318,23 +1645,35 @@ read_applied_state() {
 }
 
 write_applied_state_field() {
-    local key="${1:-}"
-    local val="${2:-}"
+    if [ "$#" -lt 2 ] || [ $(( $# % 2 )) -ne 0 ]; then
+        return 1
+    fi
     read_applied_state
-    case "$key" in
-        APPLIED_FW_HASH|fw) APPLIED_FW_HASH="$val" ;;
-        APPLIED_PF_HASH|pf) APPLIED_PF_HASH="$val" ;;
-        APPLIED_NPM_HASH|npm) APPLIED_NPM_HASH="$val" ;;
-        APPLIED_SSH_POLICY_HASH|ssh_policy_hash) APPLIED_SSH_POLICY_HASH="$val" ;;
-        APPLIED_AT|applied_at) APPLIED_AT="$val" ;;
-        *) return 1 ;;
-    esac
-    if [ "$key" != "APPLIED_AT" ] && [ "$key" != "applied_at" ]; then
-        APPLIED_AT="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+    local key="" val="" explicit_at=0
+    while [ "$#" -ge 2 ]; do
+        key="$1"
+        val="$2"
+        shift 2
+        case "$key" in
+            APPLIED_FW_HASH|fw) APPLIED_FW_HASH="$val" ;;
+            APPLIED_PF_HASH|pf) APPLIED_PF_HASH="$val" ;;
+            APPLIED_NPM_HASH|npm) APPLIED_NPM_HASH="$val" ;;
+            APPLIED_SSH_POLICY_HASH|ssh_policy_hash) APPLIED_SSH_POLICY_HASH="$val" ;;
+            APPLIED_AT|applied_at)
+                APPLIED_AT="$val"
+                explicit_at=1
+                ;;
+            *) return 1 ;;
+        esac
+    done
+    if [ "$explicit_at" -eq 0 ]; then
+        if ! printf -v APPLIED_AT '%(%Y-%m-%d %H:%M:%S)T' -1 2>/dev/null; then
+            APPLIED_AT="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+        fi
     fi
 
     mkdir -p "$SETIP_DIR" || return 1
-    local tmp_state
+    local tmp_state=""
     tmp_state="$(mktemp "${APPLIED_STATE_FILE}.tmp.XXXXXX")" || return 1
     if ! {
         printf 'APPLIED_FW_HASH="%s"\n' "$(escape_conf_val "$APPLIED_FW_HASH")"
@@ -1356,7 +1695,9 @@ write_applied_state_field() {
 # 对比当前模块配置与已生效状态，返回 0=有待应用改动，1=已同步
 module_is_dirty() {
     local mod="${1:-}"
-    read_applied_state
+    if [ "${_SETIP_PRELOADED_STATE:-0}" != "1" ]; then
+        read_applied_state
+    fi
     local cur_hash=""
     case "$mod" in
         fw)
@@ -1368,10 +1709,14 @@ module_is_dirty() {
                 has_rules=1
             fi
             if [ "$ENABLE_FW" != "yes" ] || [ "$has_rules" -eq 0 ]; then
-                [ "$table_loaded" -eq 1 ] && return 0
+                if [ "$table_loaded" -eq 1 ] || [ -f "$RULES_NFT" ]; then
+                    return 0
+                fi
                 return 1
             fi
-            [ "$table_loaded" -eq 0 ] && return 0
+            if [ -f "$FW_UNCONFIRMED_FILE" ] || [ "$table_loaded" -eq 0 ] || [ ! -s "$RULES_NFT" ]; then
+                return 0
+            fi
             cur_hash="$(compute_module_hash fw)" || return 0
             if [ -n "$APPLIED_FW_HASH" ] && [ "$cur_hash" = "$APPLIED_FW_HASH" ]; then
                 return 1
@@ -1387,10 +1732,14 @@ module_is_dirty() {
                 has_rules=1
             fi
             if [ "$ENABLE_PF" != "yes" ] || [ "$has_rules" -eq 0 ]; then
-                [ "$table_loaded" -eq 1 ] && return 0
+                if [ "$table_loaded" -eq 1 ] || [ -f "$PF_NFT" ]; then
+                    return 0
+                fi
                 return 1
             fi
-            [ "$table_loaded" -eq 0 ] && return 0
+            if [ "$table_loaded" -eq 0 ] || [ ! -s "$PF_NFT" ]; then
+                return 0
+            fi
             cur_hash="$(compute_module_hash pf)" || return 0
             if [ -n "$APPLIED_PF_HASH" ] && [ "$cur_hash" = "$APPLIED_PF_HASH" ]; then
                 return 1
@@ -1401,11 +1750,29 @@ module_is_dirty() {
             if [ "$ENABLE_NPM" != "yes" ]; then
                 return 1
             fi
-            local out_dir
+            local out_dir=""
             out_dir="$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
-            if [ -z "$out_dir" ] || [ ! -f "${out_dir}/china.conf" ]; then
+            if [ -z "$out_dir" ] || [ ! -s "${out_dir}/china.conf" ] || [ ! -s "${out_dir}/cn.conf" ]; then
                 return 0
             fi
+            if [ "$NPM_ALL_PROVINCES" = "yes" ]; then
+                local _sh=""
+                for _sh in "${!PROV_SHORT_TO_CODE[@]}"; do
+                    [ -s "${out_dir}/${_sh}.conf" ] || return 0
+                done
+            fi
+            local _r="" _trimmed_r="" _target=""
+            for _r in ${RULES[@]+"${RULES[@]}"}; do
+                _trimmed_r="$(trim_str "$_r")"
+                if [ -z "$_trimmed_r" ] || [[ "$_trimmed_r" == \#* ]]; then
+                    continue
+                fi
+                IFS='|' read -r _ _target <<< "$_trimmed_r"
+                _target="$(trim_str "$_target")"
+                if [ -n "$_target" ] && ! is_port_target "$_target"; then
+                    [ -s "${out_dir}/${_target}.conf" ] || return 0
+                fi
+            done
             cur_hash="$(compute_module_hash npm)" || return 0
             if [ -n "$APPLIED_NPM_HASH" ] && [ "$cur_hash" = "$APPLIED_NPM_HASH" ]; then
                 return 1
@@ -1419,6 +1786,20 @@ module_is_dirty() {
 }
 
 get_dirty_modules() {
+    read_applied_state
+    # shellcheck disable=SC2034
+    local _SETIP_PRELOADED_STATE=1
+    # shellcheck disable=SC2034
+    local _SETIP_NFT_TABLES_SNAPSHOT=""
+    # shellcheck disable=SC2034
+    local _SETIP_NFT_SNAPSHOT_SET=0
+    if command -v nft >/dev/null 2>&1; then
+        # shellcheck disable=SC2034
+        _SETIP_NFT_TABLES_SNAPSHOT="$(nft list tables 2>/dev/null || true)"
+        # shellcheck disable=SC2034
+        _SETIP_NFT_SNAPSHOT_SET=1
+    fi
+
     local -a dirty=()
     if module_is_dirty fw; then
         dirty+=("FW")
