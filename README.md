@@ -43,7 +43,7 @@
 
 ### 5. 零干扰已部署业务、可观测性与离线 IP 测试
 - `table inet setip_geoip` 始终采用 `policy accept`，前三条规则为 `ct state established,related accept`、`iifname "lo" accept` 与 `fib daddr type != local accept`，**仅对访问本机的显式配置端口生效**，Docker 容器出站流量及未配置的 Web / 面板 / 容器端口完全不受影响。
-- 所有 `nftables` 放行、丢弃、DNAT 与 Masquerade 规则内置零开销 `counter` 命中计数，`setip status` 与菜单 `4` 实时汇总内核 `ip_forward` 状态、`DOCKER-USER` 放行巡检、域名解析 IP 与规则命中包数。
+- 核心 `nftables` 规则（额外白名单放行、地区与 IPv6 拦截丢弃、DNAT 与 Masquerade）内置零开销 `counter` 命中计数，`setip status` 与菜单 `4` 实时汇总内核 `ip_forward` 状态、`DOCKER-USER` 放行巡检、域名解析 IP 与规则命中包数。
 - 内置离线 IP 诊断工具 **`setip test <IP> [端口]`**（及菜单 `4 -> 2`），毫秒级离线查询任意 IP 的归属省份、内网/白名单命中状态，以及各受限端口与 NPM 组的 `ALLOW` / `DROP` 判定结果。
 - 禁用开关或清空规则时**立即删除对应的 nftables 表及 `DOCKER-USER` 兼容规则**，绝不留僵死规则；开机自启服务 `setip-geoip.service` 对防火墙与端口转发规则独立容错加载，互不阻断。
 
@@ -58,7 +58,7 @@
 
 直接运行 `setip` 进入精简重组后的 **6 项高内聚中文主菜单**（保留 `1` / `2` / `3` 肌肉记忆）：
 
-1. **端口地区限制（防火墙）**：添加 / 修改 / 删除端口地区规则（默认回车快选当前 SSH 端口，支持空格或逗号分隔多端口如 `55822,8096`）、总开关、防火墙策略（IPv6 策略 `drop`/`ignore`、内网放行 `LOCAL_ALLOW`、SSH 60 秒回滚开关与超时）
+1. **端口地区限制（防火墙）**：添加 / 修改 / 删除端口地区规则（默认回车快选当前 SSH 端口，支持空格或逗号分隔多端口如 `55822,8096`）、总开关、防火墙策略（IPv6 策略 `drop`/`ignore`、内网放行 `LOCAL_ALLOW` 含 RFC1918 私网/回环/链路本地及 `100.64.0.0/10` Tailscale 等网段、SSH 60 秒回滚开关与超时）
 2. **端口转发加速（Emby 等）**：添加 / 修改 / 删除端口转发（TCP / UDP / TCP+UDP、同端口分协议共存、域名 2-3 秒 DNS 试解析、列表直显当前解析 IP）、管理已有转发端口的地区限制、总开关、手动触发 `pf-refresh` 与 5 分钟自动刷新开关（`PF_DNS_CRON`）
 3. **NPM 站点地区规则**：开关 NPM、自动检测或手动修改安装目录、一键切换 443 端口策略（`1` NPM 按站点 vs `2` 防火墙全局）、添加 / 修改 / 删除多省合并自定义组、查看 NPM 引用清单与站点引用（原主菜单 4）、全 34 省规则生成开关（`NPM_ALL_PROVINCES`）
 4. **状态诊断与 IP 测试**：查看当前详细状态与实时健康诊断（`ip_forward`、`DOCKER-USER`、`counter` 计数与解析 IP）、交互式测试任意 IP 归属省与端口放行结果、查看最近更新与 DNS 日志
@@ -73,8 +73,9 @@
 ```bash
 setip                                    # 启动交互式管理菜单
 setip apply                              # 更新 IP 库并全量应用防火墙、端口转发与 NPM 规则
-setip apply --fw [--refresh] [--force]   # 仅应用防火墙（默认优先复用本地缓存，--refresh 强制联网刷新）
-setip apply --pf                         # 仅应用端口转发加速（零 IP 下载，不触碰防火墙）
+setip apply --cache                      # 优先复用本地缓存秒级全量应用（不强制重下 IP 库）
+setip apply --fw [--refresh] [--force]   # 仅应用防火墙（默认优先复用本地缓存，可与 --pf/--npm 组合）
+setip apply --pf [--force]               # 仅应用端口转发加速（零 IP 下载，不触碰防火墙）
 setip apply --npm [--refresh]            # 仅应用 NPM 地区规则（默认优先复用本地缓存）
 setip apply --force                      # 跳过 SSH 防锁死拦截强制应用
 setip update                             # 强制联网更新 IP 库并全量应用（供 crontab 自动调用）
@@ -136,7 +137,7 @@ setip --help                             # 查看帮助信息
 | 10 | 江苏 | `js` | 320000 | 27 | 陕西 | `sn` | 610000 |
 | 11 | 浙江 | `zj` | 330000 | 28 | 甘肃 | `gs` | 620000 |
 | 12 | 安徽 | `ah` | 340000 | 29 | 青海 | `qh` | 630000 |
-| 13 | 福建 | `fj` | 350000 | 30 | 宁夏 | `nx` | 640000 |
+| 13 | 福建 | `fj` | 350000 | 30 | ニ夏 | `nx` | 640000 |
 | 14 | 江西 | `jx` | 360000 | 31 | 新疆 | `xj` | 650000 |
 | 15 | 山东 | `sd` | 370000 | 32 | 台湾 | `tw` | 710000 |
 | 16 | 河南 | `ha` | 410000 | 33 | 香港 | `hk` | 810000 |
@@ -185,7 +186,7 @@ setip cleanup-legacy
 setip uninstall
 ```
 
-（自动化场景可使用 `setip uninstall --yes`；非交互模式下未传入 `--yes` 会安全中止）。卸载采用 best-effort 清理：清空 `table inet setip_geoip` 与 `table ip setip_forward`（含 `DOCKER-USER` 中的 `setip-forward` 兼容规则）、移除 `/etc/sysctl.d/99-setip-forward.conf`、停止并删除 `setip-geoip.service`、彻底移除全部 `setip` 定时任务（含带引号路径条目，不误伤用户其他任务）、删除 `/opt/geoip` 与 `/usr/local/bin/setip`。NPM 数据目录中的 `.conf` 文件默认保留以防影响正在引用的反代站点，不再需要时可手动删除；若主机仍存在旧版 `geoip_region` / `geoip_all` nftables 表，卸载时会发出提醒（请通过 `setip cleanup-legacy` 清理）。
+（自动化场景可使用 `setip uninstall --yes`；非交互模式下未传入 `--yes` 会安全中止）。卸载采用 best-effort 清理：清空 `table inet setip_geoip` 与 `table ip setip_forward`（含 `DOCKER-USER` 中的 `setip-forward` 兼容规则）、移除 `/etc/sysctl.d/99-setip-forward.conf`、停止并删除 `setip-geoip.service`、彻底移除全部 `setip` 定时任务（含带引号路径条目，不误伤用户其他任务）、删除 `/opt/geoip` 与 `/usr/local/bin/setip`。NPM 数据目录中的 `.conf` 文件默认保留以防影响正在引用的反代站点，不再需要时可手动删除；若主机仍存在旧版 `geoip_region` / `geoip_all` nftables 表，卸载时会发出提醒（可在卸载前执行 `setip cleanup-legacy` 清理，或卸载后执行 `nft delete table inet geoip_region` / `geoip_all` 手动清除）。
 
 ### 开发者源码构建
 
