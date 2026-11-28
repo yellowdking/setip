@@ -680,6 +680,7 @@ collect_proxy_host_ref_map() {
                 || [ "$clean_dir" = "geoip" ] \
                 || [[ "$clean_dir" == */geoip ]]; then
                 for cand in ${cand_confs[@]+"${cand_confs[@]}"}; do
+                    # shellcheck disable=SC2053
                     if [[ "$cand" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] && [[ "$cand" == $inc_base ]]; then
                         if [[ "${emitted_for_base[$cand]:-}" != *$'\n'"${inc_file}"$'\n'* ]]; then
                             emitted_for_base[$cand]="${emitted_for_base[$cand]:-}"$'\n'"${inc_file}"$'\n'

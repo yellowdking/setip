@@ -582,7 +582,7 @@ uninstall_setip() {
     orig_systemd_dir="$SETIP_SYSTEMD_DIR"
     npm_out_dir_hint="$NPM_OUT_DIR"
 
-    if [ -f "$CONF_FILE" ] && [ ! -r "$CONF_FILE" ]; then
+    if [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ]; then
         local parsed_npm_dir=""
         parsed_npm_dir="$(
             set +e +u
