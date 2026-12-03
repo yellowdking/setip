@@ -698,7 +698,10 @@ if [ "${1:-}" = "--direct" ]; then
     sf="${MOCK_STATE}/firewalld_direct.txt"
     case "$op" in
         --query-rule)
-            [ -f "$sf" ] && grep -qxF -- "$rule" "$sf"
+            if [ -f "$sf" ] && grep -qxF -- "$rule" "$sf"; then
+                exit 0
+            fi
+            exit 1
             ;;
         --add-rule)
             touch "$sf"
@@ -2275,7 +2278,7 @@ assert_contains "$pod_det_out" "npm-pod" "podman detect-npm 识别容器 npm-pod
 write_conf "yes" "no" "no" "" '    "gx|55822"' ""
 sed -i 's/^NPM_RUNTIME=.*/NPM_RUNTIME="podman"/' "${MOCK_SETIP_DIR}/geoip.conf"
 sed -i 's/^NPM_CONTAINER=.*/NPM_CONTAINER="npm-pod"/' "${MOCK_SETIP_DIR}/geoip.conf"
-rm -f "${MOCK_STATE}/podman_nginx_reloaded" "${MOCK_NPM_DATA}/geoip/gx.conf"
+rm -f "${MOCK_STATE}/podman_nginx_reloaded" "${MOCK_NPM_DATA}/geoip/china.conf"
 PATH="${MOCK_BIN_PODMAN}:${ORIG_SYS_PATH}" SETIP_MOCK_PODMAN=1 "$SETIP_SH" apply --npm </dev/null >/dev/null
 assert_file_exists "${MOCK_STATE}/podman_nginx_reloaded" "podman 运行时成功触发 podman exec nginx -s reload"
 
