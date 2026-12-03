@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/build.py and src/engine.py (v1.4.0)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+SRC_DIR = REPO_ROOT / "src"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+import build  # noqa: E402
+import engine  # noqa: E402
+
+
+def _write_sample_ip_cache(cache_dir: Path) -> None:
+    """Populate a minimal IP cache and Cloudflare CIDR fixture directory."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "110000.txt").write_text(
+        "\n".join(f"114.{i}.0.0/24" for i in range(1, 7)) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cache_dir / "440000.txt").write_text(
+        "\n".join(f"59.36.{i}.0/24" for i in range(1, 7)) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cache_dir / "450000.txt").write_text(
+        "\n".join(
+            [
+                "116.10.0.0/24",
+                "116.10.1.0/24",
+                "116.10.2.0/24",
+                "116.10.3.0/24",
+                "116.20.0.0/24",
+                "116.22.0.0/24",
+                "116.24.0.0/24",
+                "116.26.0.0/24",
+                "116.28.0.0/24",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cache_dir / "china.txt").write_text(
+        "\n".join(["116.10.0.0/22"] + [f"110.{i}.0.0/24" for i in range(1, 7)]) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cache_dir / "cn.txt").write_text(
+        "\n".join(["116.10.0.0/22"] + [f"111.{i}.0.0/24" for i in range(1, 7)]) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cache_dir / "cf-ips-v4.txt").write_text(
+        "\n".join(
+            [
+                "173.245.48.0/20",
+                "103.21.244.0/22",
+                "103.22.200.0/22",
+                "103.31.4.0/22",
+                "141.101.64.0/18",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (cache_dir / "cf-ips-v6.txt").write_text(
+        "\n".join(
+            [
+                "2400:cb00::/32",
+                "2606:4700::/32",
+                "2803:f800::/32",
+                "2405:b500::/32",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _run_engine_with_env(env_updates: dict[str, str]) -> tuple[str, str]:
+    """Invoke engine.main() with isolated env vars and capture stdout/stderr."""
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("SETIP_")
+        and k
+        not in {
+            "SSH_CONNECTION",
+            "SSH_CLIENT",
+            "EXTRA_ALLOW",
+            "RULES_STR",
+            "PF_RULES_STR",
+            "OUT_NFT",
+            "OUT_PF_NFT",
+            "OUT_META",
+            "OUT_META_TSV",
+            "OUT_PF_DNS_STATE",
+            "PF_DNS_CACHE_FILE",
+            "GEN_NPM",
+            "SRC_DIR",
+            "TEST_IP",
+            "TEST_PORT",
+        }
+    }
+    base_env.update(env_updates)
+    with mock.patch.dict(os.environ, base_env, clear=True):
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            engine.main()
+    return stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+class TestBuildScript(unittest.TestCase):
+    """Tests for scripts/build.py."""
+
+    def test_build_with_sourcemap_structure_and_encoding(self) -> None:
+        built, segments = build.build_with_sourcemap(REPO_ROOT)
+        self.assertNotIn(b"\r", built)
+        self.assertFalse(built.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(build.EMBED_MARKER.encode("utf-8"), built)
+        self.assertTrue(built.startswith(b"#!/bin/bash\n"))
+        self.assertIn(b'SETIP_VERSION="', built)
+
+        total_lines = built.count(b"\n")
+        self.assertGreater(total_lines, 1000)
+
+        src_files = [seg[2] for seg in segments]
+        self.assertIn("src/header.sh", src_files)
+        self.assertIn("src/fw_forward.sh", src_files)
+        self.assertIn("src/engine.py", src_files)
+        self.assertIn("src/npm.sh", src_files)
+        self.assertIn("src/ui.sh", src_files)
+        self.assertIn("src/cli.sh", src_files)
+
+        # Ensure segments are monotonically increasing and non-overlapping
+        prev_end = 0
+        for out_start, out_end, _, src_start in segments:
+            self.assertGreater(out_start, prev_end)
+            self.assertGreaterEqual(out_end, out_start)
+            self.assertGreaterEqual(src_start, 1)
+            prev_end = out_end
+        self.assertEqual(prev_end, total_lines)
+
+    def test_verify_unique_bash_functions_rejects_duplicates(self) -> None:
+        build.verify_unique_bash_functions(
+            [
+                ("src/a.sh", "alpha_fn() {\n  echo 1\n}\n"),
+                ("src/b.sh", "beta_fn() {\n  echo 2\n}\n"),
+            ]
+        )
+        with self.assertRaises(ValueError) as ctx:
+            build.verify_unique_bash_functions(
+                [
+                    ("src/a.sh", "dup_fn() {\n  echo 1\n}\n"),
+                    ("src/b.sh", "dup_fn() {\n  echo 2\n}\n"),
+                ]
+            )
+        self.assertIn("dup_fn", str(ctx.exception))
+
+    def test_verify_province_consistency(self) -> None:
+        header_text = build.read_lf(SRC_DIR / "header.sh")
+        engine_text = build.read_lf(SRC_DIR / "engine.py")
+        build.verify_province_consistency(header_text, engine_text)
+
+        bad_engine = engine_text.replace('("450000", "广西", "gx")', '("450000", "广西", "zz")', 1)
+        with self.assertRaises(ValueError):
+            build.verify_province_consistency(header_text, bad_engine)
+
+    def test_map_source_mapping_cli_and_resolver(self) -> None:
+        built, segments = build.build_with_sourcemap(REPO_ROOT)
+        total_lines = built.count(b"\n")
+
+        # Line 1 -> src/header.sh:1
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = build.main(["--map", "1"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "setip.sh:1 -> src/header.sh:1")
+
+        # Embedded engine.py segment
+        eng_seg = next(seg for seg in segments if seg[2] == "src/engine.py")
+        mapped_eng = build.resolve_source_line(eng_seg[0], total_lines, segments)
+        self.assertEqual(mapped_eng, f"setip.sh:{eng_seg[0]} -> src/engine.py:1")
+
+        # cli.sh segment
+        cli_seg = next(seg for seg in segments if seg[2] == "src/cli.sh")
+        mapped_cli = build.resolve_source_line(cli_seg[0], total_lines, segments)
+        self.assertIn("-> src/cli.sh:", mapped_cli)
+
+        # Separator blank line between header.sh and fw_forward.sh
+        sep_line = segments[0][1] + 1
+        mapped_sep = build.resolve_source_line(sep_line, total_lines, segments)
+        self.assertIn("<module separator blank line", mapped_sep)
+
+        # Out-of-range line fails cleanly
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            bad_rc = build.main(["--map", str(total_lines + 100)])
+        self.assertEqual(bad_rc, 1)
+
+
+class TestEngineV140(unittest.TestCase):
+    """Tests for src/engine.py v1.4.0 capabilities."""
+
+    def setUp(self) -> None:
+        engine._FILE_NETS_CACHE.clear()
+        engine._FILE_INTERVALS_CACHE.clear()
+        engine._FILE_WARNED_KEYS.clear()
+        engine._COLLAPSED_CACHE.clear()
+
+    def test_on_off_rules_and_conflict_skipping(self) -> None:
+        # FW & NPM on/off coexistence
+        fw_entries, npm_entries = engine.parse_rules_entries(
+            "\n".join(
+                [
+                    "gx|55822|on",
+                    "gd|55822|off",
+                    "gx|grp1|on",
+                    "gd|grp1|off",
+                ]
+            )
+        )
+        self.assertEqual(len(fw_entries), 1)
+        self.assertEqual(fw_entries[0][1], ["55822"])
+        self.assertEqual(fw_entries[0][2], ["gx"])
+        self.assertEqual(len(npm_entries), 1)
+        self.assertEqual(npm_entries[0], ("grp1", ["gx"]))
+
+        # Active duplicate still fails
+        with self.assertRaises(SystemExit):
+            engine.parse_rules_entries("gx|55822|on\ngd|55822")
+
+        # Invalid state / field count fails
+        with self.assertRaises(SystemExit):
+            engine.parse_rules_entries("gx|55822|paused")
+        with self.assertRaises(SystemExit):
+            engine.parse_rules_entries("gx|55822|on|extra")
+
+        # PF primary on + backup off coexistence
+        pf_rules, pf_dns = engine.parse_and_resolve_pf_rules(
+            "\n".join(
+                [
+                    "8096|198.51.100.10|8096|tcp|primary|on",
+                    "8096|198.51.100.20|8096|tcp|backup|off",
+                    "8097|198.51.100.30|8097|udp",
+                ]
+            ),
+            {},
+            {},
+            detected_ssh_ports={"22"},
+            force=False,
+        )
+        self.assertEqual(pf_dns, {})
+        self.assertEqual(len(pf_rules), 2)
+        self.assertEqual(pf_rules[0]["name"], "primary")
+        self.assertEqual(pf_rules[1]["lport"], "8097")
+
+        # Off rule on SSH port does not trigger SSH block
+        pf_ssh_off, _ = engine.parse_and_resolve_pf_rules(
+            "22|198.51.100.10|22|tcp|ssh_bak|off",
+            {},
+            {},
+            detected_ssh_ports={"22"},
+            force=False,
+        )
+        self.assertEqual(pf_ssh_off, [])
+
+        with self.assertRaises(SystemExit):
+            engine.parse_and_resolve_pf_rules(
+                "8096|198.51.100.10|8096|tcp|bad|disabled",
+                {},
+                {},
+            )
+
+    def test_ipv6_extra_allow_generate_test_ip_and_ssh(self) -> None:
+        extra_v4, extra_v6 = engine.parse_extra_allow_v4_v6("1.2.3.4, 2001:db8::1, 240e::/32")
+        self.assertEqual([str(n) for n in extra_v4], ["1.2.3.4/32"])
+        self.assertEqual([str(n) for n in extra_v6], ["2001:db8::1/128", "240e::/32"])
+
+        for bad_val in ("::/0", "::/128", "::", "ff02::1", "2001:db8::/129", "0.0.0.0/0"):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(SystemExit):
+                    engine.parse_extra_allow_v4_v6(bad_val)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            _write_sample_ip_cache(cache)
+            gen_npm = root / "gen_npm"
+            out_nft = root / "fw-rules.nft"
+            out_meta = root / "meta.json"
+
+            _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "generate",
+                    "SRC_DIR": str(cache),
+                    "GEN_NPM": str(gen_npm),
+                    "OUT_NFT": str(out_nft),
+                    "OUT_META": str(out_meta),
+                    "ENABLE_FW": "yes",
+                    "ENABLE_NPM": "yes",
+                    "NPM_ALL_PROVINCES": "no",
+                    "ENABLE_PF": "no",
+                    "IPV6_MODE": "drop",
+                    "LOCAL_ALLOW": "yes",
+                    "EXTRA_ALLOW": "2001:db8::1,240e::/32",
+                    "RULES_STR": "gx|55822\ngx|custom_grp",
+                    "SSH_CONNECTION": "2001:db8::1 40000 ::1 55822",
+                    "SETIP_SSHD_PORT_HINT": "55822",
+                }
+            )
+
+            nft_txt = out_nft.read_text(encoding="utf-8")
+            self.assertIn("set extra6", nft_txt)
+            self.assertIn("type ipv6_addr", nft_txt)
+            self.assertIn("2001:db8::1/128", nft_txt)
+            self.assertIn("240e::/32", nft_txt)
+            self.assertIn("ip6 saddr @extra6 counter accept", nft_txt)
+            self.assertLess(
+                nft_txt.index("ip6 saddr @extra6 counter accept"),
+                nft_txt.index("meta nfproto ipv6 tcp dport 55822 counter drop"),
+            )
+
+            npm_txt = (gen_npm / "custom_grp.conf").read_text(encoding="utf-8")
+            self.assertIn("allow 2001:db8::1/128;", npm_txt)
+            self.assertIn("allow 240e::/32;", npm_txt)
+            self.assertTrue(npm_txt.strip().endswith("deny all;"))
+
+            meta = json.loads(out_meta.read_text(encoding="utf-8"))
+            self.assertTrue(meta["ssh_port_covered"])
+            self.assertEqual(meta["ssh_risk"], "none")
+
+            # Unlisted IPv6 SSH client triggers ipv6_drop risk
+            out_meta_bad = root / "meta_bad.json"
+            _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "generate",
+                    "SRC_DIR": str(cache),
+                    "GEN_NPM": str(gen_npm),
+                    "OUT_NFT": str(out_nft),
+                    "OUT_META": str(out_meta_bad),
+                    "ENABLE_FW": "yes",
+                    "ENABLE_NPM": "no",
+                    "ENABLE_PF": "no",
+                    "IPV6_MODE": "drop",
+                    "EXTRA_ALLOW": "2001:db8::1",
+                    "RULES_STR": "gx|55822",
+                    "SSH_CONNECTION": "2001:db8::99 40000 ::1 55822",
+                }
+            )
+            meta_bad = json.loads(out_meta_bad.read_text(encoding="utf-8"))
+            self.assertEqual(meta_bad["ssh_risk"], "ipv6_drop")
+
+            # test_ip IPv6 allow vs drop
+            out_allow, _ = _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "test_ip",
+                    "SRC_DIR": str(cache),
+                    "ENABLE_FW": "yes",
+                    "ENABLE_NPM": "yes",
+                    "NPM_ALL_PROVINCES": "no",
+                    "IPV6_MODE": "drop",
+                    "EXTRA_ALLOW": "2001:db8::1,240e::/32",
+                    "RULES_STR": "gx|55822",
+                    "TEST_IP": "2001:db8::1",
+                    "TEST_PORT": "55822",
+                }
+            )
+            self.assertIn("ALLOW", out_allow)
+
+            out_drop, _ = _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "test_ip",
+                    "SRC_DIR": str(cache),
+                    "ENABLE_FW": "yes",
+                    "ENABLE_NPM": "no",
+                    "IPV6_MODE": "drop",
+                    "EXTRA_ALLOW": "2001:db8::1",
+                    "RULES_STR": "gx|55822",
+                    "TEST_IP": "2001:db8::2",
+                    "TEST_PORT": "55822",
+                }
+            )
+            self.assertIn("DROP", out_drop)
+
+    def test_pf_port_ranges_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_pf = root / "pf-rules.nft"
+            _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "generate",
+                    "PF_ONLY": "1",
+                    "ENABLE_PF": "yes",
+                    "OUT_PF_NFT": str(out_pf),
+                    "PF_RULES_STR": "\n".join(
+                        [
+                            "50000-50010|198.51.100.10|same|both|range_same",
+                            "51000-51002|198.51.100.20|52000-52002|tcp|range_offset",
+                            "53000-53005|198.51.100.30|8080|tcp|range_m2o",
+                        ]
+                    ),
+                }
+            )
+            pf_txt = out_pf.read_text(encoding="utf-8")
+
+            # 1:1 range MUST emit dnat to <ip> WITHOUT :port
+            self.assertIn(
+                "fib daddr type local tcp dport 50000-50010 ct mark set ct mark | 0x5e710000 counter dnat to 198.51.100.10\n",
+                pf_txt,
+            )
+            self.assertIn(
+                "fib daddr type local udp dport 50000-50010 ct mark set ct mark | 0x5e710000 counter dnat to 198.51.100.10\n",
+                pf_txt,
+            )
+            self.assertNotIn("198.51.100.10:50000", pf_txt)
+            self.assertIn(
+                "ct mark & 0xffff0000 == 0x5e710000 ip daddr 198.51.100.10 tcp dport 50000-50010 counter masquerade",
+                pf_txt,
+            )
+
+            # Offset range emits dport map
+            self.assertIn("dport map", pf_txt)
+            self.assertIn("51000 : 52000", pf_txt)
+            self.assertIn("51002 : 52002", pf_txt)
+            self.assertIn(
+                "ct mark & 0xffff0000 == 0x5e710000 ip daddr 198.51.100.20 tcp dport 52000-52002 counter masquerade",
+                pf_txt,
+            )
+
+            # Many-to-one range emits :8080
+            self.assertIn("counter dnat to 198.51.100.30:8080", pf_txt)
+            self.assertIn(
+                "ct mark & 0xffff0000 == 0x5e710000 ip daddr 198.51.100.30 tcp dport 8080 counter masquerade",
+                pf_txt,
+            )
+
+        # Reject >256 offset range
+        with self.assertRaises(SystemExit):
+            engine.parse_and_resolve_pf_rules(
+                "50000-50300|198.51.100.10|51000-51300|tcp|too_big",
+                {},
+                {},
+            )
+
+        # Reject overlapping PF ranges on same proto
+        with self.assertRaises(SystemExit):
+            engine.parse_and_resolve_pf_rules(
+                "50000-50010|198.51.100.10|same|tcp|r1\n50005-50015|198.51.100.20|same|tcp|r2",
+                {},
+                {},
+            )
+
+        # Reject asymmetric width or >65535
+        with self.assertRaises(SystemExit):
+            engine.parse_and_resolve_pf_rules(
+                "50000-50010|198.51.100.10|51000-51005|tcp|asym",
+                {},
+                {},
+            )
+        with self.assertRaises(SystemExit):
+            engine.parse_and_resolve_pf_rules(
+                "65530-65540|198.51.100.10|same|tcp|overflow",
+                {},
+                {},
+            )
+
+    def test_fw_port_ranges_and_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            _write_sample_ip_cache(cache)
+            out_nft = root / "fw-rules.nft"
+
+            _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "generate",
+                    "SRC_DIR": str(cache),
+                    "OUT_NFT": str(out_nft),
+                    "ENABLE_FW": "yes",
+                    "ENABLE_NPM": "no",
+                    "ENABLE_PF": "no",
+                    "RULES_STR": "gx|50000-50010,8096",
+                }
+            )
+            nft_txt = out_nft.read_text(encoding="utf-8")
+            self.assertIn("tcp dport { 50000-50010, 8096 } ip saddr != @fw_1 counter drop", nft_txt)
+
+            # test_ip matches port inside range
+            out_test, _ = _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "test_ip",
+                    "SRC_DIR": str(cache),
+                    "ENABLE_FW": "yes",
+                    "ENABLE_NPM": "no",
+                    "RULES_STR": "gx|50000-50010",
+                    "TEST_IP": "8.8.8.8",
+                    "TEST_PORT": "50005",
+                }
+            )
+            self.assertIn("DROP", out_test)
+
+        # Overlapping FW port ranges rejected
+        with self.assertRaises(SystemExit):
+            engine.parse_rules_entries("gx|50000-50010\ngd|50005-50020")
+
+    def test_cloudflare_realip_generation_and_bad_cidr_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            _write_sample_ip_cache(cache)
+            gen_npm = root / "gen_npm"
+
+            _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "generate",
+                    "SRC_DIR": str(cache),
+                    "GEN_NPM": str(gen_npm),
+                    "ENABLE_FW": "no",
+                    "ENABLE_NPM": "yes",
+                    "NPM_ALL_PROVINCES": "no",
+                    "NPM_CF_REALIP": "yes",
+                    "ENABLE_PF": "no",
+                    "RULES_STR": "",
+                }
+            )
+            cf_conf = (gen_npm / "cloudflare-realip.conf").read_text(encoding="utf-8")
+            self.assertTrue(cf_conf.startswith("# GeoIP: cloudflare-realip [Cloudflare Real-IP]"))
+            self.assertIn("set_real_ip_from 173.245.48.0/20;", cf_conf)
+            self.assertIn("set_real_ip_from 2400:cb00::/32;", cf_conf)
+            self.assertIn("real_ip_header CF-Connecting-IP;", cf_conf)
+
+            # Reject bad CIDR / private CIDR / 0.0.0.0/0
+            for bad_v4 in (
+                "0.0.0.0/0\n173.245.48.0/20\n103.21.244.0/22\n103.22.200.0/22\n103.31.4.0/22\n",
+                "10.0.0.0/8\n173.245.48.0/20\n103.21.244.0/22\n103.22.200.0/22\n103.31.4.0/22\n",
+                "<html>error</html>\n",
+            ):
+                (cache / "cf-ips-v4.txt").write_text(bad_v4, encoding="utf-8", newline="\n")
+                with self.assertRaises(SystemExit):
+                    _run_engine_with_env(
+                        {
+                            "SETIP_ENGINE_MODE": "generate",
+                            "SRC_DIR": str(cache),
+                            "GEN_NPM": str(gen_npm),
+                            "ENABLE_FW": "no",
+                            "ENABLE_NPM": "yes",
+                            "NPM_ALL_PROVINCES": "no",
+                            "NPM_CF_REALIP": "yes",
+                            "ENABLE_PF": "no",
+                        }
+                    )
+
+    def test_meta_tsv_14_columns_pf_dns_diff_and_stale_udp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_json = root / "pf-dns.json"
+            cache_json.write_text('{"emby.example.com": "203.0.113.10"}\n', encoding="utf-8")
+            out_tsv = root / "meta.tsv"
+            out_pf = root / "pf-rules.nft"
+
+            _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "generate",
+                    "PF_ONLY": "1",
+                    "ENABLE_PF": "yes",
+                    "OUT_PF_NFT": str(out_pf),
+                    "OUT_META_TSV": str(out_tsv),
+                    "PF_DNS_CACHE_FILE": str(cache_json),
+                    "PF_RULES_STR": "8096|emby.example.com|8096|both|emby",
+                    "SETIP_MOCK_DNS_MAP": '{"emby.example.com":"203.0.113.20"}',
+                }
+            )
+            cols = out_tsv.read_text(encoding="utf-8").rstrip("\n").split("\t")
+            self.assertEqual(len(cols), 14)
+            self.assertIn("emby.example.com:203.0.113.10->203.0.113.20", cols[12])
+            self.assertIn("8096|203.0.113.10", cols[13])
+
+    def test_doctor_probe_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_json = root / "pf-dns.json"
+            cache_json.write_text('{"emby.example.com": "203.0.113.10"}\n', encoding="utf-8")
+            stdout, _ = _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "doctor_probe",
+                    "PF_DNS_CACHE_FILE": str(cache_json),
+                    "PF_RULES_STR": "\n".join(
+                        [
+                            "8096|emby.example.com|8096|tcp|emby",
+                            "8443|198.51.100.20|8443|both|media",
+                            "9000|198.51.100.30|9000|udp|udp_only",
+                            "9001|missing.invalid|9001|tcp|bad_dns",
+                        ]
+                    ),
+                    "SETIP_MOCK_DNS_MAP": '{"emby.example.com":"203.0.113.20"}',
+                    "SETIP_MOCK_TCP_PROBE": "203.0.113.20:8096=28,198.51.100.20:8443=timeout",
+                }
+            )
+            rows = [line.split("\t") for line in stdout.strip().splitlines() if line.strip()]
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                self.assertEqual(len(row), 9)
+            self.assertEqual(rows[0][0], "8096")
+            self.assertEqual(rows[0][3], "203.0.113.20")
+            self.assertIn("203.0.113.10", rows[0][6])
+            self.assertEqual(rows[0][7], "ok")
+            self.assertEqual(rows[0][8], "28")
+
+            self.assertEqual(rows[1][0], "8443")
+            self.assertEqual(rows[1][7], "timeout")
+
+            self.assertEqual(rows[2][0], "9000")
+            self.assertEqual(rows[2][7], "udp_skip")
+
+            self.assertEqual(rows[3][0], "9001")
+            self.assertEqual(rows[3][7], "dns_fail")
+
+
+if __name__ == "__main__":
+    unittest.main()

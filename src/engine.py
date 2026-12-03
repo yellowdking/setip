@@ -1,4 +1,5 @@
 import bisect
+import errno
 import hashlib
 import ipaddress
 import json
@@ -7,6 +8,7 @@ import re
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 PROVINCES = [
@@ -78,7 +80,7 @@ PROVINCE_SUFFIXES = (
 )
 
 RESERVED_NPM_NAMES = (
-    {"china", "cn", "allow"}
+    {"china", "cn", "allow", "cloudflare-realip"}
     | set(SHORT_TO_CODE.keys())
     | set(CODE_TO_SHORT.keys())
 )
@@ -97,6 +99,8 @@ CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 V4_MIN_VALID_NET_INT = 0x01000000  # 1.0.0.0 (excludes 0.0.0.0/8)
 V4_MULTICAST_START_INT = 0xE0000000  # 224.0.0.0 (excludes 224.0.0.0/4 & 240.0.0.0/4)
+V6_MULTICAST_NET = ipaddress.IPv6Network("ff00::/8")
+V6_UNSPECIFIED_NET = ipaddress.IPv6Network("::/128")
 
 LOCAL_V4_NETS = [
     ipaddress.ip_network("127.0.0.0/8"),
@@ -125,6 +129,8 @@ META_TSV_FIELDS = (
     "ssh_server_port",
     "ssh_client_unknown",
     "ssh_policy_hash",
+    "pf_dns_diff",
+    "pf_stale_udp",
 )
 
 _FILE_NETS_CACHE = {}
@@ -133,13 +139,13 @@ _FILE_WARNED_KEYS = set()
 _COLLAPSED_CACHE = {}
 
 
-def _build_v4_intervals(nets):
+def _build_ip_intervals(nets, version: int):
     if not nets:
         return (), ()
     spans = sorted(
         (int(n.network_address), int(n.broadcast_address))
         for n in nets
-        if n.version == 4
+        if n.version == version
     )
     if not spans:
         return (), ()
@@ -155,8 +161,12 @@ def _build_v4_intervals(nets):
     return tuple(merged_starts), tuple(merged_ends)
 
 
-def _ip_in_intervals(addr, starts, ends) -> bool:
-    if addr.version != 4 or not starts:
+def _build_v4_intervals(nets):
+    return _build_ip_intervals(nets, 4)
+
+
+def _ip_in_intervals(addr, starts, ends, version: int = 4) -> bool:
+    if addr.version != version or not starts:
         return False
     ip_int = int(addr)
     idx = bisect.bisect_right(starts, ip_int) - 1
@@ -166,8 +176,15 @@ def _ip_in_intervals(addr, starts, ends) -> bool:
 def _ip_in_v4_nets(addr, nets) -> bool:
     if addr.version != 4 or not nets:
         return False
-    starts, ends = _build_v4_intervals(nets)
-    return _ip_in_intervals(addr, starts, ends)
+    starts, ends = _build_ip_intervals(nets, 4)
+    return _ip_in_intervals(addr, starts, ends, version=4)
+
+
+def _ip_in_v6_nets(addr, nets) -> bool:
+    if addr.version != 6 or not nets:
+        return False
+    starts, ends = _build_ip_intervals(nets, 6)
+    return _ip_in_intervals(addr, starts, ends, version=6)
 
 
 LOCAL_V4_INTERVALS = _build_v4_intervals(LOCAL_V4_NETS)
@@ -182,6 +199,16 @@ def _is_prohibited_acl_v4_net(net) -> str:
         return "不允许使用未指定/本网络保留段 0.0.0.0/8"
     if end_int >= V4_MULTICAST_START_INT:
         return "不允许使用多播/广播/保留地址段 (224.0.0.0/4, 240.0.0.0/4)"
+    return ""
+
+
+def _is_prohibited_acl_v6_net(net) -> str:
+    if net.prefixlen == 0:
+        return "禁止使用 /0 全网放行网段"
+    if net == V6_UNSPECIFIED_NET:
+        return "不允许使用未指定地址 ::/128"
+    if net.is_multicast or net.overlaps(V6_MULTICAST_NET):
+        return "不允许使用多播地址段 (ff00::/8)"
     return ""
 
 
@@ -241,6 +268,44 @@ def parse_port(tok: str, label: str = "端口") -> str:
     if val < 1 or val > 65535:
         raise SystemExit(f"{label}超出范围 (1-65535): {tok}")
     return str(val)
+
+
+def parse_port_spec(tok: str, label: str = "端口"):
+    t = tok.strip()
+    if "-" in t:
+        if not PORT_RANGE_RE.fullmatch(t):
+            raise SystemExit(f"无效的{label}范围（须为 START-END 格式）: {tok}")
+        s_tok, e_tok = t.split("-", 1)
+        s_val = int(parse_port(s_tok, label))
+        e_val = int(parse_port(e_tok, label))
+        if s_val > e_val:
+            raise SystemExit(f"无效的{label}范围（起始端口不能大于结束端口）: {tok}")
+        spec = str(s_val) if s_val == e_val else f"{s_val}-{e_val}"
+        return spec, s_val, e_val
+    val = int(parse_port(t, label))
+    return str(val), val, val
+
+
+def _port_spec_bounds(spec: str):
+    s = str(spec).strip()
+    if "-" in s:
+        a, b = s.split("-", 1)
+        return int(a), int(b)
+    v = int(s)
+    return v, v
+
+
+def _ports_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
+    return a_start <= b_end and b_start <= a_end
+
+
+def _port_in_specs(port_or_spec: str, specs) -> bool:
+    a_start, a_end = _port_spec_bounds(port_or_spec)
+    for sp in specs:
+        b_start, b_end = _port_spec_bounds(sp)
+        if _ports_overlap(a_start, a_end, b_start, b_end):
+            return True
+    return False
 
 
 def normalize_region(tok: str) -> str:
@@ -365,11 +430,79 @@ def load_and_collapse(src: Path, shorts):
     return collapsed
 
 
-def parse_extra_allow(extra_str: str):
+def _load_cf_ip_file(p: Path, version: int, min_count: int):
+    if not p.exists():
+        raise SystemExit(f"缺少 Cloudflare IP 名单文件：{p}")
+    nets = []
+    local_nets = LOCAL_V4_NETS if version == 4 else LOCAL_V6_NETS
+    with open(p, encoding="utf-8-sig") as f:
+        for lineno, line in enumerate(f, start=1):
+            v = line.split("#", 1)[0].strip()
+            if not v:
+                continue
+            try:
+                net = ipaddress.ip_network(v, strict=False)
+            except ValueError:
+                raise SystemExit(
+                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行存在无效 CIDR: {v}"
+                )
+            if net.version != version:
+                raise SystemExit(
+                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行 IP 版本不匹配: {v}"
+                )
+            bad_reason = (
+                _is_prohibited_acl_v4_net(net)
+                if version == 4
+                else _is_prohibited_acl_v6_net(net)
+            )
+            if bad_reason:
+                raise SystemExit(
+                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行包含非法网段（{bad_reason}）: {v}"
+                )
+            if (
+                net.is_loopback
+                or net.is_link_local
+                or net.is_multicast
+                or net.is_unspecified
+                or net.is_reserved
+                or any(net.overlaps(ln) for ln in local_nets)
+            ):
+                raise SystemExit(
+                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行包含非公网保留网段: {v}"
+                )
+            nets.append(net)
+    collapsed = list(ipaddress.collapse_addresses(nets))
+    if len(collapsed) < min_count:
+        raise SystemExit(
+            f"Cloudflare 名单文件 {p.name} 有效 IPv{version} 网段数异常（仅 {len(collapsed)} 条，小于安全阈值 {min_count}），中止更新"
+        )
+    return collapsed
+
+
+def load_and_collapse_cf_ips(src: Path):
+    cf_v4 = _load_cf_ip_file(src / "cf-ips-v4.txt", 4, 5)
+    cf_v6 = _load_cf_ip_file(src / "cf-ips-v6.txt", 6, 3)
+    return cf_v4 + cf_v6
+
+
+def write_cloudflare_realip_conf(gen_npm: Path, all_cf_nets):
+    lines = [
+        f"# GeoIP: cloudflare-realip [Cloudflare Real-IP] (collapsed: {len(all_cf_nets)} CIDRs)"
+    ]
+    lines.extend(f"set_real_ip_from {n};" for n in all_cf_nets)
+    lines.append("real_ip_header CF-Connecting-IP;")
+    with open(
+        gen_npm / "cloudflare-realip.conf", "w", encoding="utf-8", newline="\n"
+    ) as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def parse_extra_allow_v4_v6(extra_str: str):
     extra_v4 = []
+    extra_v6 = []
     raw = extra_str.strip()
     if not raw:
-        return extra_v4
+        return extra_v4, extra_v6
     for tok in LIST_SPLIT_RE.split(raw):
         if not tok:
             continue
@@ -377,19 +510,30 @@ def parse_extra_allow(extra_str: str):
             net = ipaddress.ip_network(tok, strict=False)
         except ValueError:
             raise SystemExit(f"EXTRA_ALLOW 包含无效地址: {tok}")
-        if net.version != 4:
-            raise SystemExit(f"EXTRA_ALLOW 仅支持 IPv4 地址/CIDR，不支持 IPv6: {tok}")
-        bad_reason = _is_prohibited_acl_v4_net(net)
-        if bad_reason:
-            raise SystemExit(f"EXTRA_ALLOW {bad_reason}: {tok}")
-        extra_v4.append(net)
-    return list(ipaddress.collapse_addresses(extra_v4))
+        if net.version == 4:
+            bad_reason = _is_prohibited_acl_v4_net(net)
+            if bad_reason:
+                raise SystemExit(f"EXTRA_ALLOW {bad_reason}: {tok}")
+            extra_v4.append(net)
+        else:
+            bad_reason = _is_prohibited_acl_v6_net(net)
+            if bad_reason:
+                raise SystemExit(f"EXTRA_ALLOW {bad_reason}: {tok}")
+            extra_v6.append(net)
+    return (
+        list(ipaddress.collapse_addresses(extra_v4)),
+        list(ipaddress.collapse_addresses(extra_v6)),
+    )
+
+
+def parse_extra_allow(extra_str: str):
+    return parse_extra_allow_v4_v6(extra_str)
 
 
 def parse_rules_entries(rules_str: str):
     parsed_fw_entries = []
     parsed_npm_entries = []
-    used_ports = {}
+    used_ports = []
     used_npm_groups = {}
 
     for idx, line in enumerate(rules_str.splitlines(), start=1):
@@ -397,10 +541,18 @@ def parse_rules_entries(rules_str: str):
         if not line or line.startswith("#"):
             continue
         parts = [p.strip() for p in line.split("|")]
-        if len(parts) != 2 or not parts[0] or not parts[1]:
+        if len(parts) < 2 or len(parts) > 3 or not parts[0] or not parts[1]:
             raise SystemExit(
-                f"规则格式错误（应为 '地区|端口或文件名'）：{line}"
+                f"规则格式错误（应为 '地区|端口或文件名' 或 '地区|端口或文件名|on/off'）：{line}"
             )
+        if len(parts) == 3:
+            state = parts[2].lower()
+            if state not in ("on", "off"):
+                raise SystemExit(
+                    f"无效的规则状态 '{parts[2]}'（仅支持 on 或 off）：{line}"
+                )
+        else:
+            state = "on"
 
         raw_codes = [c for c in LIST_SPLIT_RE.split(parts[0]) if c]
         shorts = []
@@ -414,20 +566,27 @@ def parse_rules_entries(rules_str: str):
         target = parts[1]
         tokens = [t for t in LIST_SPLIT_RE.split(target) if t]
 
-        if tokens and all(ASCII_DIGITS_RE.fullmatch(t) for t in tokens):
-            norm_ports = []
-            for t in tokens:
-                p = parse_port(t, "防火墙端口")
-                if p in used_ports:
-                    raise SystemExit(f"端口冲突：端口 {p} 被重复配置！")
-                used_ports[p] = line
-                norm_ports.append(p)
-            parsed_fw_entries.append((idx, norm_ports, shorts))
+        if tokens and all(
+            ASCII_DIGITS_RE.fullmatch(t) or PORT_RANGE_RE.fullmatch(t)
+            for t in tokens
+        ):
+            norm_items = [parse_port_spec(t, "防火墙端口") for t in tokens]
+            if state == "on":
+                norm_ports = []
+                for p_spec, p_start, p_end in norm_items:
+                    for prev_start, prev_end, prev_spec, _ in used_ports:
+                        if _ports_overlap(p_start, p_end, prev_start, prev_end):
+                            if p_spec == prev_spec and "-" not in p_spec:
+                                raise SystemExit(
+                                    f"端口冲突：端口 {p_spec} 被重复配置！"
+                                )
+                            raise SystemExit(
+                                f"端口冲突：端口 {p_spec} 与已配置端口 {prev_spec} 存在重叠！"
+                            )
+                    used_ports.append((p_start, p_end, p_spec, line))
+                    norm_ports.append(p_spec)
+                parsed_fw_entries.append((idx, norm_ports, shorts))
         else:
-            if any(PORT_RANGE_RE.fullmatch(t) for t in tokens):
-                raise SystemExit(
-                    f"不支持端口范围写法 '{target}'（多个防火墙端口请用空格或逗号逐个列出）"
-                )
             if (
                 not NPM_GROUP_RE.fullmatch(target)
                 or not ASCII_LETTER_RE.search(target)
@@ -438,26 +597,30 @@ def parse_rules_entries(rules_str: str):
             target_key = target.lower()
             if target_key in RESERVED_NPM_NAMES:
                 raise SystemExit(
-                    f"NPM 组名 '{target}' 为内置保留名称（china/cn/allow/省简码/6位代码），禁止覆盖！"
+                    f"NPM 组名 '{target}' 为内置保留名称（china/cn/allow/cloudflare-realip/省简码/6位代码），禁止覆盖！"
                 )
-            if target_key in used_npm_groups:
-                raise SystemExit(
-                    f"NPM 组名冲突：'{target}' 被重复配置（不区分大小写）！"
-                )
-            used_npm_groups[target_key] = line
-            parsed_npm_entries.append((target, shorts))
+            if state == "on":
+                if target_key in used_npm_groups:
+                    raise SystemExit(
+                        f"NPM 组名冲突：'{target}' 被重复配置（不区分大小写）！"
+                    )
+                used_npm_groups[target_key] = line
+                parsed_npm_entries.append((target, shorts))
 
     return parsed_fw_entries, parsed_npm_entries
 
 
-def write_nginx_conf(gen_npm: Path, name: str, nets, extra_v4, desc: str = ""):
+def write_nginx_conf(
+    gen_npm: Path, name: str, nets, extra_v4, desc: str = "", extra_v6=None
+):
+    lines = [f"# GeoIP: {name} {desc} (collapsed: {len(nets)} CIDRs)"]
+    lines.extend(f"allow {n};" for n in extra_v4)
+    if extra_v6:
+        lines.extend(f"allow {n};" for n in extra_v6)
+    lines.extend(f"allow {n};" for n in nets)
+    lines.append("deny all;")
     with open(gen_npm / f"{name}.conf", "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"# GeoIP: {name} {desc} (collapsed: {len(nets)} CIDRs)\n")
-        for n in extra_v4:
-            f.write(f"allow {n};\n")
-        for n in nets:
-            f.write(f"allow {n};\n")
-        f.write("deny all;\n")
+        f.write("\n".join(lines) + "\n")
 
 
 def fmt_elements(nets) -> str:
@@ -479,6 +642,7 @@ def write_geoip_nft(
     local_allow: bool,
     ipv6_drop: bool,
     all_ports,
+    extra_v6=None,
 ):
     out_nft.parent.mkdir(parents=True, exist_ok=True)
     local_v4_expr = ", ".join(str(n) for n in LOCAL_V4_NETS)
@@ -511,6 +675,17 @@ def write_geoip_nft(
                 f"        }}\n"
                 f"    }}\n"
             )
+        if extra_v6:
+            f.write(
+                f"    set extra6 {{\n"
+                f"        type ipv6_addr\n"
+                f"        flags interval\n"
+                f"        auto-merge\n"
+                f"        elements = {{\n"
+                f"            {fmt_elements(extra_v6)}\n"
+                f"        }}\n"
+                f"    }}\n"
+            )
         f.write("    chain prerouting {\n")
         f.write("        type filter hook prerouting priority -150; policy accept;\n")
         f.write("        ct state established,related accept\n")
@@ -521,6 +696,8 @@ def write_geoip_nft(
             f.write(f"        ip6 saddr {{ {local_v6_expr} }} accept\n")
         if extra_v4:
             f.write("        ip saddr @extra counter accept\n")
+        if extra_v6:
+            f.write("        ip6 saddr @extra6 counter accept\n")
         for proto in ("tcp", "udp"):
             for set_name, nets, ports, _ in fw_rules:
                 if not nets:
@@ -795,6 +972,100 @@ def resolve_pf_host(host: str, mock_dns_map, cached_dns_map, run_dns_cache=None)
         raise SystemExit(f"端口转发目标域名 {host} DNS 解析失败且无可用缓存: {exc}")
 
 
+def _parse_pf_rule_entry(line: str):
+    parts = [p.strip() for p in line.split("|")]
+    if len(parts) == 4:
+        label = ""
+        state = "on"
+    elif len(parts) == 5:
+        label = parts[4]
+        state = "on"
+    elif len(parts) == 6:
+        label = parts[4]
+        state = parts[5].lower()
+        if state not in ("on", "off"):
+            raise SystemExit(
+                f"无效的端口转发规则状态 '{parts[5]}'（仅支持 on 或 off）：{line}"
+            )
+    else:
+        raise SystemExit(
+            f"端口转发规则格式错误（应为 '监听端口|目标主机|目标端口|协议|备注[|on/off]'）：{line}"
+        )
+
+    lport_spec, l_start, l_end = parse_port_spec(parts[0], "转发监听端口")
+    thost = parts[1]
+    tport_raw = parts[2].strip()
+    if tport_raw.lower() == "same":
+        tport_spec, t_start, t_end = lport_spec, l_start, l_end
+    else:
+        tport_spec, t_start, t_end = parse_port_spec(tport_raw, "转发目标端口")
+
+    l_width = l_end - l_start + 1
+    t_width = t_end - t_start + 1
+    if l_width == 1 and t_width > 1:
+        raise SystemExit(
+            f"端口转发目标端口范围 '{parts[2]}' 宽度大于监听端口 '{parts[0]}'：{line}"
+        )
+    if l_width > 1 and t_width > 1:
+        if l_width != t_width:
+            raise SystemExit(
+                f"端口转发范围宽度不匹配（监听 {parts[0]} 为 {l_width} 个端口，目标 {parts[2]} 为 {t_width} 个端口）：{line}"
+            )
+        if l_start != t_start and l_width > 256:
+            raise SystemExit(
+                f"端口偏移范围过大（{l_width} 个端口，最多支持 256 个端口的偏移映射）：{line}"
+            )
+
+    proto = parts[3].lower()
+    if proto not in ("tcp", "udp", "both"):
+        raise SystemExit(
+            f"无效的端口转发协议 '{parts[3]}'（仅支持 tcp/udp/both）：{line}"
+        )
+
+    if not thost or any(c.isspace() for c in thost):
+        raise SystemExit(f"无效的端口转发目标主机: {thost!r}")
+
+    try:
+        addr = ipaddress.ip_address(thost)
+    except ValueError:
+        addr = None
+
+    if addr is not None:
+        if addr.version != 4:
+            raise SystemExit(
+                f"端口转发目标仅支持 IPv4 或可解析为 IPv4 的域名，不支持 IPv6: {thost}"
+            )
+        literal_ip = _validate_pf_ipv4(addr, "端口转发目标")
+        is_domain = False
+        domain_key = ""
+    else:
+        try:
+            domain_key = normalize_domain(thost, strict=True)
+        except ValueError as exc:
+            raise SystemExit(f"无效的端口转发目标域名 {thost!r}: {exc}")
+        literal_ip = ""
+        is_domain = True
+
+    protos = ["tcp", "udp"] if proto == "both" else [proto]
+    name = label or f"pf_{lport_spec}"
+    return {
+        "lport": lport_spec,
+        "l_start": l_start,
+        "l_end": l_end,
+        "thost": thost,
+        "literal_ip": literal_ip,
+        "is_domain": is_domain,
+        "domain_key": domain_key,
+        "tport": tport_spec,
+        "t_start": t_start,
+        "t_end": t_end,
+        "proto": proto,
+        "protos": protos,
+        "name": name,
+        "state": state,
+    }
+
+
 def parse_and_resolve_pf_rules(
     pf_rules_str: str,
     mock_dns_map,
@@ -804,66 +1075,107 @@ def parse_and_resolve_pf_rules(
 ):
     pf_rules = []
     pf_dns_map = {}
-    used_lport_proto = {}
+    used_lport_proto = {"tcp": [], "udp": []}
     ssh_ports = set(detected_ssh_ports or ())
 
     for line in pf_rules_str.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) == 4:
-            parts.append("")
-        if len(parts) != 5:
-            raise SystemExit(
-                f"端口转发规则格式错误（应为 '监听端口|目标主机|目标端口|协议|备注'）：{line}"
-            )
+        parsed = _parse_pf_rule_entry(line)
+        if parsed["state"] == "off":
+            continue
 
-        lport = parse_port(parts[0], "转发监听端口")
-        thost = parts[1]
-        tport = parse_port(parts[2], "转发目标端口")
-        proto = parts[3].lower()
-        name = parts[4] or f"pf_{lport}"
+        lport_spec = parsed["lport"]
+        l_start = parsed["l_start"]
+        l_end = parsed["l_end"]
+        proto = parsed["proto"]
+        protos = parsed["protos"]
 
-        if proto not in ("tcp", "udp", "both"):
-            raise SystemExit(
-                f"无效的端口转发协议 '{parts[3]}'（仅支持 tcp/udp/both）：{line}"
-            )
+        if not force and proto in ("tcp", "both"):
+            for sp in sorted(ssh_ports, key=int):
+                sp_int = int(sp)
+                if l_start <= sp_int <= l_end:
+                    raise SystemExit(
+                        f"端口转发安全拦截：监听端口 {lport_spec}/{proto} 为当前 SSH 服务端口 ({sp})，禁止转发以免锁死！（如确需强制执行请加 --force）"
+                    )
 
-        if not force and proto in ("tcp", "both") and lport in ssh_ports:
-            raise SystemExit(
-                f"端口转发安全拦截：监听端口 {lport}/{proto} 为当前 SSH 服务端口，禁止转发以免锁死！（如确需强制执行请加 --force）"
-            )
-
-        protos = ["tcp", "udp"] if proto == "both" else [proto]
         for p in protos:
-            key = (lport, p)
-            if key in used_lport_proto:
-                raise SystemExit(
-                    f"端口转发冲突：监听端口 {lport}/{p} 被重复配置！"
-                )
-            used_lport_proto[key] = line
+            for prev_start, prev_end, prev_spec in used_lport_proto[p]:
+                if _ports_overlap(l_start, l_end, prev_start, prev_end):
+                    if lport_spec == prev_spec and "-" not in lport_spec:
+                        raise SystemExit(
+                            f"端口转发冲突：监听端口 {lport_spec}/{p} 被重复配置！"
+                        )
+                    raise SystemExit(
+                        f"端口转发冲突：监听端口 {lport_spec}/{p} 与已配置端口 {prev_spec}/{p} 存在重叠！"
+                    )
+            used_lport_proto[p].append((l_start, l_end, lport_spec))
 
-        resolved_ip, is_domain, domain_key = resolve_pf_host(
-            thost, mock_dns_map, cached_dns_map, pf_dns_map
-        )
-        if is_domain:
+        if parsed["is_domain"]:
+            resolved_ip, is_domain, domain_key = resolve_pf_host(
+                parsed["thost"], mock_dns_map, cached_dns_map, pf_dns_map
+            )
             pf_dns_map[domain_key] = resolved_ip
+        else:
+            resolved_ip = parsed["literal_ip"]
+            is_domain = False
+            domain_key = ""
 
         pf_rules.append(
             {
-                "lport": lport,
-                "thost": thost,
+                "lport": lport_spec,
+                "l_start": l_start,
+                "l_end": l_end,
+                "thost": parsed["thost"],
                 "resolved_ip": resolved_ip,
-                "tport": tport,
+                "tport": parsed["tport"],
+                "t_start": parsed["t_start"],
+                "t_end": parsed["t_end"],
                 "proto": proto,
                 "protos": protos,
-                "name": name,
+                "name": parsed["name"],
                 "is_domain": is_domain,
+                "domain_key": domain_key,
             }
         )
 
     return pf_rules, pf_dns_map
+
+
+def _format_pf_dnat_action(lport_spec: str, tport_raw: str, ip: str, proto: str):
+    l_start, l_end = _port_spec_bounds(lport_spec)
+    if tport_raw.strip().lower() == "same":
+        t_start, t_end = l_start, l_end
+        tport_spec = lport_spec
+    else:
+        t_start, t_end = _port_spec_bounds(tport_raw)
+        tport_spec = str(t_start) if t_start == t_end else f"{t_start}-{t_end}"
+
+    l_width = l_end - l_start + 1
+    t_width = t_end - t_start + 1
+    if l_width == 1 and t_width > 1:
+        raise SystemExit(
+            f"端口转发目标端口范围 '{tport_raw}' 宽度大于监听端口 '{lport_spec}'"
+        )
+    if l_width > 1 and t_width > 1 and l_width != t_width:
+        raise SystemExit(
+            f"端口转发范围宽度不匹配（监听 {lport_spec} vs 目标 {tport_raw}）"
+        )
+
+    if l_width == 1:
+        return f"dnat to {ip}:{t_start}", str(t_start)
+    if t_width == 1:
+        return f"dnat to {ip}:{t_start}", str(t_start)
+    if l_start == t_start:
+        # 1:1 range MUST omit :port in dnat to avoid netfilter random port hashing
+        return f"dnat to {ip}", tport_spec
+    if l_width > 256:
+        raise SystemExit(
+            f"端口偏移范围过大（{l_width} 个端口，最多支持 256 个端口的偏移映射）"
+        )
+    pairs = ", ".join(f"{l_start + i} : {t_start + i}" for i in range(l_width))
+    return f"dnat ip to {ip} : {proto} dport map {{ {pairs} }}", tport_spec
 
 
 def write_pf_nft(
@@ -878,9 +1190,21 @@ def write_pf_nft(
     # Deduplicate target tuples for postrouting while preserving order
     seen_targets = set()
     unique_targets = []
+    prerouting_lines = []
     for r in pf_rules:
+        ip = r["resolved_ip"]
+        lport_spec = r["lport"]
+        tport_raw = r["tport"]
         for p in r["protos"]:
-            key = (r["resolved_ip"], p, r["tport"])
+            dnat_action, post_tport = _format_pf_dnat_action(
+                lport_spec, tport_raw, ip, p
+            )
+            prerouting_lines.append(
+                f"        fib daddr type local {p} dport {lport_spec} "
+                f"ct mark set ct mark | {pf_connmark} "
+                f"counter {dnat_action}\n"
+            )
+            key = (ip, p, post_tport)
             if key not in seen_targets:
                 seen_targets.add(key)
                 unique_targets.append(key)
@@ -889,13 +1213,8 @@ def write_pf_nft(
         f.write(f"table ip {pf_nft_table} {{\n")
         f.write("    chain prerouting {\n")
         f.write("        type nat hook prerouting priority -110; policy accept;\n")
-        for r in pf_rules:
-            for p in r["protos"]:
-                f.write(
-                    f"        fib daddr type local {p} dport {r['lport']} "
-                    f"ct mark set ct mark | {pf_connmark} "
-                    f"counter dnat to {r['resolved_ip']}:{r['tport']}\n"
-                )
+        for line in prerouting_lines:
+            f.write(line)
         f.write("    }\n")
         f.write("    chain postrouting {\n")
         f.write("        type nat hook postrouting priority 110; policy accept;\n")
@@ -1001,20 +1320,22 @@ def analyze_ssh_lockout(
     extra_v4,
     local_allow: bool,
     ipv6_drop: bool,
+    extra_v6=None,
 ):
     ssh_risk = "none"
     ssh_client_ip, ssh_server_port = parse_ssh_env()
     detected_ports = get_detected_ssh_ports(ssh_server_port)
 
-    all_fw_port_set = set(all_fw_ports)
     ssh_port_covered = bool(
-        fw_enabled and fw_rules and (detected_ports & all_fw_port_set)
+        fw_enabled
+        and fw_rules
+        and any(_port_in_specs(p, all_fw_ports) for p in detected_ports)
     )
 
     if fw_enabled and fw_rules and ssh_client_ip and ssh_server_port:
         matching_rule = None
         for rule_item in fw_rules:
-            if ssh_server_port in rule_item[2]:
+            if _port_in_specs(ssh_server_port, rule_item[2]):
                 matching_rule = rule_item
                 break
         if matching_rule is not None:
@@ -1027,7 +1348,12 @@ def analyze_ssh_lockout(
                     cip = cip.ipv4_mapped
                     ssh_client_ip = str(cip)
                 if cip.version == 6:
-                    if ipv6_drop and not (local_allow and is_local_ip(cip)):
+                    allowed = False
+                    if local_allow and is_local_ip(cip):
+                        allowed = True
+                    elif extra_v6 and _ip_in_v6_nets(cip, extra_v6):
+                        allowed = True
+                    if ipv6_drop and not allowed:
                         ssh_risk = "ipv6_drop"
                 else:
                     allowed = False
@@ -1052,6 +1378,7 @@ def compute_ssh_policy_hash(
     ipv6_drop: bool,
     nft_table: str = "setip_geoip",
     already_collapsed: bool = False,
+    extra_v6=None,
 ) -> str:
     if not fw_enabled or not fw_rules or not detected_ports:
         return ""
@@ -1059,7 +1386,7 @@ def compute_ssh_policy_hash(
     covered_rules = []
     for _, nets, ports, _ in fw_rules:
         ssh_ports_in_rule = sorted(
-            (p for p in set(ports) if p in detected_ports),
+            (p for p in detected_ports if _port_in_specs(p, ports)),
             key=int,
         )
         if ssh_ports_in_rule:
@@ -1090,6 +1417,8 @@ def compute_ssh_policy_hash(
         "extra_v4": sorted(str(n) for n in extra_v4),
         "rules": covered_rules,
     }
+    if extra_v6:
+        payload["extra_v6"] = sorted(str(n) for n in extra_v6)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -1235,7 +1564,7 @@ def run_test_ip_mode():
     local_allow = parse_yes_no_env("LOCAL_ALLOW", "yes")
     ipv6_drop = parse_ipv6_mode_env("drop")
 
-    extra_v4 = parse_extra_allow(os.environ.get("EXTRA_ALLOW", ""))
+    extra_v4, extra_v6 = parse_extra_allow_v4_v6(os.environ.get("EXTRA_ALLOW", ""))
     parsed_fw_entries, parsed_npm_entries = parse_rules_entries(
         os.environ.get("RULES_STR", "")
     )
@@ -1243,7 +1572,10 @@ def run_test_ip_mode():
 
     in_local = is_local_ip(addr)
     in_special = is_special_ip(addr)
-    in_extra = (addr.version == 4) and _ip_in_v4_nets(addr, extra_v4)
+    in_extra = (
+        ((addr.version == 4) and _ip_in_v4_nets(addr, extra_v4))
+        or ((addr.version == 6) and _ip_in_v6_nets(addr, extra_v6))
+    )
 
     total_provs = len(PROVINCES)
     matched_provinces = []
@@ -1337,25 +1669,26 @@ def run_test_ip_mode():
         else:
             geo_label = "未知（未在本地缓存目录找到 IP 名单文件）"
 
-    port_to_rule = {}
-    for _, norm_ports, shorts in parsed_fw_entries:
-        for p in norm_ports:
-            port_to_rule[p] = shorts
+    def find_fw_rule_for_port(port_or_spec: str):
+        for _, norm_ports, shorts in parsed_fw_entries:
+            if _port_in_specs(port_or_spec, norm_ports):
+                return shorts
+        return None
 
     def eval_fw_port(port: str):
         if not fw_enabled:
             return "ALLOW", "防火墙已关闭 (ENABLE_FW=no)"
-        shorts = port_to_rule.get(port)
+        shorts = find_fw_rule_for_port(port)
         if shorts is None:
             return "ALLOW", "端口未配置防火墙地区限制（默认放行）"
         if local_allow and in_local:
             return "ALLOW", "命中内网放行规则 (LOCAL_ALLOW=yes)"
+        if in_extra:
+            return "ALLOW", "命中额外白名单 (EXTRA_ALLOW)"
         if addr.version == 6:
             if ipv6_drop:
                 return "DROP", "IPv6 拦截策略生效 (IPV6_MODE=drop)"
             return "ALLOW", "IPv6 未拦截 (IPV6_MODE=ignore)"
-        if in_extra:
-            return "ALLOW", "命中额外白名单 (EXTRA_ALLOW)"
         region_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
         matched, matched_shorts, missing_files = check_ip_in_shorts(
             addr,
@@ -1374,10 +1707,10 @@ def run_test_ip_mode():
         return "DROP", f"不在允许地区 {region_desc} 内"
 
     def eval_npm_group(shorts):
-        if addr.version == 6:
-            return "DROP", "NPM GeoIP 规则仅放行 IPv4，匹配 deny all"
         if in_extra:
             return "ALLOW", "命中额外白名单 (EXTRA_ALLOW)"
+        if addr.version == 6:
+            return "DROP", "NPM GeoIP 规则仅放行 IPv4，匹配 deny all"
         region_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
         matched, matched_shorts, missing_files = check_ip_in_shorts(
             addr,
@@ -1406,7 +1739,7 @@ def run_test_ip_mode():
     print("\n[防火墙端口判定]")
     if test_port:
         verdict, reason = eval_fw_port(test_port)
-        ssh_tag = " [SSH]" if test_port in detected_ssh_ports else ""
+        ssh_tag = " [SSH]" if _port_in_specs(test_port, detected_ssh_ports) else ""
         print(f"  端口 {test_port}{ssh_tag}: {verdict} — {reason}")
     else:
         if not fw_enabled:
@@ -1417,7 +1750,11 @@ def run_test_ip_mode():
             for _, norm_ports, _ in parsed_fw_entries:
                 for p in norm_ports:
                     verdict, reason = eval_fw_port(p)
-                    ssh_tag = " [SSH]" if p in detected_ssh_ports else ""
+                    ssh_tag = (
+                        " [SSH]"
+                        if any(_port_in_specs(sp, [p]) for sp in detected_ssh_ports)
+                        else ""
+                    )
                     print(f"  端口 {p}{ssh_tag}: {verdict} — {reason}")
             print("  其余未配置端口: ALLOW — 默认放行 (policy accept)")
 
@@ -1438,12 +1775,12 @@ def run_test_ip_mode():
             print(f"  {conf_name}.conf: {verdict} — {reason}")
         if npm_all_provinces:
             missing_prov_count = total_provs - cached_prov_count
-            if addr.version == 6:
-                print("  单省规则 (34省): 全部 DROP — NPM GeoIP 规则仅放行 IPv4")
-            elif in_extra:
+            if in_extra:
                 print(
                     "  单省规则 (34省): 全部 ALLOW — 命中额外白名单 (EXTRA_ALLOW)"
                 )
+            elif addr.version == 6:
+                print("  单省规则 (34省): 全部 DROP — NPM GeoIP 规则仅放行 IPv4")
             elif matched_provinces:
                 hits = ", ".join(
                     f"{short}.conf({name})" for name, short in matched_provinces
@@ -1537,6 +1874,136 @@ def run_probe_dns_mode():
     print(f"OK|{valid_ips[0]}|{len(valid_ips)}", flush=True)
 
 
+def _load_mock_tcp_probe_map():
+    raw = os.environ.get("SETIP_MOCK_TCP_PROBE", "").strip()
+    result = {}
+    if not raw:
+        return result
+    for item in raw.split(","):
+        entry = item.strip()
+        if not entry or "=" not in entry:
+            continue
+        k, v = entry.split("=", 1)
+        k = k.strip()
+        v = v.strip().lower()
+        if k and v:
+            result[k] = v
+    return result
+
+
+def _probe_tcp_endpoint(ip_str: str, port: int, timeout: float, mock_tcp_map):
+    key = f"{ip_str}:{port}"
+    if key in mock_tcp_map:
+        val = mock_tcp_map[key]
+        if val == "timeout":
+            return "timeout", "-"
+        if val == "refused":
+            return "refused", "-"
+        if val == "ok":
+            return "ok", "1"
+        cleaned = val[:-2].strip() if val.endswith("ms") else val
+        try:
+            ms_val = max(0, int(round(float(cleaned))))
+            return "ok", str(ms_val)
+        except ValueError:
+            return "timeout", "-"
+
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((ip_str, port), timeout=timeout):
+            elapsed_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+            return "ok", str(elapsed_ms)
+    except (socket.timeout, TimeoutError):
+        return "timeout", "-"
+    except ConnectionRefusedError:
+        return "refused", "-"
+    except OSError as exc:
+        if getattr(exc, "errno", None) == errno.ECONNREFUSED:
+            return "refused", "-"
+        return "timeout", "-"
+
+
+def run_doctor_probe_mode():
+    pf_rules_str = os.environ.get("PF_RULES_STR", "")
+    pf_dns_cache_file = os.environ.get("PF_DNS_CACHE_FILE", "").strip()
+    cached_dns_map = load_json_dict(pf_dns_cache_file)
+    mock_dns_map = load_mock_dns_map()
+    mock_tcp_map = _load_mock_tcp_probe_map()
+
+    timeout_raw = os.environ.get("SETIP_DOCTOR_TIMEOUT", "2.0").strip()
+    try:
+        timeout = float(timeout_raw) if timeout_raw else 2.0
+        if timeout <= 0:
+            timeout = 2.0
+    except ValueError:
+        timeout = 2.0
+
+    run_dns_cache = {}
+    for line in pf_rules_str.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parsed = _parse_pf_rule_entry(line)
+        if parsed["state"] == "off":
+            continue
+
+        lport_spec = parsed["lport"]
+        proto = parsed["proto"]
+        thost = parsed["thost"]
+        tport_spec = parsed["tport"]
+        label = CTRL_CHARS_RE.sub(" ", parsed["name"]).strip() or f"pf_{lport_spec}"
+
+        if not parsed["is_domain"]:
+            dns_ok = True
+            resolved_ip = parsed["literal_ip"]
+            drift_str = "-"
+        else:
+            dom = parsed["domain_key"]
+            cached_raw = cached_dns_map.get(dom, "").strip()
+            if dom not in run_dns_cache:
+                try:
+                    if dom in mock_dns_map:
+                        raw_ips = mock_dns_map[dom]
+                        ctx = f"Mock DNS ({thost})"
+                    else:
+                        raw_ips = _getaddrinfo_ipv4_timeout(dom, timeout)
+                        ctx = f"域名 {thost}"
+                    if not raw_ips:
+                        raise OSError("未返回任何 IPv4 A 记录")
+                    valid_ips, _ = _filter_valid_pf_ipv4s(raw_ips, ctx)
+                    if not valid_ips:
+                        raise OSError("未返回有效单播 IPv4 A 记录")
+                    chosen = _select_sticky_pf_ip(valid_ips, cached_raw)
+                    run_dns_cache[dom] = (True, chosen)
+                except (OSError, TimeoutError, ValueError):
+                    run_dns_cache[dom] = (False, "")
+
+            dns_ok, resolved_ip = run_dns_cache[dom]
+            if not dns_ok:
+                resolved_ip = "-"
+                drift_str = f"{cached_raw}->fail" if cached_raw else "-"
+            elif cached_raw and cached_raw != resolved_ip:
+                drift_str = f"{cached_raw}->{resolved_ip}"
+            else:
+                drift_str = "-"
+
+        if not dns_ok:
+            status = "dns_fail"
+            latency_ms = "-"
+        elif proto == "udp":
+            status = "udp_skip"
+            latency_ms = "-"
+        else:
+            status, latency_ms = _probe_tcp_endpoint(
+                resolved_ip, parsed["t_start"], timeout, mock_tcp_map
+            )
+
+        print(
+            f"{lport_spec}\t{proto}\t{thost}\t{resolved_ip}\t{tport_spec}\t{label}\t{drift_str}\t{status}\t{latency_ms}",
+            flush=True,
+        )
+
+
 def run_generate_mode():
     pf_only = os.environ.get("PF_ONLY", "0").strip() == "1"
     validate_rules_syntax = (
@@ -1546,6 +2013,7 @@ def run_generate_mode():
     fw_enabled = parse_yes_no_env("ENABLE_FW", "yes")
     npm_enabled = parse_yes_no_env("ENABLE_NPM", "no")
     npm_all_provinces = parse_yes_no_env("NPM_ALL_PROVINCES", "yes")
+    npm_cf_realip = parse_yes_no_env("NPM_CF_REALIP", "no")
     pf_enabled = parse_yes_no_env("ENABLE_PF", "yes")
     local_allow = parse_yes_no_env("LOCAL_ALLOW", "yes")
     ipv6_drop = parse_ipv6_mode_env("drop")
@@ -1591,7 +2059,9 @@ def run_generate_mode():
         gen_npm_str = os.environ.get("GEN_NPM", "").strip()
         gen_npm = Path(gen_npm_str) if gen_npm_str else Path(".")
 
-        extra_v4 = parse_extra_allow(os.environ.get("EXTRA_ALLOW", ""))
+        extra_v4, extra_v6 = parse_extra_allow_v4_v6(
+            os.environ.get("EXTRA_ALLOW", "")
+        )
         parsed_fw_entries, parsed_npm_entries = parse_rules_entries(
             os.environ.get("RULES_STR", "")
         )
@@ -1618,7 +2088,9 @@ def run_generate_mode():
             generated_set = set()
 
             def record_npm(conf_name: str, nets, desc: str):
-                write_nginx_conf(gen_npm, conf_name, nets, extra_v4, desc)
+                write_nginx_conf(
+                    gen_npm, conf_name, nets, extra_v4, desc, extra_v6=extra_v6
+                )
                 fname = f"{conf_name}.conf"
                 if fname not in generated_set:
                     generated_set.add(fname)
@@ -1639,6 +2111,12 @@ def run_generate_mode():
             for conf_name, nets, shorts in npm_rules:
                 label = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
                 record_npm(conf_name, nets, f"[组合: {label}]")
+            if npm_cf_realip:
+                all_cf_nets = load_and_collapse_cf_ips(src)
+                write_cloudflare_realip_conf(gen_npm, all_cf_nets)
+                if "cloudflare-realip.conf" not in generated_set:
+                    generated_set.add("cloudflare-realip.conf")
+                    npm_generated.append("cloudflare-realip.conf")
 
         # Generate GeoIP nftables table body
         all_fw_ports = [p for _, _, ps, _ in fw_rules for p in ps]
@@ -1651,6 +2129,7 @@ def run_generate_mode():
                 local_allow,
                 ipv6_drop,
                 all_fw_ports,
+                extra_v6=extra_v6,
             )
 
         # SSH lockout risk analysis & policy hash
@@ -1666,6 +2145,7 @@ def run_generate_mode():
             extra_v4,
             local_allow,
             ipv6_drop,
+            extra_v6=extra_v6,
         )
         if ssh_port_covered:
             detected_ssh_ports = get_detected_ssh_ports(ssh_server_port)
@@ -1678,9 +2158,10 @@ def run_generate_mode():
                 ipv6_drop,
                 nft_table=nft_table,
                 already_collapsed=True,
+                extra_v6=extra_v6,
             )
     elif validate_rules_syntax:
-        parse_extra_allow(os.environ.get("EXTRA_ALLOW", ""))
+        parse_extra_allow_v4_v6(os.environ.get("EXTRA_ALLOW", ""))
         parse_rules_entries(os.environ.get("RULES_STR", ""))
 
     # 2. Port Forwarding (always runs when ENABLE_PF == "yes")
@@ -1710,6 +2191,27 @@ def run_generate_mode():
             )
 
     pf_dns_changed = pf_dns_map != cached_dns_map
+    diff_items = []
+    for k in sorted(set(cached_dns_map.keys()) | set(pf_dns_map.keys())):
+        ov = cached_dns_map.get(k, "").strip()
+        nv = pf_dns_map.get(k, "").strip()
+        if ov != nv:
+            if ov and nv:
+                diff_items.append(f"{k}:{ov}->{nv}")
+            elif nv:
+                diff_items.append(f"{k}:new={nv}")
+            else:
+                diff_items.append(f"{k}:removed")
+    pf_dns_diff = " ".join(diff_items)
+
+    stale_udp_items = []
+    for r in pf_rules:
+        if not r["is_domain"] or "udp" not in r["protos"]:
+            continue
+        old_ip = cached_dns_map.get(r["domain_key"], "").strip()
+        if old_ip and old_ip != r["resolved_ip"]:
+            stale_udp_items.append(f"{r['lport']}|{old_ip}")
+    pf_stale_udp = " ".join(stale_udp_items)
 
     if out_pf_dns_state_str:
         out_pf_dns_path = Path(out_pf_dns_state_str)
@@ -1733,6 +2235,8 @@ def run_generate_mode():
         "ssh_server_port": ssh_server_port,
         "ssh_client_unknown": bool(ssh_port_covered and not ssh_client_ip),
         "ssh_policy_hash": ssh_policy_hash,
+        "pf_dns_diff": pf_dns_diff,
+        "pf_stale_udp": pf_stale_udp,
     }
     if out_meta_str:
         out_meta_path = Path(out_meta_str)
@@ -1767,6 +2271,8 @@ def main():
         run_lookup_ip_province_mode()
     elif mode == "probe_dns":
         run_probe_dns_mode()
+    elif mode == "doctor_probe":
+        run_doctor_probe_mode()
     else:
         raise SystemExit(f"未知的 SETIP_ENGINE_MODE: {mode}")
 
