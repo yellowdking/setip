@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="1.4.0"
+SETIP_VERSION="1.4.1"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -174,10 +174,10 @@ else
     C_DIM=""
 fi
 
-log_info() { printf '%s[INFO]%s %s\n' "$C_BLUE" "$C_RESET" "$1"; }
-log_ok()   { printf '%s[OK]%s %s\n' "$C_GREEN" "$C_RESET" "$1"; }
-log_warn() { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$1" >&2; }
-log_err()  { printf '%s[ERR]%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; }
+log_info() { printf '%s[INFO]%s %s\n' "$C_BLUE" "$C_RESET" "${1:-}"; }
+log_ok()   { printf '%s[OK]%s %s\n' "$C_GREEN" "$C_RESET" "${1:-}"; }
+log_warn() { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "${1:-}" >&2; }
+log_err()  { printf '%s[ERR]%s %s\n' "$C_RED" "$C_RESET" "${1:-}" >&2; }
 
 # ==================== 34 省 GB/T 2260 + ISO 3166-2:CN 映射表 ====================
 PROVINCE_LIST=(
@@ -243,7 +243,7 @@ init_provinces
 
 # 将单个输入项（序号/简码/中文名/6位代码/china/cn）解析为规范简码
 resolve_region_token() {
-    local raw="$1"
+    local raw="${1:-}"
     local tok lower stripped
     tok="${raw#"${raw%%[![:space:]]*}"}"
     tok="${tok%"${tok##*[![:space:]]}"}"
@@ -302,7 +302,7 @@ resolve_region_token() {
 
 # 解析逗号/空格/中文标点分隔的混合地区输入，去重保序输出逗号分隔简码
 parse_regions_input() {
-    local input="$1"
+    local input="${1:-}"
     local normalized tok resolved
     normalized="${input//，/,}"
     normalized="${normalized//、/,}"
@@ -310,6 +310,7 @@ parse_regions_input() {
     normalized="${normalized//;/,}"
     normalized="${normalized//$'\t'/,}"
     normalized="${normalized//$'\r'/,}"
+    normalized="${normalized//$'\n'/,}"
     normalized="${normalized// /,}"
 
     local -a raw_tokens=()
@@ -340,13 +341,13 @@ parse_regions_input() {
 
 # 为多个地区生成默认组合名（如 gx,hb,gd -> gx_hb_gd）
 suggest_group_name() {
-    local csv="$1"
+    local csv="${1:-}"
     printf '%s' "${csv//,/_}"
 }
 
 # 将逗号分隔简码格式化为中文+简码显示（如 gx,hb -> 广西(gx)+湖北(hb)）
 format_regions_display() {
-    local csv="$1"
+    local csv="${1:-}"
     local -a parts=()
     local -a formatted=()
     local tok resolved name
@@ -547,108 +548,155 @@ _reset_config_defaults() {
 }
 
 _source_conf_file_safe() {
-    local conf_path="$1"
-    local _orig_setip_dir="$SETIP_DIR"
-    local _orig_bin_path="$SETIP_BIN_PATH"
-    local _orig_systemd_dir="$SETIP_SYSTEMD_DIR"
-    local _orig_sysctl_dir="$SETIP_SYSCTL_DIR"
-    local _orig_legacy_dir="$SETIP_LEGACY_ROOT_DIR"
-    local _orig_conf="$CONF_FILE"
-    local _orig_cache="$CACHE_DIR"
-    local _orig_rules_nft="$RULES_NFT"
-    local _orig_pf_nft="$PF_NFT"
-    local _orig_pf_dns="$PF_DNS_STATE"
-    local _orig_log="$LOG_FILE"
-    local _orig_pf_log="$PF_LOG_FILE"
-    local _orig_applied="$APPLIED_STATE_FILE"
-    local _orig_unconf="$FW_UNCONFIRMED_FILE"
-    local _orig_last_good="$FW_LAST_GOOD_FILE"
-    local _orig_pause_fw="$PAUSE_FW_FILE"
-    local _orig_pause_pf="$PAUSE_PF_FILE"
-    local _orig_prev_bin="$PREV_BIN_FILE"
-    local _orig_lock="$LOCK_FILE"
-    local _orig_nft_tbl="$NFT_TABLE"
-    local _orig_pf_tbl="$PF_NFT_TABLE"
-    local _orig_sysctl_pf="$SYSCTL_PF_FILE"
-    local _orig_legacy_sysctl_pf="$LEGACY_SYSCTL_PF_FILE"
-    local _orig_systemd_unit="$SYSTEMD_UNIT"
-    local _orig_systemd_upd_svc="$SYSTEMD_UPDATE_SERVICE"
-    local _orig_systemd_upd_tmr="$SYSTEMD_UPDATE_TIMER"
-    local _orig_systemd_pf_svc="$SYSTEMD_PF_SERVICE"
-    local _orig_systemd_pf_tmr="$SYSTEMD_PF_TIMER"
+    local _scf_conf_path="${1:-}"
+    local _scf_orig_setip_dir="$SETIP_DIR"
+    local _scf_orig_bin_path="$SETIP_BIN_PATH"
+    local _scf_orig_systemd_dir="$SETIP_SYSTEMD_DIR"
+    local _scf_orig_sysctl_dir="$SETIP_SYSCTL_DIR"
+    local _scf_orig_legacy_dir="$SETIP_LEGACY_ROOT_DIR"
+    local _scf_orig_conf="$CONF_FILE"
+    local _scf_orig_cache="$CACHE_DIR"
+    local _scf_orig_rules_nft="$RULES_NFT"
+    local _scf_orig_pf_nft="$PF_NFT"
+    local _scf_orig_pf_dns="$PF_DNS_STATE"
+    local _scf_orig_log="$LOG_FILE"
+    local _scf_orig_pf_log="$PF_LOG_FILE"
+    local _scf_orig_applied="$APPLIED_STATE_FILE"
+    local _scf_orig_unconf="$FW_UNCONFIRMED_FILE"
+    local _scf_orig_last_good="$FW_LAST_GOOD_FILE"
+    local _scf_orig_pause_fw="$PAUSE_FW_FILE"
+    local _scf_orig_pause_pf="$PAUSE_PF_FILE"
+    local _scf_orig_prev_bin="$PREV_BIN_FILE"
+    local _scf_orig_lock="$LOCK_FILE"
+    local _scf_orig_nft_tbl="$NFT_TABLE"
+    local _scf_orig_pf_tbl="$PF_NFT_TABLE"
+    local _scf_orig_sysctl_pf="$SYSCTL_PF_FILE"
+    local _scf_orig_legacy_sysctl_pf="$LEGACY_SYSCTL_PF_FILE"
+    local _scf_orig_systemd_unit="$SYSTEMD_UNIT"
+    local _scf_orig_systemd_upd_svc="$SYSTEMD_UPDATE_SERVICE"
+    local _scf_orig_systemd_upd_tmr="$SYSTEMD_UPDATE_TIMER"
+    local _scf_orig_systemd_pf_svc="$SYSTEMD_PF_SERVICE"
+    local _scf_orig_systemd_pf_tmr="$SYSTEMD_PF_TIMER"
 
     _reset_config_defaults
 
-    local src_target="$conf_path"
-    local tmp_clean=""
-    local raw_conf=""
-    raw_conf="$(< "$conf_path")" || return 1
-    if [[ "$raw_conf" == *$'\r'* ]]; then
-        tmp_clean="$(mktemp "${TMPDIR:-/tmp}/setip-conf.XXXXXX")" || return 1
-        chmod 0600 "$tmp_clean" 2>/dev/null || true
-        if ! printf '%s\n' "${raw_conf//$'\r'/}" > "$tmp_clean"; then
-            rm -f -- "$tmp_clean"
+    local _scf_src="$_scf_conf_path"
+    local _scf_tmp_clean=""
+    local _scf_raw_conf=""
+    _scf_raw_conf="$(< "$_scf_conf_path")" || return 1
+    if [[ "$_scf_raw_conf" == *$'\r'* ]]; then
+        _scf_tmp_clean="$(mktemp "${TMPDIR:-/tmp}/setip-conf.XXXXXX")" || return 1
+        CLEANUP_DIRS+=("$_scf_tmp_clean")
+        chmod 0600 "$_scf_tmp_clean" 2>/dev/null || true
+        if ! printf '%s\n' "${_scf_raw_conf//$'\r'/}" > "$_scf_tmp_clean"; then
+            rm -f -- "$_scf_tmp_clean" 2>/dev/null || true
+            if [ "${#CLEANUP_DIRS[@]}" -gt 0 ] && [ "${CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]:-}" = "$_scf_tmp_clean" ]; then
+                unset 'CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]'
+            fi
             return 1
         fi
-        src_target="$tmp_clean"
+        _scf_src="$_scf_tmp_clean"
     fi
 
-    local preflight_ok=1
-    if ! bash -n "$src_target" 2>/dev/null; then
-        preflight_ok=0
+    local _scf_preflight_ok=1
+    if ! bash -n "$_scf_src" 2>/dev/null; then
+        _scf_preflight_ok=0
     else
         # shellcheck source=/dev/null
-        if ! ( set -e -u; source "$src_target" >/dev/null 2>&1 ); then
-            preflight_ok=0
+        if ! ( set -e -u; source "$_scf_src" >/dev/null 2>&1 ); then
+            _scf_preflight_ok=0
         fi
     fi
 
-    local src_rc=0
-    if [ "$preflight_ok" -eq 1 ]; then
+    local _scf_had_ifs=0 _scf_orig_ifs=""
+    if [ "${IFS+set}" = "set" ]; then
+        _scf_had_ifs=1
+        _scf_orig_ifs="$IFS"
+    fi
+
+    local _scf_src_rc=0
+    if [ "$_scf_preflight_ok" -eq 1 ]; then
         # shellcheck source=/dev/null
-        source "$src_target" || src_rc=$?
+        source "$_scf_src" || _scf_src_rc=$?
     else
-        src_rc=1
+        _scf_src_rc=1
     fi
 
-    if [ -n "$tmp_clean" ]; then
-        rm -f -- "$tmp_clean" 2>/dev/null || true
+    if [ "$_scf_had_ifs" -eq 1 ]; then
+        IFS="$_scf_orig_ifs"
+    else
+        unset IFS
     fi
 
-    SETIP_DIR="$_orig_setip_dir"
-    SETIP_BIN_PATH="$_orig_bin_path"
-    SETIP_SYSTEMD_DIR="$_orig_systemd_dir"
-    SETIP_SYSCTL_DIR="$_orig_sysctl_dir"
-    SETIP_LEGACY_ROOT_DIR="$_orig_legacy_dir"
-    CONF_FILE="$_orig_conf"
-    CACHE_DIR="$_orig_cache"
-    RULES_NFT="$_orig_rules_nft"
-    PF_NFT="$_orig_pf_nft"
-    PF_DNS_STATE="$_orig_pf_dns"
-    LOG_FILE="$_orig_log"
-    PF_LOG_FILE="$_orig_pf_log"
-    APPLIED_STATE_FILE="$_orig_applied"
-    FW_UNCONFIRMED_FILE="$_orig_unconf"
-    FW_LAST_GOOD_FILE="$_orig_last_good"
-    PAUSE_FW_FILE="$_orig_pause_fw"
-    PAUSE_PF_FILE="$_orig_pause_pf"
-    PREV_BIN_FILE="$_orig_prev_bin"
-    LOCK_FILE="$_orig_lock"
-    NFT_TABLE="$_orig_nft_tbl"
-    PF_NFT_TABLE="$_orig_pf_tbl"
-    SYSCTL_PF_FILE="$_orig_sysctl_pf"
-    LEGACY_SYSCTL_PF_FILE="$_orig_legacy_sysctl_pf"
-    SYSTEMD_UNIT="$_orig_systemd_unit"
-    SYSTEMD_UPDATE_SERVICE="$_orig_systemd_upd_svc"
-    SYSTEMD_UPDATE_TIMER="$_orig_systemd_upd_tmr"
-    SYSTEMD_PF_SERVICE="$_orig_systemd_pf_svc"
-    SYSTEMD_PF_TIMER="$_orig_systemd_pf_tmr"
+    if [ -n "$_scf_tmp_clean" ]; then
+        rm -f -- "$_scf_tmp_clean" 2>/dev/null || true
+        if [ "${#CLEANUP_DIRS[@]}" -gt 0 ] && [ "${CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]:-}" = "$_scf_tmp_clean" ]; then
+            unset 'CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]'
+        fi
+    fi
 
-    if [ "$src_rc" -ne 0 ]; then
+    SETIP_DIR="$_scf_orig_setip_dir"
+    SETIP_BIN_PATH="$_scf_orig_bin_path"
+    SETIP_SYSTEMD_DIR="$_scf_orig_systemd_dir"
+    SETIP_SYSCTL_DIR="$_scf_orig_sysctl_dir"
+    SETIP_LEGACY_ROOT_DIR="$_scf_orig_legacy_dir"
+    CONF_FILE="$_scf_orig_conf"
+    CACHE_DIR="$_scf_orig_cache"
+    RULES_NFT="$_scf_orig_rules_nft"
+    PF_NFT="$_scf_orig_pf_nft"
+    PF_DNS_STATE="$_scf_orig_pf_dns"
+    LOG_FILE="$_scf_orig_log"
+    PF_LOG_FILE="$_scf_orig_pf_log"
+    APPLIED_STATE_FILE="$_scf_orig_applied"
+    FW_UNCONFIRMED_FILE="$_scf_orig_unconf"
+    FW_LAST_GOOD_FILE="$_scf_orig_last_good"
+    PAUSE_FW_FILE="$_scf_orig_pause_fw"
+    PAUSE_PF_FILE="$_scf_orig_pause_pf"
+    PREV_BIN_FILE="$_scf_orig_prev_bin"
+    LOCK_FILE="$_scf_orig_lock"
+    NFT_TABLE="$_scf_orig_nft_tbl"
+    PF_NFT_TABLE="$_scf_orig_pf_tbl"
+    SYSCTL_PF_FILE="$_scf_orig_sysctl_pf"
+    LEGACY_SYSCTL_PF_FILE="$_scf_orig_legacy_sysctl_pf"
+    SYSTEMD_UNIT="$_scf_orig_systemd_unit"
+    SYSTEMD_UPDATE_SERVICE="$_scf_orig_systemd_upd_svc"
+    SYSTEMD_UPDATE_TIMER="$_scf_orig_systemd_upd_tmr"
+    SYSTEMD_PF_SERVICE="$_scf_orig_systemd_pf_svc"
+    SYSTEMD_PF_TIMER="$_scf_orig_systemd_pf_tmr"
+
+    if [ "$_scf_src_rc" -ne 0 ]; then
         _reset_config_defaults
         return 1
     fi
+
+    if [[ "$(declare -p RULES 2>/dev/null || true)" != "declare -a "* ]]; then
+        unset RULES 2>/dev/null || true
+        RULES=()
+    fi
+    if [[ "$(declare -p PF_RULES 2>/dev/null || true)" != "declare -a "* ]]; then
+        unset PF_RULES 2>/dev/null || true
+        PF_RULES=()
+    fi
+
+    PROXY="${PROXY-}"
     [ -n "${BASE_URL:-}" ] || BASE_URL="https://metowolf.github.io/iplist/data"
+    ENABLE_NPM="${ENABLE_NPM-no}"
+    NPM_RUNTIME="${NPM_RUNTIME-auto}"
+    NPM_CONTAINER="${NPM_CONTAINER-npm}"
+    NPM_OUT_DIR="${NPM_OUT_DIR-/opt/npm/data/geoip}"
+    NPM_INCLUDE_PREFIX="${NPM_INCLUDE_PREFIX-/data/geoip}"
+    NPM_ALL_PROVINCES="${NPM_ALL_PROVINCES-yes}"
+    NPM_CF_REALIP="${NPM_CF_REALIP-no}"
+    ENABLE_FW="${ENABLE_FW-yes}"
+    LOCAL_ALLOW="${LOCAL_ALLOW-yes}"
+    IPV6_MODE="${IPV6_MODE-drop}"
+    EXTRA_ALLOW="${EXTRA_ALLOW-}"
+    ENABLE_SSH_ROLLBACK="${ENABLE_SSH_ROLLBACK-yes}"
+    SSH_ROLLBACK_TIMEOUT="${SSH_ROLLBACK_TIMEOUT-60}"
+    ENABLE_PF="${ENABLE_PF-yes}"
+    PF_DNS_CRON="${PF_DNS_CRON-yes}"
+    ENABLE_CRON="${ENABLE_CRON-yes}"
+    CRON_SCHEDULE="${CRON_SCHEDULE-30 4 * * 2}"
     return 0
 }
 
@@ -660,33 +708,33 @@ save_config() {
         printf '# =====================================================================\n'
         printf '# setip 配置文件（由 setip 自动生成，也可手动编辑）\n'
         printf '# =====================================================================\n'
-        printf 'PROXY="%s"\n' "$(escape_conf_val "$PROXY")"
-        printf 'BASE_URL="%s"\n' "$(escape_conf_val "$BASE_URL")"
+        printf 'PROXY="%s"\n' "$(escape_conf_val "${PROXY:-}")"
+        printf 'BASE_URL="%s"\n' "$(escape_conf_val "${BASE_URL:-}")"
         printf '\n'
         printf '# NPM 地区规则配置\n'
-        printf 'ENABLE_NPM="%s"\n' "$(escape_conf_val "$ENABLE_NPM")"
-        printf 'NPM_RUNTIME="%s"\n' "$(escape_conf_val "$NPM_RUNTIME")"
-        printf 'NPM_CONTAINER="%s"\n' "$(escape_conf_val "$NPM_CONTAINER")"
-        printf 'NPM_OUT_DIR="%s"\n' "$(escape_conf_val "$NPM_OUT_DIR")"
-        printf 'NPM_INCLUDE_PREFIX="%s"\n' "$(escape_conf_val "$NPM_INCLUDE_PREFIX")"
-        printf 'NPM_ALL_PROVINCES="%s"\n' "$(escape_conf_val "$NPM_ALL_PROVINCES")"
-        printf 'NPM_CF_REALIP="%s"\n' "$(escape_conf_val "$NPM_CF_REALIP")"
+        printf 'ENABLE_NPM="%s"\n' "$(escape_conf_val "${ENABLE_NPM:-}")"
+        printf 'NPM_RUNTIME="%s"\n' "$(escape_conf_val "${NPM_RUNTIME:-}")"
+        printf 'NPM_CONTAINER="%s"\n' "$(escape_conf_val "${NPM_CONTAINER:-}")"
+        printf 'NPM_OUT_DIR="%s"\n' "$(escape_conf_val "${NPM_OUT_DIR:-}")"
+        printf 'NPM_INCLUDE_PREFIX="%s"\n' "$(escape_conf_val "${NPM_INCLUDE_PREFIX:-}")"
+        printf 'NPM_ALL_PROVINCES="%s"\n' "$(escape_conf_val "${NPM_ALL_PROVINCES:-}")"
+        printf 'NPM_CF_REALIP="%s"\n' "$(escape_conf_val "${NPM_CF_REALIP:-}")"
         printf '\n'
         printf '# 防火墙配置\n'
-        printf 'ENABLE_FW="%s"\n' "$(escape_conf_val "$ENABLE_FW")"
-        printf 'LOCAL_ALLOW="%s"\n' "$(escape_conf_val "$LOCAL_ALLOW")"
-        printf 'IPV6_MODE="%s"\n' "$(escape_conf_val "$IPV6_MODE")"
-        printf 'EXTRA_ALLOW="%s"\n' "$(escape_conf_val "$EXTRA_ALLOW")"
-        printf 'ENABLE_SSH_ROLLBACK="%s"\n' "$(escape_conf_val "$ENABLE_SSH_ROLLBACK")"
-        printf 'SSH_ROLLBACK_TIMEOUT="%s"\n' "$(escape_conf_val "$SSH_ROLLBACK_TIMEOUT")"
+        printf 'ENABLE_FW="%s"\n' "$(escape_conf_val "${ENABLE_FW:-}")"
+        printf 'LOCAL_ALLOW="%s"\n' "$(escape_conf_val "${LOCAL_ALLOW:-}")"
+        printf 'IPV6_MODE="%s"\n' "$(escape_conf_val "${IPV6_MODE:-}")"
+        printf 'EXTRA_ALLOW="%s"\n' "$(escape_conf_val "${EXTRA_ALLOW:-}")"
+        printf 'ENABLE_SSH_ROLLBACK="%s"\n' "$(escape_conf_val "${ENABLE_SSH_ROLLBACK:-}")"
+        printf 'SSH_ROLLBACK_TIMEOUT="%s"\n' "$(escape_conf_val "${SSH_ROLLBACK_TIMEOUT:-}")"
         printf '\n'
         printf '# 端口转发配置\n'
-        printf 'ENABLE_PF="%s"\n' "$(escape_conf_val "$ENABLE_PF")"
-        printf 'PF_DNS_CRON="%s"\n' "$(escape_conf_val "$PF_DNS_CRON")"
+        printf 'ENABLE_PF="%s"\n' "$(escape_conf_val "${ENABLE_PF:-}")"
+        printf 'PF_DNS_CRON="%s"\n' "$(escape_conf_val "${PF_DNS_CRON:-}")"
         printf '\n'
         printf '# 定时自动更新\n'
-        printf 'ENABLE_CRON="%s"\n' "$(escape_conf_val "$ENABLE_CRON")"
-        printf 'CRON_SCHEDULE="%s"\n' "$(escape_conf_val "$CRON_SCHEDULE")"
+        printf 'ENABLE_CRON="%s"\n' "$(escape_conf_val "${ENABLE_CRON:-}")"
+        printf 'CRON_SCHEDULE="%s"\n' "$(escape_conf_val "${CRON_SCHEDULE:-}")"
         printf '\n'
         printf '# GeoIP 规则列表: "地区简码或6位代码(逗号分隔)|端口(空格分隔) 或 NPM自定义组名"\n'
         printf 'RULES=(\n'
@@ -898,7 +946,7 @@ prompt_select_index() {
     done
 }
 
-# 多选 1..max 序号（支持 1, 1,3, 1-4, all, q）；合法时将排序去重 1-based 编号空格分隔输出到 stdout 返回 0，q/EOF 返回 2，参数非法返回 1
+# 多选 1..max 序号（支持 1, 1,3, 1-4, all, q）；合法时将排序去重 1-based 编号空格分隔输出到 stdout 返回 0，q 取消返回 1，EOF 返回 2
 prompt_select_indices() {
     local _psi_prompt="${1:-}"
     local _psi_max="${2:-0}"
@@ -911,8 +959,10 @@ prompt_select_indices() {
     while true; do
         _psi_rc=0
         prompt_read _psi_raw "$_psi_prompt" "" 1 >&2 || _psi_rc=$?
-        if [ "$_psi_rc" -eq 1 ] || [ "$_psi_rc" -eq 2 ]; then
+        if [ "$_psi_rc" -eq 2 ]; then
             return 2
+        elif [ "$_psi_rc" -eq 1 ]; then
+            return 1
         fi
         _psi_norm="${_psi_raw//，/,}"
         _psi_norm="${_psi_norm//、/,}"
@@ -1393,7 +1443,11 @@ _validate_extra_allow_v6() {
         log_err "EXTRA_ALLOW 不支持未指定 IPv6 地址段: ${tok}"
         return 1
     fi
-    if [ "${net_full[0]}" -ge 65280 ]; then
+    local end0="${net_full[0]}"
+    if [ "$prefix_part" -lt 16 ]; then
+        end0=$(( net_full[0] | ((1 << (16 - prefix_part)) - 1) ))
+    fi
+    if [ "$end0" -ge 65280 ]; then
         log_err "EXTRA_ALLOW 不支持 IPv6 多播地址段 ff00::/8: ${tok}"
         return 1
     fi
@@ -1458,7 +1512,7 @@ validate_extra_allow() {
 }
 
 is_ipv4_addr() {
-    local ip="$1"
+    local ip="${1:-}"
     [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
     local IFS='.'
     local -a octets=()
@@ -1669,10 +1723,18 @@ port_exists_in_rules() {
 
 # 从所有防火墙规则中移除指定端口（如 443 切换为 NPM 模式，或联动删除转发端口限制；保留规则状态）
 remove_port_from_fw_rules() {
-    local rm_port="$1"
+    local rm_port="${1:-}"
+    local norm_rm=""
+    norm_rm="$(normalize_list_input "$rm_port")"
+    local -a rm_toks=()
+    local IFS=' '
+    read -ra rm_toks <<< "$norm_rm" || true
+    [ "${#rm_toks[@]}" -gt 0 ] || return 0
+
     local -a new_rules=()
-    local r codes="" target="" state="" norm_target="" t=""
-    local -a toks=() kept=()
+    local r codes="" target="" state="" norm_target="" t="" rp="" piece=""
+    local -a toks=() kept=() pieces=() next_pieces=()
+    local t1=0 t2=0 r1=0 r2=0 l_end=0 r_start=0
     for r in ${RULES[@]+"${RULES[@]}"}; do
         if _parse_fw_rule "$r" codes target state; then
             if is_port_target "$target"; then
@@ -1680,11 +1742,45 @@ remove_port_from_fw_rules() {
                 IFS=' ' read -ra toks <<< "$norm_target" || true
                 kept=()
                 for t in ${toks[@]+"${toks[@]}"}; do
-                    if [ "$t" != "$rm_port" ]; then
-                        kept+=("$t")
+                    pieces=("$t")
+                    for rp in "${rm_toks[@]}"; do
+                        next_pieces=()
+                        for piece in ${pieces[@]+"${pieces[@]}"}; do
+                            if _ports_overlap "$piece" "$rp"; then
+                                if _parse_port_spec_bounds "$piece" t1 t2 && _parse_port_spec_bounds "$rp" r1 r2; then
+                                    if [ "$t1" -lt "$r1" ]; then
+                                        l_end=$((r1 - 1))
+                                        if [ "$t1" -eq "$l_end" ]; then
+                                            next_pieces+=("$t1")
+                                        else
+                                            next_pieces+=("${t1}-${l_end}")
+                                        fi
+                                    fi
+                                    if [ "$r2" -lt "$t2" ]; then
+                                        r_start=$((r2 + 1))
+                                        if [ "$r_start" -eq "$t2" ]; then
+                                            next_pieces+=("$r_start")
+                                        else
+                                            next_pieces+=("${r_start}-${t2}")
+                                        fi
+                                    fi
+                                fi
+                            elif [ "$piece" != "$rp" ]; then
+                                next_pieces+=("$piece")
+                            fi
+                        done
+                        pieces=()
+                        if [ "${#next_pieces[@]}" -gt 0 ]; then
+                            pieces=("${next_pieces[@]}")
+                        fi
+                        [ "${#pieces[@]}" -eq 0 ] && break
+                    done
+                    if [ "${#pieces[@]}" -gt 0 ]; then
+                        kept+=("${pieces[@]}")
                     fi
                 done
                 if [ "${#kept[@]}" -gt 0 ]; then
+                    local IFS=' '
                     new_rules+=("$(_format_fw_rule "$codes" "${kept[*]}" "$state")")
                 fi
             else
@@ -1977,7 +2073,7 @@ detect_ssh_ports() {
             fi
             shopt -s nullglob
             for subcfg in "${sshd_cfg}.d"/*.conf; do
-                [ -r "$subcfg" ] && cfg_files+=("$subcfg")
+                [ -f "$subcfg" ] && [ -r "$subcfg" ] && cfg_files+=("$subcfg")
             done
             if [ "$ng_was_set" -eq 0 ]; then
                 shopt -u nullglob
@@ -2072,7 +2168,7 @@ _read_pause_until() {
                 ;;
         esac
     done < "$pfile"
-    if [ "$val" = "-1" ] || [[ "$val" =~ ^[0-9]+$ ]]; then
+    if [ "$val" = "-1" ] || [[ "$val" =~ ^(0|[1-9][0-9]{0,17})$ ]]; then
         printf '%s' "$val"
         return 0
     fi
@@ -2094,7 +2190,7 @@ _is_module_paused() {
     if ! printf -v now '%(%s)T' -1 2>/dev/null || ! [[ "$now" =~ ^[0-9]+$ ]]; then
         now="$(date +%s 2>/dev/null || printf '0')"
     fi
-    if [[ "$now" =~ ^[0-9]+$ ]] && [ "$now" -ge "$until" ]; then
+    if [[ "$now" =~ ^[0-9]+$ ]] && [ "$((10#$now))" -ge "$((10#$until))" ]; then
         rm -f -- "$pfile" 2>/dev/null || true
         return 1
     fi
@@ -2115,7 +2211,7 @@ _get_pause_remaining_str() {
     if ! printf -v now '%(%s)T' -1 2>/dev/null || ! [[ "$now" =~ ^[0-9]+$ ]]; then
         now="$(date +%s 2>/dev/null || printf '0')"
     fi
-    local rem=$(( until - now ))
+    local rem=$(( 10#$until - 10#$now ))
     [ "$rem" -gt 0 ] || rem=1
     local mins=$(( (rem + 59) / 60 ))
     printf '剩余 %dm' "$mins"
@@ -2487,6 +2583,7 @@ write_applied_state_field() {
     mkdir -p "$SETIP_DIR" || return 1
     local tmp_state=""
     tmp_state="$(mktemp "${APPLIED_STATE_FILE}.tmp.XXXXXX")" || return 1
+    CLEANUP_DIRS+=("$tmp_state")
     if ! {
         printf 'APPLIED_FW_HASH="%s"\n' "$(escape_conf_val "$APPLIED_FW_HASH")"
         printf 'APPLIED_PF_HASH="%s"\n' "$(escape_conf_val "$APPLIED_PF_HASH")"
@@ -2495,11 +2592,20 @@ write_applied_state_field() {
         printf 'APPLIED_AT="%s"\n' "$(escape_conf_val "$APPLIED_AT")"
     } > "$tmp_state"; then
         rm -f -- "$tmp_state"
+        if [ "${#CLEANUP_DIRS[@]}" -gt 0 ] && [ "${CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]:-}" = "$tmp_state" ]; then
+            unset 'CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]'
+        fi
         return 1
     fi
     if ! chmod 0600 "$tmp_state" || ! mv -f -- "$tmp_state" "$APPLIED_STATE_FILE"; then
         rm -f -- "$tmp_state"
+        if [ "${#CLEANUP_DIRS[@]}" -gt 0 ] && [ "${CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]:-}" = "$tmp_state" ]; then
+            unset 'CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]'
+        fi
         return 1
+    fi
+    if [ "${#CLEANUP_DIRS[@]}" -gt 0 ] && [ "${CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]:-}" = "$tmp_state" ]; then
+        unset 'CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]'
     fi
     return 0
 }
@@ -2627,5 +2733,6 @@ get_dirty_modules() {
     if module_is_dirty npm; then
         dirty+=("NPM")
     fi
+    local IFS=' '
     printf '%s' "${dirty[*]:-}"
 }
