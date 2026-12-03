@@ -212,8 +212,20 @@ def embed_engine_with_info(fw_text: str, engine_text: str) -> tuple[str, int, in
     out_lines: list[str] = []
     found = 0
     marker_idx = -1
-    for idx, line in enumerate(fw_text.splitlines(keepends=True)):
+    fw_lines = fw_text.splitlines(keepends=True)
+    heredoc_open_re = re.compile(rf"<<-?\s*'{re.escape(HEREDOC_DELIM)}'[ \t]*$")
+    for idx, line in enumerate(fw_lines):
         if line.strip() == EMBED_MARKER:
+            if (
+                idx == 0
+                or not heredoc_open_re.search(fw_lines[idx - 1].rstrip("\n"))
+                or idx + 1 >= len(fw_lines)
+                or fw_lines[idx + 1].rstrip("\n") != HEREDOC_DELIM
+            ):
+                raise ValueError(
+                    f"Marker line '{EMBED_MARKER}' in src/fw_forward.sh must be "
+                    f"immediately surrounded by <<'{HEREDOC_DELIM}' and '{HEREDOC_DELIM}'"
+                )
             found += 1
             marker_idx = idx
             out_lines.append(engine_body)
@@ -272,6 +284,18 @@ def build_with_sourcemap(
     npm_clean = npm_text.rstrip("\n")
     ui_clean = ui_text.rstrip("\n")
     cli_clean = cli_text.rstrip("\n")
+
+    if not engine_text.strip():
+        raise ValueError("Empty module block: src/engine.py")
+    for rel_name, block in (
+        ("src/header.sh", header_clean),
+        ("src/fw_forward.sh", fw_clean),
+        ("src/npm.sh", npm_clean),
+        ("src/ui.sh", ui_clean),
+        ("src/cli.sh", cli_clean),
+    ):
+        if not block.strip():
+            raise ValueError(f"Empty module block: {rel_name}")
 
     parts = [header_clean, fw_clean, npm_clean, ui_clean, cli_clean]
     assembled = "\n\n".join(parts) + "\n"
@@ -378,16 +402,31 @@ def write_executable_atomic(out_path: Path, content: bytes) -> None:
         raise
 
 
+def verify_src_hygiene(src_dir: Path) -> None:
+    """Ensure every file in src/ uses pure LF line endings and has no UTF-8 BOM."""
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"Missing required source directory: {src_dir}")
+    for path in sorted(src_dir.iterdir()):
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf") or b"\xef\xbb\xbf" in raw:
+            raise ValueError(f"UTF-8 BOM detected in source file: {path}")
+        if b"\r" in raw:
+            raise ValueError(f"CR byte (\\r) detected in source file: {path}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build, verify, or map lines for setip.sh from modular src/ files."
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--check",
         action="store_true",
         help="Verify that existing setip.sh matches freshly assembled output.",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--map",
         type=int,
         metavar="LINE",
@@ -397,6 +436,13 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
     out_path = repo_root / "setip.sh"
+
+    if args.check:
+        try:
+            verify_src_hygiene(repo_root / "src")
+        except (FileNotFoundError, ValueError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
 
     try:
         built, segments = build_with_sourcemap(repo_root)

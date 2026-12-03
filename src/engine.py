@@ -3,10 +3,12 @@ import errno
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -205,8 +207,8 @@ def _is_prohibited_acl_v4_net(net) -> str:
 def _is_prohibited_acl_v6_net(net) -> str:
     if net.prefixlen == 0:
         return "禁止使用 /0 全网放行网段"
-    if net == V6_UNSPECIFIED_NET:
-        return "不允许使用未指定地址 ::/128"
+    if net.overlaps(V6_UNSPECIFIED_NET):
+        return "不允许使用包含未指定地址 ::/128 的网段"
     if net.is_multicast or net.overlaps(V6_MULTICAST_NET):
         return "不允许使用多播地址段 (ff00::/8)"
     return ""
@@ -348,7 +350,7 @@ def _load_file_cached(p: Path, warn_invalid: bool = True):
 
     region_nets = []
     warnings = []
-    with open(p, encoding="utf-8-sig") as f:
+    with open(p, encoding="utf-8-sig", errors="replace") as f:
         for lineno, line in enumerate(f, start=1):
             v = line.split("#", 1)[0].strip()
             if not v:
@@ -435,7 +437,7 @@ def _load_cf_ip_file(p: Path, version: int, min_count: int):
         raise SystemExit(f"缺少 Cloudflare IP 名单文件：{p}")
     nets = []
     local_nets = LOCAL_V4_NETS if version == 4 else LOCAL_V6_NETS
-    with open(p, encoding="utf-8-sig") as f:
+    with open(p, encoding="utf-8-sig", errors="replace") as f:
         for lineno, line in enumerate(f, start=1):
             v = line.split("#", 1)[0].strip()
             if not v:
@@ -485,16 +487,47 @@ def load_and_collapse_cf_ips(src: Path):
     return cf_v4 + cf_v6
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 LF text to path using a temp file in the target directory."""
+    target = Path(path)
+    tmp_path = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=target.parent,
+            prefix=f".{target.name}.tmp.",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o644)
+        except OSError:
+            pass
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError as exc:
+        raise SystemExit(f"写入文件失败 ({target}): {exc}")
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def write_cloudflare_realip_conf(gen_npm: Path, all_cf_nets):
     lines = [
         f"# GeoIP: cloudflare-realip [Cloudflare Real-IP] (collapsed: {len(all_cf_nets)} CIDRs)"
     ]
     lines.extend(f"set_real_ip_from {n};" for n in all_cf_nets)
     lines.append("real_ip_header CF-Connecting-IP;")
-    with open(
-        gen_npm / "cloudflare-realip.conf", "w", encoding="utf-8", newline="\n"
-    ) as f:
-        f.write("\n".join(lines) + "\n")
+    _atomic_write_text(gen_npm / "cloudflare-realip.conf", "\n".join(lines) + "\n")
 
 
 def parse_extra_allow_v4_v6(extra_str: str):
@@ -619,8 +652,7 @@ def write_nginx_conf(
         lines.extend(f"allow {n};" for n in extra_v6)
     lines.extend(f"allow {n};" for n in nets)
     lines.append("deny all;")
-    with open(gen_npm / f"{name}.conf", "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines) + "\n")
+    _atomic_write_text(gen_npm / f"{name}.conf", "\n".join(lines) + "\n")
 
 
 def fmt_elements(nets) -> str:
@@ -644,73 +676,72 @@ def write_geoip_nft(
     all_ports,
     extra_v6=None,
 ):
-    out_nft.parent.mkdir(parents=True, exist_ok=True)
     local_v4_expr = ", ".join(str(n) for n in LOCAL_V4_NETS)
     local_v6_expr = ", ".join(str(n) for n in LOCAL_V6_NETS)
     emitted_sets = set()
-    with open(out_nft, "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"table inet {nft_table} {{\n")
-        for set_name, nets, _, _ in fw_rules:
-            if not nets or set_name in emitted_sets:
+    chunks = [f"table inet {nft_table} {{\n"]
+    for set_name, nets, _, _ in fw_rules:
+        if not nets or set_name in emitted_sets:
+            continue
+        emitted_sets.add(set_name)
+        chunks.append(
+            f"    set {set_name} {{\n"
+            f"        type ipv4_addr\n"
+            f"        flags interval\n"
+            f"        auto-merge\n"
+            f"        elements = {{\n"
+            f"            {fmt_elements(nets)}\n"
+            f"        }}\n"
+            f"    }}\n"
+        )
+    if extra_v4:
+        chunks.append(
+            f"    set extra {{\n"
+            f"        type ipv4_addr\n"
+            f"        flags interval\n"
+            f"        auto-merge\n"
+            f"        elements = {{\n"
+            f"            {fmt_elements(extra_v4)}\n"
+            f"        }}\n"
+            f"    }}\n"
+        )
+    if extra_v6:
+        chunks.append(
+            f"    set extra6 {{\n"
+            f"        type ipv6_addr\n"
+            f"        flags interval\n"
+            f"        auto-merge\n"
+            f"        elements = {{\n"
+            f"            {fmt_elements(extra_v6)}\n"
+            f"        }}\n"
+            f"    }}\n"
+        )
+    chunks.append("    chain prerouting {\n")
+    chunks.append("        type filter hook prerouting priority -150; policy accept;\n")
+    chunks.append("        ct state established,related accept\n")
+    chunks.append('        iifname "lo" accept\n')
+    chunks.append("        fib daddr type != local accept\n")
+    if local_allow:
+        chunks.append(f"        ip saddr {{ {local_v4_expr} }} accept\n")
+        chunks.append(f"        ip6 saddr {{ {local_v6_expr} }} accept\n")
+    if extra_v4:
+        chunks.append("        ip saddr @extra counter accept\n")
+    if extra_v6:
+        chunks.append("        ip6 saddr @extra6 counter accept\n")
+    for proto in ("tcp", "udp"):
+        for set_name, nets, ports, _ in fw_rules:
+            if not nets:
                 continue
-            emitted_sets.add(set_name)
-            f.write(
-                f"    set {set_name} {{\n"
-                f"        type ipv4_addr\n"
-                f"        flags interval\n"
-                f"        auto-merge\n"
-                f"        elements = {{\n"
-                f"            {fmt_elements(nets)}\n"
-                f"        }}\n"
-                f"    }}\n"
+            chunks.append(
+                f"        {proto} dport {port_expr(ports)} ip saddr != @{set_name} counter drop\n"
             )
-        if extra_v4:
-            f.write(
-                f"    set extra {{\n"
-                f"        type ipv4_addr\n"
-                f"        flags interval\n"
-                f"        auto-merge\n"
-                f"        elements = {{\n"
-                f"            {fmt_elements(extra_v4)}\n"
-                f"        }}\n"
-                f"    }}\n"
+        if ipv6_drop and all_ports:
+            chunks.append(
+                f"        meta nfproto ipv6 {proto} dport {port_expr(all_ports)} counter drop\n"
             )
-        if extra_v6:
-            f.write(
-                f"    set extra6 {{\n"
-                f"        type ipv6_addr\n"
-                f"        flags interval\n"
-                f"        auto-merge\n"
-                f"        elements = {{\n"
-                f"            {fmt_elements(extra_v6)}\n"
-                f"        }}\n"
-                f"    }}\n"
-            )
-        f.write("    chain prerouting {\n")
-        f.write("        type filter hook prerouting priority -150; policy accept;\n")
-        f.write("        ct state established,related accept\n")
-        f.write('        iifname "lo" accept\n')
-        f.write("        fib daddr type != local accept\n")
-        if local_allow:
-            f.write(f"        ip saddr {{ {local_v4_expr} }} accept\n")
-            f.write(f"        ip6 saddr {{ {local_v6_expr} }} accept\n")
-        if extra_v4:
-            f.write("        ip saddr @extra counter accept\n")
-        if extra_v6:
-            f.write("        ip6 saddr @extra6 counter accept\n")
-        for proto in ("tcp", "udp"):
-            for set_name, nets, ports, _ in fw_rules:
-                if not nets:
-                    continue
-                f.write(
-                    f"        {proto} dport {port_expr(ports)} ip saddr != @{set_name} counter drop\n"
-                )
-            if ipv6_drop and all_ports:
-                f.write(
-                    f"        meta nfproto ipv6 {proto} dport {port_expr(all_ports)} counter drop\n"
-                )
-        f.write("    }\n")
-        f.write("}\n")
+    chunks.append("    }\n")
+    chunks.append("}\n")
+    _atomic_write_text(out_nft, "".join(chunks))
 
 
 def normalize_domain(host: str, strict: bool = False) -> str:
@@ -889,13 +920,21 @@ def _getaddrinfo_ipv4_timeout(norm: str, timeout: float):
     return result_box["ips"] or set()
 
 
-def _get_pf_dns_timeout() -> float:
-    raw = os.environ.get("PF_DNS_TIMEOUT", "5").strip()
+def _parse_positive_timeout(env_key: str, default: float) -> float:
+    raw = os.environ.get(env_key, "").strip()
+    if not raw:
+        return default
     try:
-        val = float(raw) if raw else 5.0
-        return val if val > 0 else 5.0
+        val = float(raw)
+        if math.isfinite(val) and 0 < val <= threading.TIMEOUT_MAX:
+            return val
     except ValueError:
-        return 5.0
+        pass
+    return default
+
+
+def _get_pf_dns_timeout() -> float:
+    return _parse_positive_timeout("PF_DNS_TIMEOUT", 5.0)
 
 
 def _select_sticky_pf_ip(valid_ips, cached_ip_raw: str) -> str:
@@ -1186,7 +1225,13 @@ def write_pf_nft(
     pf_connmark_mask: str = "0xffff0000",
 ):
     validate_connmark_pair(pf_connmark, pf_connmark_mask)
-    out_pf_nft.parent.mkdir(parents=True, exist_ok=True)
+    mark_int = int(pf_connmark, 16)
+    mask_int = int(pf_connmark_mask, 16)
+    inv_mask = (~mask_int) & 0xFFFFFFFF
+    mark_hex = f"0x{mark_int:08x}"
+    mask_hex = f"0x{mask_int:08x}"
+    inv_mask_hex = f"0x{inv_mask:08x}"
+
     # Deduplicate target tuples for postrouting while preserving order
     seen_targets = set()
     unique_targets = []
@@ -1201,7 +1246,7 @@ def write_pf_nft(
             )
             prerouting_lines.append(
                 f"        fib daddr type local {p} dport {lport_spec} "
-                f"ct mark set ct mark | {pf_connmark} "
+                f"ct mark set ct mark & {inv_mask_hex} | {mark_hex} "
                 f"counter {dnat_action}\n"
             )
             key = (ip, p, post_tport)
@@ -1209,22 +1254,23 @@ def write_pf_nft(
                 seen_targets.add(key)
                 unique_targets.append(key)
 
-    with open(out_pf_nft, "w", encoding="utf-8", newline="\n") as f:
-        f.write(f"table ip {pf_nft_table} {{\n")
-        f.write("    chain prerouting {\n")
-        f.write("        type nat hook prerouting priority -110; policy accept;\n")
-        for line in prerouting_lines:
-            f.write(line)
-        f.write("    }\n")
-        f.write("    chain postrouting {\n")
-        f.write("        type nat hook postrouting priority 110; policy accept;\n")
-        for resolved_ip, p, tport in unique_targets:
-            f.write(
-                f"        ct mark & {pf_connmark_mask} == {pf_connmark} "
-                f"ip daddr {resolved_ip} {p} dport {tport} counter masquerade\n"
-            )
-        f.write("    }\n")
-        f.write("}\n")
+    chunks = [
+        f"table ip {pf_nft_table} {{\n",
+        "    chain prerouting {\n",
+        "        type nat hook prerouting priority -110; policy accept;\n",
+    ]
+    chunks.extend(prerouting_lines)
+    chunks.append("    }\n")
+    chunks.append("    chain postrouting {\n")
+    chunks.append("        type nat hook postrouting priority 110; policy accept;\n")
+    for resolved_ip, p, tport in unique_targets:
+        chunks.append(
+            f"        ct mark & {mask_hex} == {mark_hex} "
+            f"ip daddr {resolved_ip} {p} dport {tport} counter masquerade\n"
+        )
+    chunks.append("    }\n")
+    chunks.append("}\n")
+    _atomic_write_text(out_pf_nft, "".join(chunks))
 
 
 def _strip_ipv6_zone(ip_str: str) -> str:
@@ -1251,7 +1297,6 @@ def _parse_ssh_endpoint_ip(raw_ip: str) -> str:
 def parse_ssh_env():
     ssh_client_ip = ""
     ssh_server_port = ""
-
     ssh_conn = os.environ.get("SSH_CONNECTION", "").strip()
     ssh_cli = os.environ.get("SSH_CLIENT", "").strip()
     if ssh_conn:
@@ -1407,6 +1452,13 @@ def compute_ssh_policy_hash(
     covered_rules.sort(
         key=lambda item: ([int(p) for p in item["ports"]], item["cidrs"])
     )
+    if already_collapsed:
+        norm_extra_v4 = list(extra_v4)
+        norm_extra_v6 = list(extra_v6 or ())
+    else:
+        norm_extra_v4 = list(ipaddress.collapse_addresses(extra_v4))
+        norm_extra_v6 = list(ipaddress.collapse_addresses(extra_v6 or ()))
+
     payload = {
         "nft_table": nft_table,
         "fw_enabled": bool(fw_enabled),
@@ -1414,25 +1466,23 @@ def compute_ssh_policy_hash(
         "local_v4": [str(n) for n in LOCAL_V4_NETS] if local_allow else [],
         "local_v6": [str(n) for n in LOCAL_V6_NETS] if local_allow else [],
         "ipv6_drop": bool(ipv6_drop),
-        "extra_v4": sorted(str(n) for n in extra_v4),
+        "extra_v4": sorted(str(n) for n in norm_extra_v4),
         "rules": covered_rules,
     }
-    if extra_v6:
-        payload["extra_v6"] = sorted(str(n) for n in extra_v6)
+    if norm_extra_v6:
+        payload["extra_v6"] = sorted(str(n) for n in norm_extra_v6)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def write_meta_tsv(out_meta_tsv: Path, meta: dict):
-    out_meta_tsv.parent.mkdir(parents=True, exist_ok=True)
     cols = []
     for key in META_TSV_FIELDS:
         val = meta.get(key, "")
         text = "" if val is None else str(val)
         text = CTRL_CHARS_RE.sub(" ", text)
         cols.append(text)
-    with open(out_meta_tsv, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\t".join(cols) + "\n")
+    _atomic_write_text(out_meta_tsv, "\t".join(cols) + "\n")
 
 
 def parse_ip_unwrap(raw_ip: str):
@@ -1465,7 +1515,7 @@ def check_ip_in_shorts(addr, src: Path, shorts, short_status_map=None):
             continue
         try:
             hit = ip_in_file_nets(addr, p, warn_invalid=False)
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise SystemExit(f"读取本地 IP 缓存文件失败 ({p}): {exc}")
         if hit:
             matched_shorts.append(s)
@@ -1507,7 +1557,7 @@ def run_lookup_ip_province_mode():
             continue
         try:
             hit = ip_in_file_nets(addr, p, warn_invalid=False)
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             continue
         scanned_prov_codes.add(code)
         if hit:
@@ -1523,7 +1573,7 @@ def run_lookup_ip_province_mode():
             if hit_china:
                 print("中国大陆")
                 return
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             pass
 
     has_cn = False
@@ -1535,7 +1585,7 @@ def run_lookup_ip_province_mode():
             if hit_cn:
                 print("中国含港澳台")
                 return
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             pass
 
     if has_cn or (
@@ -1568,7 +1618,7 @@ def run_test_ip_mode():
     parsed_fw_entries, parsed_npm_entries = parse_rules_entries(
         os.environ.get("RULES_STR", "")
     )
-    detected_ssh_ports = get_detected_ssh_ports()
+    detected_ssh_ports = get_detected_ssh_ports(parse_ssh_env()[1])
 
     in_local = is_local_ip(addr)
     in_special = is_special_ip(addr)
@@ -1595,7 +1645,7 @@ def run_test_ip_mode():
                 continue
             try:
                 hit = ip_in_file_nets(addr, p, warn_invalid=False)
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 raise SystemExit(f"读取本地 IP 缓存文件失败 ({p}): {exc}")
             cached_prov_count += 1
             scanned_prov_codes.add(code)
@@ -1607,7 +1657,7 @@ def run_test_ip_mode():
         if p_china.is_file():
             try:
                 in_china = ip_in_file_nets(addr, p_china, warn_invalid=False)
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 raise SystemExit(f"读取本地 IP 缓存文件失败 ({p_china}): {exc}")
             has_china = True
             short_status_map["china"] = (in_china, False)
@@ -1618,7 +1668,7 @@ def run_test_ip_mode():
         if p_cn.is_file():
             try:
                 in_cn = ip_in_file_nets(addr, p_cn, warn_invalid=False)
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 raise SystemExit(f"读取本地 IP 缓存文件失败 ({p_cn}): {exc}")
             has_cn = True
             short_status_map["cn"] = (in_cn, False)
@@ -1677,18 +1727,18 @@ def run_test_ip_mode():
 
     def eval_fw_port(port: str):
         if not fw_enabled:
-            return "ALLOW", "防火墙已关闭 (ENABLE_FW=no)"
+            return "ALLOW", "防火墙已关闭"
         shorts = find_fw_rule_for_port(port)
         if shorts is None:
             return "ALLOW", "端口未配置防火墙地区限制（默认放行）"
         if local_allow and in_local:
-            return "ALLOW", "命中内网放行规则 (LOCAL_ALLOW=yes)"
+            return "ALLOW", "命中内网放行规则"
         if in_extra:
-            return "ALLOW", "命中额外白名单 (EXTRA_ALLOW)"
+            return "ALLOW", "命中额外白名单"
         if addr.version == 6:
             if ipv6_drop:
-                return "DROP", "IPv6 拦截策略生效 (IPV6_MODE=drop)"
-            return "ALLOW", "IPv6 未拦截 (IPV6_MODE=ignore)"
+                return "DROP", "IPv6 已拦截"
+            return "ALLOW", "IPv6 未拦截"
         region_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
         matched, matched_shorts, missing_files = check_ip_in_shorts(
             addr,
@@ -1708,9 +1758,9 @@ def run_test_ip_mode():
 
     def eval_npm_group(shorts):
         if in_extra:
-            return "ALLOW", "命中额外白名单 (EXTRA_ALLOW)"
+            return "ALLOW", "命中额外白名单"
         if addr.version == 6:
-            return "DROP", "NPM GeoIP 规则仅放行 IPv4，匹配 deny all"
+            return "DROP", "仅放行 IPv4"
         region_desc = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
         matched, matched_shorts, missing_files = check_ip_in_shorts(
             addr,
@@ -1726,14 +1776,12 @@ def run_test_ip_mode():
                 "UNKNOWN",
                 f"无法确定 {region_desc}（本地缺少名单文件: {', '.join(missing_files)}，请先执行 setip apply --npm 同步缓存）",
             )
-        return "DROP", f"未命中 {region_desc}，匹配 deny all"
+        return "DROP", f"未命中 {region_desc}"
 
     ip_display = f"{addr} (由 {mapped_from} 解包)" if mapped_from else str(addr)
     print(f"测试 IP    : {ip_display}")
     print(f"归属地区   : {geo_label}")
-    print(
-        f"内网/本地  : {'是' if in_local else '否'} (LOCAL_ALLOW={'yes' if local_allow else 'no'})"
-    )
+    print(f"内网/本地  : {'是' if in_local else '否'}（{'放行' if local_allow else '不放行'}）")
     print(f"额外白名单 : {'命中' if in_extra else '未命中'}")
 
     print("\n[防火墙端口判定]")
@@ -1743,7 +1791,7 @@ def run_test_ip_mode():
         print(f"  端口 {test_port}{ssh_tag}: {verdict} — {reason}")
     else:
         if not fw_enabled:
-            print("  防火墙已关闭 (ENABLE_FW=no)，所有端口默认 ALLOW")
+            print("  防火墙已关闭，所有端口默认 ALLOW")
         elif not parsed_fw_entries:
             print("  未配置防火墙端口规则，所有端口默认 ALLOW")
         else:
@@ -1756,16 +1804,14 @@ def run_test_ip_mode():
                         else ""
                     )
                     print(f"  端口 {p}{ssh_tag}: {verdict} — {reason}")
-            print("  其余未配置端口: ALLOW — 默认放行 (policy accept)")
+            print("  其余未配置端口: ALLOW — 默认放行")
 
     print("\n[NPM 地区规则判定]")
     if not npm_enabled:
         if parsed_npm_entries:
-            print(
-                f"  NPM 规则未启用 (ENABLE_NPM=no，已配置 {len(parsed_npm_entries)} 个自定义组)"
-            )
+            print(f"  NPM 规则未启用（已配置 {len(parsed_npm_entries)} 个自定义组）")
         else:
-            print("  NPM 规则未启用 (ENABLE_NPM=no)")
+            print("  NPM 规则未启用")
     else:
         for builtin_name, builtin_shorts in (("china", ["china"]), ("cn", ["cn"])):
             verdict, reason = eval_npm_group(builtin_shorts)
@@ -1776,11 +1822,9 @@ def run_test_ip_mode():
         if npm_all_provinces:
             missing_prov_count = total_provs - cached_prov_count
             if in_extra:
-                print(
-                    "  单省规则 (34省): 全部 ALLOW — 命中额外白名单 (EXTRA_ALLOW)"
-                )
+                print("  单省规则 (34省): 全部 ALLOW — 命中额外白名单")
             elif addr.version == 6:
-                print("  单省规则 (34省): 全部 DROP — NPM GeoIP 规则仅放行 IPv4")
+                print("  单省规则 (34省): 全部 DROP — 仅放行 IPv4")
             elif matched_provinces:
                 hits = ", ".join(
                     f"{short}.conf({name})" for name, short in matched_provinces
@@ -1810,13 +1854,7 @@ def run_probe_dns_mode():
     if not host or any(c.isspace() for c in host):
         _probe_err(f"无效的目标主机: {host!r}")
 
-    timeout_raw = os.environ.get("PROBE_TIMEOUT", "3").strip()
-    try:
-        timeout = float(timeout_raw) if timeout_raw else 3.0
-        if timeout <= 0:
-            timeout = 3.0
-    except ValueError:
-        timeout = 3.0
+    timeout = _parse_positive_timeout("PROBE_TIMEOUT", 3.0)
 
     # Direct IP literal check
     try:
@@ -1860,7 +1898,7 @@ def run_probe_dns_mode():
         raw_ips = _getaddrinfo_ipv4_timeout(norm, timeout)
     except TimeoutError:
         _probe_err(f"域名 {host} DNS 解析超时（>{timeout:g}s）")
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         _probe_err(f"域名 {host} DNS 解析失败: {exc}")
 
     if not raw_ips:
@@ -1930,20 +1968,31 @@ def run_doctor_probe_mode():
     mock_dns_map = load_mock_dns_map()
     mock_tcp_map = _load_mock_tcp_probe_map()
 
-    timeout_raw = os.environ.get("SETIP_DOCTOR_TIMEOUT", "2.0").strip()
-    try:
-        timeout = float(timeout_raw) if timeout_raw else 2.0
-        if timeout <= 0:
-            timeout = 2.0
-    except ValueError:
-        timeout = 2.0
+    timeout = _parse_positive_timeout("SETIP_DOCTOR_TIMEOUT", 2.0)
 
     run_dns_cache = {}
     for line in pf_rules_str.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        parsed = _parse_pf_rule_entry(line)
+        try:
+            parsed = _parse_pf_rule_entry(line)
+        except SystemExit as exc:
+            parts = [CTRL_CHARS_RE.sub(" ", p).strip() for p in line.split("|")]
+            raw_lp = (parts[0] if len(parts) > 0 else "") or "-"
+            raw_th = (parts[1] if len(parts) > 1 else "") or "-"
+            raw_tp = (parts[2] if len(parts) > 2 else "") or "-"
+            raw_pr = (parts[3].lower() if len(parts) > 3 else "") or "-"
+            raw_lb = (
+                (parts[4] if len(parts) > 4 else "")
+                or CTRL_CHARS_RE.sub(" ", str(exc)).strip()
+                or "-"
+            )
+            print(
+                f"{raw_lp}\t{raw_pr}\t{raw_th}\t-\t{raw_tp}\t{raw_lb}\t-\tinvalid\t-",
+                flush=True,
+            )
+            continue
         if parsed["state"] == "off":
             continue
 
@@ -2057,7 +2106,9 @@ def run_generate_mode():
     if not pf_only:
         src = Path(os.environ.get("SRC_DIR", ""))
         gen_npm_str = os.environ.get("GEN_NPM", "").strip()
-        gen_npm = Path(gen_npm_str) if gen_npm_str else Path(".")
+        if npm_enabled and not gen_npm_str:
+            raise SystemExit("ENABLE_NPM=yes 时必须提供 GEN_NPM 输出目录")
+        gen_npm = Path(gen_npm_str) if gen_npm_str else None
 
         extra_v4, extra_v6 = parse_extra_allow_v4_v6(
             os.environ.get("EXTRA_ALLOW", "")
@@ -2082,22 +2133,12 @@ def run_generate_mode():
                 nets = load_and_collapse(src, shorts)
                 npm_rules.append((target, nets, shorts))
 
-        # Generate NPM .conf files
+        # Pre-load/validate all GeoIP and Cloudflare nets before writing any .conf file
         if npm_enabled:
-            gen_npm.mkdir(parents=True, exist_ok=True)
-            generated_set = set()
-
-            def record_npm(conf_name: str, nets, desc: str):
-                write_nginx_conf(
-                    gen_npm, conf_name, nets, extra_v4, desc, extra_v6=extra_v6
-                )
-                fname = f"{conf_name}.conf"
-                if fname not in generated_set:
-                    generated_set.add(fname)
-                    npm_generated.append(fname)
-
-            record_npm("china", load_and_collapse(src, ["china"]), "[中国大陆]")
-            record_npm("cn", load_and_collapse(src, ["cn"]), "[中国含港澳台]")
+            npm_tasks = [
+                ("china", load_and_collapse(src, ["china"]), "[中国大陆]"),
+                ("cn", load_and_collapse(src, ["cn"]), "[中国含港澳台]"),
+            ]
             if npm_all_provinces:
                 for code, name, short in PROVINCES:
                     prov_file = src / f"{code}.txt"
@@ -2105,14 +2146,26 @@ def run_generate_mode():
                         raise SystemExit(
                             f"NPM_ALL_PROVINCES=yes 模式下缺少省份名单文件：{prov_file}（{name}/{short}），中止生成以防止误删已有规则"
                         )
-                    record_npm(
-                        short, load_and_collapse(src, [short]), f"[{name}]"
+                    npm_tasks.append(
+                        (short, load_and_collapse(src, [short]), f"[{name}]")
                     )
             for conf_name, nets, shorts in npm_rules:
                 label = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
-                record_npm(conf_name, nets, f"[组合: {label}]")
-            if npm_cf_realip:
-                all_cf_nets = load_and_collapse_cf_ips(src)
+                npm_tasks.append((conf_name, nets, f"[组合: {label}]"))
+
+            all_cf_nets = load_and_collapse_cf_ips(src) if npm_cf_realip else None
+
+            gen_npm.mkdir(parents=True, exist_ok=True)
+            generated_set = set()
+            for conf_name, nets, desc in npm_tasks:
+                write_nginx_conf(
+                    gen_npm, conf_name, nets, extra_v4, desc, extra_v6=extra_v6
+                )
+                fname = f"{conf_name}.conf"
+                if fname not in generated_set:
+                    generated_set.add(fname)
+                    npm_generated.append(fname)
+            if all_cf_nets is not None:
                 write_cloudflare_realip_conf(gen_npm, all_cf_nets)
                 if "cloudflare-realip.conf" not in generated_set:
                     generated_set.add("cloudflare-realip.conf")
@@ -2215,10 +2268,11 @@ def run_generate_mode():
 
     if out_pf_dns_state_str:
         out_pf_dns_path = Path(out_pf_dns_state_str)
-        out_pf_dns_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_pf_dns_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(pf_dns_map, f, ensure_ascii=False, indent=2, sort_keys=True)
-            f.write("\n")
+        _atomic_write_text(
+            out_pf_dns_path,
+            json.dumps(pf_dns_map, ensure_ascii=False, indent=2, sort_keys=True)
+            + "\n",
+        )
 
     # 3. Metadata JSON & optional TSV
     meta = {
@@ -2240,9 +2294,7 @@ def run_generate_mode():
     }
     if out_meta_str:
         out_meta_path = Path(out_meta_str)
-        out_meta_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_meta_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(meta, f, ensure_ascii=False)
+        _atomic_write_text(out_meta_path, json.dumps(meta, ensure_ascii=False))
     if out_meta_tsv_str:
         write_meta_tsv(Path(out_meta_tsv_str), meta)
 
