@@ -505,6 +505,19 @@ FWD_EOF
         exit 0
     fi
     exit 1
+elif [ "${1:-}" = "list" ] && [ "${2:-}" = "chain" ]; then
+    fam="${3:-}"
+    tbl="${4:-}"
+    chn="${5:-}"
+    if [ "${SETIP_MOCK_FIREWALLD:-0}" = "1" ] && [ "$fam" = "inet" ] && [ "$tbl" = "firewalld" ] && [ "$chn" = "filter_FORWARD" ]; then
+        cat <<'FWD_CHN_EOF'
+chain filter_FORWARD {
+    type filter hook forward priority filter + 10; policy drop;
+}
+FWD_CHN_EOF
+        exit 0
+    fi
+    exit 1
 elif [ "${1:-}" = "delete" ] && [ "${2:-}" = "table" ]; then
     fam="${3:-}"
     tbl="${4:-}"
@@ -727,6 +740,7 @@ MOCK_STATE="${MOCK_STATE}"
 EOF
 cat >> "${MOCK_BIN}/docker" <<'EOF'
 if [ "${1:-}" = "ps" ]; then
+    [ "${SETIP_MOCK_NO_DOCKER:-0}" = "1" ] && exit 0
     if [ "${SETIP_MOCK_DOCKER_BROKEN_MOUNT:-0}" = "1" ]; then
         printf 'npm-stale|jc21/nginx-proxy-manager:latest|Up 1 hour\n'
         exit 0
@@ -797,6 +811,7 @@ MOCK_STATE="${MOCK_STATE}"
 EOF
 cat >> "${MOCK_BIN}/podman" <<'EOF'
 if [ "${1:-}" = "ps" ]; then
+    [ "${SETIP_MOCK_PODMAN:-0}" = "1" ] || exit 0
     printf 'npm-pod|jc21/nginx-proxy-manager:latest|Up 2 days\n'
     exit 0
 elif [ "${1:-}" = "inspect" ]; then
@@ -834,6 +849,7 @@ EOF
 cat >> "${MOCK_BIN}/systemctl" <<'EOF'
 printf '%s\n' "$*" >> "${MOCK_STATE}/systemctl.log"
 enabled_file="${MOCK_STATE}/enabled_units.txt"
+while [ "$#" -gt 0 ] && [[ "$1" == -* ]]; do shift; done
 case "${1:-}" in
     enable)
         shift
@@ -856,9 +872,12 @@ case "${1:-}" in
         done
         exit 0
         ;;
-    is-active)
-        unit="${!#}"
-        if [ -f "$enabled_file" ] && grep -qxF -- "$unit" "$enabled_file"; then
+    is-active|is-enabled)
+        unit=""
+        for _u in "$@"; do
+            [[ "$_u" == -* ]] || unit="$_u"
+        done
+        if [ -n "$unit" ] && [ -f "$enabled_file" ] && grep -qxF -- "$unit" "$enabled_file"; then
             exit 0
         fi
         exit 1
@@ -910,6 +929,7 @@ for _mb in "${MOCK_BIN}"/*; do
     fi
 done
 
+ORIG_SYS_PATH="$PATH"
 export PATH="${MOCK_BIN}:${PATH}"
 export SETIP_DIR="$MOCK_SETIP_DIR"
 export SETIP_BIN_PATH="$MOCK_SETIP_BIN"
@@ -2249,21 +2269,21 @@ rm -f "${MOCK_STATE}/iptables_backend.log"
 SETIP_MOCK_LOG_IPT_BACKEND=1 "$SETIP_SH" apply --pf </dev/null >/dev/null
 assert_contains "$(< "${MOCK_STATE}/iptables_backend.log")" "iptables" "iptables 后端兼容调用正常记录"
 
-pod_det_out="$(PATH="${MOCK_BIN_PODMAN}:${PATH}" "$SETIP_SH" detect-npm 2>&1)"
+pod_det_out="$(PATH="${MOCK_BIN_PODMAN}:${ORIG_SYS_PATH}" SETIP_MOCK_NO_DOCKER=1 SETIP_MOCK_PODMAN=1 "$SETIP_SH" detect-npm 2>&1)"
 assert_contains "$pod_det_out" "podman" "无 docker 仅有 podman 时 detect-npm 识别 podman"
 assert_contains "$pod_det_out" "npm-pod" "podman detect-npm 识别容器 npm-pod"
 write_conf "yes" "no" "no" "" '    "gx|55822"' ""
 sed -i 's/^NPM_RUNTIME=.*/NPM_RUNTIME="podman"/' "${MOCK_SETIP_DIR}/geoip.conf"
 sed -i 's/^NPM_CONTAINER=.*/NPM_CONTAINER="npm-pod"/' "${MOCK_SETIP_DIR}/geoip.conf"
-rm -f "${MOCK_STATE}/podman_nginx_reloaded"
-PATH="${MOCK_BIN_PODMAN}:${PATH}" "$SETIP_SH" apply --npm </dev/null >/dev/null
+rm -f "${MOCK_STATE}/podman_nginx_reloaded" "${MOCK_NPM_DATA}/geoip/gx.conf"
+PATH="${MOCK_BIN_PODMAN}:${ORIG_SYS_PATH}" SETIP_MOCK_PODMAN=1 "$SETIP_SH" apply --npm </dev/null >/dev/null
 assert_file_exists "${MOCK_STATE}/podman_nginx_reloaded" "podman 运行时成功触发 podman exec nginx -s reload"
 
 rm -f "${MOCK_SYSTEMD_DIR}/setip-update.service" "${MOCK_SYSTEMD_DIR}/setip-update.timer" \
     "${MOCK_SYSTEMD_DIR}/setip-pf-refresh.service" "${MOCK_SYSTEMD_DIR}/setip-pf-refresh.timer" \
     "${MOCK_STATE}/enabled_units.txt"
 write_conf "no" "yes" "yes" "" '    "gx|55822"' '    "8096|emby.example.com|8096|tcp|emby"'
-PATH="${MOCK_BIN_NOCRON}:${PATH}" SETIP_MOCK_SYSTEMD_TIMERS=1 SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null >/dev/null
+PATH="${MOCK_BIN_NOCRON}:${ORIG_SYS_PATH}" SETIP_MOCK_SYSTEMD_TIMERS=1 SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null >/dev/null
 assert_file_exists "${MOCK_SYSTEMD_DIR}/setip-update.timer" "缺少 crontab 时自动生成 setip-update.timer"
 assert_file_exists "${MOCK_SYSTEMD_DIR}/setip-pf-refresh.timer" "缺少 crontab 时自动生成 setip-pf-refresh.timer"
 assert_contains "$(< "${MOCK_STATE}/enabled_units.txt")" "setip-update.timer" "systemd timer 回退已启用 setip-update.timer"
