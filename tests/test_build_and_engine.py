@@ -441,8 +441,8 @@ class TestEngineV140(unittest.TestCase):
 
             # Offset range emits dport map
             self.assertIn("dport map", pf_txt)
-            self.assertIn("51000 : 52000", pf_txt)
-            self.assertIn("51002 : 52002", pf_txt)
+            self.assertIn("51000 : 198.51.100.20 . 52000", pf_txt)
+            self.assertIn("51002 : 198.51.100.20 . 52002", pf_txt)
             self.assertIn(
                 "ct mark & 0xffff0000 == 0x5e710000 ip daddr 198.51.100.20 tcp dport 52000-52002 counter masquerade",
                 pf_txt,
