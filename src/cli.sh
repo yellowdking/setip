@@ -1599,16 +1599,26 @@ PY
             fi
             ;;
         add)
-            if [ "${#pos[@]}" -lt 2 ]; then
-                log_err "用法: setip npm add <组名> <地区> [--apply]"
+            if [ "${#pos[@]}" -lt 1 ] || [ "${#pos[@]}" -gt 2 ]; then
+                log_err "用法: setip npm add <地区> [组名] [--apply]"
                 return 1
             fi
-            local gname="${pos[0]}" raw_regions="${pos[1]}" parsed_regions=""
+            local raw_regions="${pos[0]}" gname="${pos[1]:-}" parsed_regions=""
+            if [ "${#pos[@]}" -eq 2 ] && ! parse_regions_input "${pos[0]}" >/dev/null 2>&1 && parse_regions_input "${pos[1]}" >/dev/null 2>&1; then
+                gname="${pos[0]}"
+                raw_regions="${pos[1]}"
+            fi
+            parsed_regions="$(parse_regions_input "$raw_regions")" || return 1
+            if [ -z "$gname" ]; then
+                gname="$(suggest_group_name "$parsed_regions")"
+                if ! is_valid_npm_group_name "$gname"; then
+                    gname="custom_${gname}"
+                fi
+            fi
             if ! is_valid_npm_group_name "$gname"; then
                 log_err "无效的 NPM 组名: ${gname}"
                 return 1
             fi
-            parsed_regions="$(parse_regions_input "$raw_regions")" || return 1
 
             require_root || return 1
             _acquire_setip_lock || return 1
@@ -2568,7 +2578,8 @@ setip v${SETIP_VERSION}
   setip pf-refresh                             刷新域名转发 DNS 解析
   setip fw <add|del|toggle|list> ...           非交互管理端口限制规则 [--replace|--apply|--force|--json]
   setip pf <add|del|toggle|list> ...           非交互管理端口转发规则 [--proto|--label|--geoip|--no-probe|--apply|--json]
-  setip npm <add|del|toggle|list|cf-realip>    非交互管理 NPM 自定义组与 Cloudflare 真实 IP
+  setip npm <add <地区> [组名]|del|toggle|list|cf-realip>
+                                               非交互管理 NPM 自定义组与 Cloudflare 真实 IP
   setip pause [fw|pf|all] [--minutes N]        应急暂停规则
   setip resume [fw|pf|all]                     恢复已暂停规则
   setip doctor [--json]                        全链路健康体检
