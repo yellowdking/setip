@@ -40,6 +40,9 @@ jobs:
             echo "Tag ${GITHUB_REF_NAME} does not match SETIP_VERSION (${EXPECTED_TAG})" >&2
             exit 1
           fi
+          if [ -f setip.sh.sha256 ]; then
+            sha256sum -c setip.sh.sha256
+          fi
 
       - name: Build single-file setip.sh & verify check mode
         run: |
@@ -54,7 +57,7 @@ jobs:
           bad_crlf = []
           bad_bom = []
           for p in Path('.').rglob('*'):
-              if p.is_file() and p.suffix in {'.sh', '.py', '.yml', '.yaml', '.md'} and '.git' not in p.parts:
+              if p.is_file() and p.suffix in {'.sh', '.py', '.yml', '.yaml', '.md', '.sha256'} and '.git' not in p.parts:
                   raw = p.read_bytes()
                   if b'\r' in raw:
                       bad_crlf.append(str(p))
@@ -65,13 +68,22 @@ jobs:
           print("All text files use pure LF line endings without UTF-8 BOM.")
           PY
 
-      - name: Ensure shellcheck is installed
+      - name: Install test dependencies (shellcheck, nftables, nginx-light)
         run: |
-          if ! command -v shellcheck >/dev/null 2>&1; then
+          need_update=0
+          for pkg in shellcheck nftables nginx-light; do
+            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+              need_update=1
+              break
+            fi
+          done
+          if [ "$need_update" -eq 1 ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq shellcheck
+            sudo apt-get install -y -qq shellcheck nftables nginx-light
           fi
           shellcheck --version
+          nft --version
+          nginx -v
 
       - name: Syntax check, ShellCheck & Python compile
         run: |
@@ -79,8 +91,11 @@ jobs:
           shellcheck -S warning setip.sh tests/test_setip.sh
           python3 -m py_compile scripts/build.py src/engine.py
 
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
       - name: Run automated test suite
-        run: bash tests/test_setip.sh
+        run: SETIP_REAL_NFT_CHECK=1 SETIP_REAL_NGINX_CHECK=1 bash tests/test_setip.sh
 
   release:
     name: Build Sync & Auto Release
@@ -95,7 +110,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Build setip.sh, sync to main if needed, and ensure GitHub Release
+      - name: Build setip.sh, generate sha256, sync to main, and ensure GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -107,7 +122,8 @@ jobs:
               echo "Tag ${GITHUB_REF_NAME} does not match SETIP_VERSION (${TAG})" >&2
               exit 1
             fi
-            gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" setip.sh \
+            printf '%s  setip.sh\n' "$(sha256sum setip.sh | awk '{print $1}')" > setip.sh.sha256
+            gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" setip.sh setip.sh.sha256 \
               --title "${TAG}" \
               --generate-notes
             exit 0
@@ -115,6 +131,7 @@ jobs:
 
           python3 scripts/build.py
           python3 scripts/build.py --check
+          printf '%s  setip.sh\n' "$(sha256sum setip.sh | awk '{print $1}')" > setip.sh.sha256
           VERSION="$(grep -m1 '^SETIP_VERSION="' setip.sh | cut -d'"' -f2)"
           if [ -z "$VERSION" ]; then
             echo "Failed to extract SETIP_VERSION from setip.sh" >&2
@@ -126,18 +143,20 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if [ -n "$(git status --porcelain setip.sh)" ]; then
+          if [ -n "$(git status --porcelain setip.sh setip.sh.sha256)" ]; then
             git checkout -- setip.sh
+            git checkout -- setip.sh.sha256 2>/dev/null || rm -f setip.sh.sha256
             git pull --rebase origin main
             python3 scripts/build.py
             python3 scripts/build.py --check
-            if [ -n "$(git status --porcelain setip.sh)" ]; then
-              git add setip.sh
+            printf '%s  setip.sh\n' "$(sha256sum setip.sh | awk '{print $1}')" > setip.sh.sha256
+            if [ -n "$(git status --porcelain setip.sh setip.sh.sha256)" ]; then
+              git add setip.sh setip.sh.sha256
               git commit -m "chore: build setip.sh v${VERSION} [skip ci]"
               git push origin HEAD:main
             fi
           else
-            echo "setip.sh is already up-to-date with HEAD."
+            echo "setip.sh and setip.sh.sha256 are already up-to-date with HEAD."
           fi
 
           if [ -z "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
@@ -147,6 +166,6 @@ jobs:
             echo "Tag ${TAG} already exists on origin."
           fi
 
-          gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" setip.sh \
+          gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" setip.sh setip.sh.sha256 \
             --title "${TAG}" \
             --generate-notes
