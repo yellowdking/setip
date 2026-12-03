@@ -170,17 +170,23 @@ _truncate_log_file() {
 }
 
 clear_firewall_table() {
+    local rc=0
     if _nft_table_exists inet "$NFT_TABLE"; then
-        _run_no_lock_fd nft delete table inet "$NFT_TABLE" || {
+        if _run_no_lock_fd nft delete table inet "$NFT_TABLE"; then
+            log_ok "已清空 nftables 表: table inet ${NFT_TABLE}"
+        else
             log_err "清空 nftables 表失败: table inet ${NFT_TABLE}"
-            return 1
-        }
-        log_ok "已清空 nftables 表: table inet ${NFT_TABLE}"
+            rc=1
+        fi
     fi
     if [ -f "$RULES_NFT" ]; then
-        rm -f -- "$RULES_NFT" || return 1
-        log_info "已移除离线规则文件: ${RULES_NFT}"
+        if rm -f -- "$RULES_NFT"; then
+            log_info "已移除离线规则文件: ${RULES_NFT}"
+        else
+            rc=1
+        fi
     fi
+    return "$rc"
 }
 
 sync_forward_sysctl() {
@@ -285,14 +291,22 @@ _sync_firewalld_pf_compat() {
                     log_warn "检测到 firewalld filter_FORWARD 为 policy drop，且自动添加 direct 规则失败，请手动放行 connmark ${mark_spec}"
                 fi
             fi
+            if ! _run_no_lock_fd firewall-cmd --permanent --direct --query-rule ipv4 filter FORWARD 0 -m connmark --mark "$mark_spec" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1; then
+                _run_no_lock_fd firewall-cmd --permanent --direct --add-rule ipv4 filter FORWARD 0 -m connmark --mark "$mark_spec" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1 || true
+            fi
         else
             log_warn "检测到 firewalld filter_FORWARD 为 policy drop，请确认已放行端口转发流量"
         fi
     else
-        if command -v firewall-cmd >/dev/null 2>&1 && _run_no_lock_fd firewall-cmd --state >/dev/null 2>&1; then
-            if _run_no_lock_fd firewall-cmd --direct --query-rule ipv4 filter FORWARD 0 -m connmark --mark "$mark_spec" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1; then
-                _run_no_lock_fd firewall-cmd --direct --remove-rule ipv4 filter FORWARD 0 -m connmark --mark "$mark_spec" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1 || true
-                log_info "已移除 firewalld direct 端口转发放行规则"
+        if command -v firewall-cmd >/dev/null 2>&1; then
+            if _run_no_lock_fd firewall-cmd --state >/dev/null 2>&1; then
+                if _run_no_lock_fd firewall-cmd --direct --query-rule ipv4 filter FORWARD 0 -m connmark --mark "$mark_spec" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1; then
+                    _run_no_lock_fd firewall-cmd --direct --remove-rule ipv4 filter FORWARD 0 -m connmark --mark "$mark_spec" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1 || true
+                    log_info "已移除 firewalld direct 端口转发放行规则"
+                fi
+            fi
+            if _run_no_lock_fd firewall-cmd --permanent --direct --query-rule ipv4 filter FORWARD 0 -m connmark --mark "$mark_spec" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1; then
+                _run_no_lock_fd firewall-cmd --permanent --direct --remove-rule ipv4 filter FORWARD 0 -m connmark --mark "$mark_spec" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1 || true
             fi
         fi
     fi
@@ -337,7 +351,10 @@ sync_pf_forward_compat() {
                 fwd_rc=0
                 fwd_rules="$(_ipt_bin "$ipt_bin" -S FORWARD 2>/dev/null)" || fwd_rc=$?
                 if [ "$fwd_rc" -ne 0 ]; then
-                    if [ "$ipt_bin" = "iptables" ] && [ "$du_rc" -ge 2 ]; then
+                    if [ "$du_rc" -eq 3 ] || [ "$fwd_rc" -eq 3 ]; then
+                        continue
+                    fi
+                    if [ "$ipt_bin" = "iptables" ] && { [ "$du_rc" -ge 2 ] || [ "$fwd_rc" -ge 2 ]; }; then
                         log_err "检查 ${ipt_bin} DOCKER-USER/FORWARD 链失败（退出码 ${du_rc}/${fwd_rc}，可能存在 xtables 锁争用或权限异常）"
                         return 1
                     fi
@@ -416,22 +433,28 @@ _apply_pf_nft_payload() {
 }
 
 clear_forward_table() {
+    local rc=0
     if _nft_table_exists ip "$PF_NFT_TABLE"; then
-        _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE" || {
+        if _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE"; then
+            log_ok "已清空 nftables 端口转发表: table ip ${PF_NFT_TABLE}"
+        else
             log_err "清空 nftables 端口转发表失败: table ip ${PF_NFT_TABLE}"
-            return 1
-        }
-        log_ok "已清空 nftables 端口转发表: table ip ${PF_NFT_TABLE}"
+            rc=1
+        fi
     fi
     if [ -f "$PF_NFT" ]; then
-        rm -f -- "$PF_NFT" || return 1
-        log_info "已移除离线端口转发规则文件: ${PF_NFT}"
+        if rm -f -- "$PF_NFT"; then
+            log_info "已移除离线端口转发规则文件: ${PF_NFT}"
+        else
+            rc=1
+        fi
     fi
     if [ -f "$PF_DNS_STATE" ]; then
-        rm -f -- "$PF_DNS_STATE" || return 1
+        rm -f -- "$PF_DNS_STATE" || rc=1
     fi
     sync_pf_forward_compat 0 || true
     sync_forward_sysctl 0 || true
+    return "$rc"
 }
 
 # ==================== 应急暂停与恢复 ====================
@@ -447,6 +470,64 @@ _write_pause_file() {
         return 1
     fi
     return 0
+}
+
+_cancel_pause_resume_timers() {
+    local target="${1:-all}"
+    local -a sfx_list=()
+    case "$target" in
+        all) sfx_list=(fw pf all) ;;
+        fw|pf) sfx_list=("$target" all) ;;
+        *) sfx_list=(fw pf all) ;;
+    esac
+    local self_cgroup=""
+    if [ -r /proc/self/cgroup ]; then
+        self_cgroup="$(< /proc/self/cgroup)"
+    fi
+    local u_sfx="" pid_file="" rpid=""
+    for u_sfx in "${sfx_list[@]}"; do
+        if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+            _run_no_lock_fd systemctl --no-ask-password stop "setip-resume-${u_sfx}.timer" >/dev/null 2>&1 || true
+            if [[ "$self_cgroup" != *"setip-resume-${u_sfx}.service"* ]]; then
+                _run_no_lock_fd systemctl --no-ask-password stop "setip-resume-${u_sfx}.service" >/dev/null 2>&1 || true
+                _run_no_lock_fd systemctl --no-ask-password reset-failed "setip-resume-${u_sfx}.timer" "setip-resume-${u_sfx}.service" >/dev/null 2>&1 || true
+            else
+                _run_no_lock_fd systemctl --no-ask-password reset-failed "setip-resume-${u_sfx}.timer" >/dev/null 2>&1 || true
+            fi
+        fi
+        pid_file="${SETIP_DIR}/.pause_resume_${u_sfx}.pid"
+        if [ -f "$pid_file" ]; then
+            rpid=""
+            IFS= read -r rpid < "$pid_file" || true
+            _trim_var rpid
+            if [[ "$rpid" =~ ^[0-9]+$ ]] && [ "$rpid" -ne "$$" ]; then
+                kill "$rpid" 2>/dev/null || true
+            fi
+            rm -f -- "$pid_file" 2>/dev/null || true
+        fi
+    done
+    return 0
+}
+
+_is_pause_file_expired() {
+    local mod="$1"
+    local pfile="" until=""
+    pfile="$(_pause_file_for_module "$mod")" || return 1
+    [ -f "$pfile" ] || return 1
+    if ! until="$(_read_pause_until "$pfile")"; then
+        return 0
+    fi
+    if [ "$until" = "-1" ]; then
+        return 1
+    fi
+    local now_ts=0
+    if ! printf -v now_ts '%(%s)T' -1 2>/dev/null || ! [[ "$now_ts" =~ ^[1-9][0-9]*$ ]]; then
+        now_ts="$(date +%s 2>/dev/null || printf '0')"
+    fi
+    if [[ "$now_ts" =~ ^[1-9][0-9]*$ ]] && [ "$now_ts" -ge "$until" ]; then
+        return 0
+    fi
+    return 1
 }
 
 _pause_modules_locked() {
@@ -474,22 +555,30 @@ _pause_modules_locked() {
         fi
     fi
 
+    _cancel_pause_resume_timers "$target"
+
     if [ "$minutes" -gt 0 ]; then
+        local scheduled_systemd=0
         if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemd-run >/dev/null 2>&1 \
             && { [ -d /run/systemd/system ] || [ "${SETIP_MOCK_SYSTEMD_TIMERS:-0}" = "1" ]; }; then
             if command -v systemctl >/dev/null 2>&1; then
-                _run_no_lock_fd systemctl --no-ask-password stop "setip-resume-${target}.timer" "setip-resume-${target}.service" >/dev/null 2>&1 || true
+                _run_no_lock_fd systemctl --no-ask-password reset-failed "setip-resume-${target}.timer" "setip-resume-${target}.service" >/dev/null 2>&1 || true
             fi
-            _run_no_lock_fd systemd-run --no-ask-password --unit="setip-resume-${target}" --on-active="${minutes}m" "$SETIP_BIN_PATH" resume "$target" >/dev/null 2>&1 || true
-        elif [ "${SETIP_NO_ROOT_CHECK:-0}" != "1" ] && [ -x "$SETIP_BIN_PATH" ]; then
+            if _run_no_lock_fd systemd-run --no-ask-password --unit="setip-resume-${target}" --on-active="${minutes}m" "$SETIP_BIN_PATH" resume "$target" --if-expired >/dev/null 2>&1; then
+                scheduled_systemd=1
+            fi
+        fi
+        if [ "$scheduled_systemd" -eq 0 ] && [ "${SETIP_NO_ROOT_CHECK:-0}" != "1" ] && [ -x "$SETIP_BIN_PATH" ]; then
             local delay_sec=$((minutes * 60))
+            local pid_file="${SETIP_DIR}/.pause_resume_${target}.pid"
             (
                 [ -n "${_SETIP_LOCK_FD:-}" ] && exec {_SETIP_LOCK_FD}>&- 2>/dev/null || true
                 if command -v setsid >/dev/null 2>&1; then
-                    setsid bash -c 'sleep "$1" && "$2" resume "$3"' _ "$delay_sec" "$SETIP_BIN_PATH" "$target" </dev/null >/dev/null 2>&1 &
+                    setsid bash -c 'spid=""; trap '\''[ -n "${spid:-}" ] && kill "$spid" 2>/dev/null || true; exit 0'\'' HUP INT TERM; sleep "$1" & spid=$!; wait "$spid" || exit 0; exec "$2" resume "$3" --if-expired' _ "$delay_sec" "$SETIP_BIN_PATH" "$target" </dev/null >/dev/null 2>&1 &
                 else
-                    nohup bash -c 'sleep "$1" && "$2" resume "$3"' _ "$delay_sec" "$SETIP_BIN_PATH" "$target" </dev/null >/dev/null 2>&1 &
+                    nohup bash -c 'spid=""; trap '\''[ -n "${spid:-}" ] && kill "$spid" 2>/dev/null || true; exit 0'\'' HUP INT TERM; sleep "$1" & spid=$!; wait "$spid" || exit 0; exec "$2" resume "$3" --if-expired' _ "$delay_sec" "$SETIP_BIN_PATH" "$target" </dev/null >/dev/null 2>&1 &
                 fi
+                printf '%s\n' "$!" > "$pid_file" 2>/dev/null || true
             )
         fi
     fi
@@ -518,10 +607,11 @@ pause_modules() {
             return 1
             ;;
     esac
-    if ! [[ "$minutes" =~ ^[0-9]+$ ]]; then
-        log_err "无效的暂停分钟数: '${minutes}'（须为非负整数）"
+    if ! [[ "$minutes" =~ ^[0-9]{1,6}$ ]]; then
+        log_err "无效的暂停分钟数: '${minutes}'（须为 0-999999 的整数）"
         return 1
     fi
+    minutes="$((10#$minutes))"
     local until_val="-1"
     if [ "$minutes" -gt 0 ]; then
         local now_ts=""
@@ -537,51 +627,82 @@ pause_modules() {
 
 _resume_modules_locked() {
     local target="${1:-all}"
+    local if_expired="${2:-0}"
     load_config || return 1
 
-    if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
-        local u_sfx=""
-        for u_sfx in fw pf all; do
-            if [ "$target" = "all" ] || [ "$target" = "$u_sfx" ]; then
-                _run_no_lock_fd systemctl --no-ask-password stop "setip-resume-${u_sfx}.timer" "setip-resume-${u_sfx}.service" >/dev/null 2>&1 || true
+    local do_fw=0 do_pf=0
+    if [ "$target" = "fw" ] || [ "$target" = "all" ]; then
+        if [ "$if_expired" -eq 1 ]; then
+            if _is_pause_file_expired fw; then
+                do_fw=1
             fi
-        done
+        else
+            do_fw=1
+        fi
+    fi
+    if [ "$target" = "pf" ] || [ "$target" = "all" ]; then
+        if [ "$if_expired" -eq 1 ]; then
+            if _is_pause_file_expired pf; then
+                do_pf=1
+            fi
+        else
+            do_pf=1
+        fi
     fi
 
-    if [ "$target" = "fw" ] || [ "$target" = "all" ]; then
-        rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
+    if [ "$if_expired" -eq 1 ] && [ "$do_fw" -eq 0 ] && [ "$do_pf" -eq 0 ]; then
+        return 0
+    fi
+
+    if [ "$if_expired" -eq 1 ]; then
+        [ "$do_fw" -eq 1 ] && _cancel_pause_resume_timers fw
+        [ "$do_pf" -eq 1 ] && _cancel_pause_resume_timers pf
+    else
+        _cancel_pause_resume_timers "$target"
+    fi
+
+    local pause_fw_file="${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}"
+    local pause_pf_file="${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}"
+
+    if [ "$do_fw" -eq 1 ]; then
         if [ "$ENABLE_FW" = "yes" ] && _fw_rules_need_generation; then
             if _is_fw_blocked_by_unconfirmed; then
+                rm -f -- "$pause_fw_file" 2>/dev/null || true
                 log_warn "防火墙存在未确认回滚标记，已取消暂停但未自动加载，请先确认或按 r 还原"
             elif [ -s "$RULES_NFT" ]; then
                 _run_no_lock_fd nft -f "$RULES_NFT" || {
                     log_err "恢复防火墙规则失败: ${RULES_NFT}"
                     return 1
                 }
+                rm -f -- "$pause_fw_file" 2>/dev/null || true
                 log_ok "已恢复防火墙规则（表: table inet ${NFT_TABLE}）"
             else
-                _apply_fw_only_locked prefer_cache || return 1
+                _SETIP_RESUMING_PAUSE=1 _apply_fw_only_locked prefer_cache || return 1
+                rm -f -- "$pause_fw_file" 2>/dev/null || true
             fi
         else
+            rm -f -- "$pause_fw_file" 2>/dev/null || true
             log_ok "已取消防火墙暂停"
         fi
     fi
 
-    if [ "$target" = "pf" ] || [ "$target" = "all" ]; then
-        rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
+    if [ "$do_pf" -eq 1 ]; then
         if [ "$ENABLE_PF" = "yes" ] && _has_pf_rules; then
             if [ -s "$PF_NFT" ]; then
                 _run_no_lock_fd nft -f "$PF_NFT" || {
                     log_err "恢复端口转发规则失败: ${PF_NFT}"
                     return 1
                 }
+                rm -f -- "$pause_pf_file" 2>/dev/null || true
                 sync_forward_sysctl 1 || return 1
                 sync_pf_forward_compat 1 || return 1
                 log_ok "已恢复端口转发规则（表: table ip ${PF_NFT_TABLE}）"
             else
-                _apply_pf_only_locked || return 1
+                _SETIP_RESUMING_PAUSE=1 _apply_pf_only_locked || return 1
+                rm -f -- "$pause_pf_file" 2>/dev/null || true
             fi
         else
+            rm -f -- "$pause_pf_file" 2>/dev/null || true
             log_ok "已取消端口转发暂停"
         fi
     fi
@@ -592,6 +713,8 @@ _resume_modules_locked() {
 
 resume_modules() {
     local target="${1:-all}"
+    local mode="${2:-}"
+    local if_expired=0
     case "$target" in
         fw|pf|all) ;;
         *)
@@ -599,7 +722,27 @@ resume_modules() {
             return 1
             ;;
     esac
-    _run_locked_op 0 0 _resume_modules_locked "$target"
+    case "$mode" in
+        "") ;;
+        --if-expired) if_expired=1 ;;
+        *)
+            log_err "无效的恢复选项: '${mode}'"
+            return 1
+            ;;
+    esac
+    _run_locked_op 0 0 _resume_modules_locked "$target" "$if_expired"
+}
+
+_has_docker_systemd_unit() {
+    local sys_dir="${1:-${SETIP_SYSTEMD_DIR:-/etc/systemd/system}}"
+    local d=""
+    for d in "$sys_dir" /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+        [ -n "$d" ] || continue
+        if [ -f "${d}/docker.service" ] || [ -L "${d}/docker.service" ]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 sync_systemd() {
@@ -607,16 +750,25 @@ sync_systemd() {
         return 0
     fi
     local unit_path="${SETIP_SYSTEMD_DIR}/${SYSTEMD_UNIT}"
+    local docker_dropin_dir="${SETIP_SYSTEMD_DIR}/docker.service.d"
+    local docker_dropin="${docker_dropin_dir}/setip-forward.conf"
     if [ ! -f "$RULES_NFT" ] && [ ! -f "$PF_NFT" ]; then
+        local need_reload=0
         if [ -f "$unit_path" ]; then
             if command -v systemctl >/dev/null 2>&1; then
                 _run_no_lock_fd systemctl --no-ask-password disable --now "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
             fi
             rm -f -- "$unit_path" || return 1
-            if command -v systemctl >/dev/null 2>&1; then
-                _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
-            fi
+            need_reload=1
             log_info "已清理闲置的 systemd 服务: ${SYSTEMD_UNIT}"
+        fi
+        if [ -f "$docker_dropin" ]; then
+            rm -f -- "$docker_dropin" || return 1
+            rmdir "$docker_dropin_dir" 2>/dev/null || true
+            need_reload=1
+        fi
+        if [ "$need_reload" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
+            _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
         fi
         return 0
     fi
@@ -645,7 +797,7 @@ sync_systemd() {
 [Unit]
 Description=Load setip GeoIP & Port Forwarding nftables rules (offline)
 Wants=network-pre.target
-After=network-pre.target nftables.service
+After=network-pre.target nftables.service ufw.service netfilter-persistent.service firewalld.service
 Before=network-online.target
 ConditionPathExists=|${esc_rules}
 ConditionPathExists=|${esc_pf}
@@ -653,12 +805,33 @@ ConditionPathExists=|${esc_pf}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'rc=0; if [ ! -f "${esc_pause_fw}" ] && [ -f "${esc_rules}" ]; then "${esc_nft}" -f "${esc_rules}" || rc=1; fi; if [ ! -f "${esc_pause_pf}" ] && [ -f "${esc_pf}" ]; then if "${esc_nft}" -f "${esc_pf}"; then sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || printf "1\n" > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true; for ipt in iptables iptables-nft iptables-legacy; do command -v "\$\$ipt" >/dev/null 2>&1 || continue; iw=""; "\$\$ipt" -w 5 -S FORWARD >/dev/null 2>&1 && iw="-w 5"; if "\$\$ipt" \$\$iw -nL DOCKER-USER >/dev/null 2>&1; then "\$\$ipt" \$\$iw -C DOCKER-USER -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || "\$\$ipt" \$\$iw -I DOCKER-USER 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT || rc=1; elif "\$\$ipt" \$\$iw -S FORWARD 2>/dev/null | grep -qE -- "(-P FORWARD (DROP|REJECT)|ufw-before-forward|ufw-reject-forward)"; then "\$\$ipt" \$\$iw -C FORWARD -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || "\$\$ipt" \$\$iw -I FORWARD 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT || rc=1; fi; done; else rc=1; fi; fi; exit \$\$rc'
+ExecStart=/bin/sh -c 'rc=0; now_ts=\$\$(date +%%s 2>/dev/null || printf "0"); for pf in "${esc_pause_fw}" "${esc_pause_pf}"; do if [ -f "\$\$pf" ]; then u=\$\$(sed -n "s/^until=//p" "\$\$pf" 2>/dev/null | head -n 1 | tr -d " \t\r\n"); case "\$\$u" in -1) ;; ""|*[!0-9]*) rm -f -- "\$\$pf" 2>/dev/null || true ;; *) case "\$\$now_ts" in ""|0|*[!0-9]*) ;; *) [ "\$\$now_ts" -ge "\$\$u" ] && rm -f -- "\$\$pf" 2>/dev/null || true ;; esac ;; esac; fi; done; if [ ! -f "${esc_pause_fw}" ] && [ -f "${esc_rules}" ]; then "${esc_nft}" -f "${esc_rules}" || rc=1; fi; if [ ! -f "${esc_pause_pf}" ] && [ -f "${esc_pf}" ]; then if "${esc_nft}" -f "${esc_pf}"; then sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || printf "1\n" > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true; for ipt in iptables iptables-nft iptables-legacy; do command -v "\$\$ipt" >/dev/null 2>&1 || continue; iw=""; "\$\$ipt" -w 5 -S FORWARD >/dev/null 2>&1 && iw="-w 5"; if "\$\$ipt" \$\$iw -nL DOCKER-USER >/dev/null 2>&1; then "\$\$ipt" \$\$iw -C DOCKER-USER -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || "\$\$ipt" \$\$iw -I DOCKER-USER 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT || rc=1; elif "\$\$ipt" \$\$iw -S FORWARD 2>/dev/null | grep -qE -- "(-P FORWARD (DROP|REJECT)|ufw-before-forward|ufw-reject-forward)"; then "\$\$ipt" \$\$iw -C FORWARD -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || "\$\$ipt" \$\$iw -I FORWARD 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT || rc=1; fi; done; if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then if "${esc_nft}" list chain inet firewalld filter_FORWARD 2>/dev/null | grep -q "policy drop"; then firewall-cmd --direct --query-rule ipv4 filter FORWARD 0 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1 || firewall-cmd --direct --add-rule ipv4 filter FORWARD 0 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1 || true; fi; fi; else rc=1; fi; fi; exit \$\$rc'
 
 [Install]
 WantedBy=multi-user.target
 EOF
     chmod 0644 "$unit_path" || true
+
+    local has_docker_unit=0
+    if [ -f "${SETIP_SYSTEMD_DIR}/docker.service" ] || [ -L "${SETIP_SYSTEMD_DIR}/docker.service" ]; then
+        has_docker_unit=1
+    elif [ -d /run/systemd/system ] || [ "${SETIP_MOCK_SYSTEMD_TIMERS:-0}" = "1" ]; then
+        if _has_docker_systemd_unit "$SETIP_SYSTEMD_DIR"; then
+            has_docker_unit=1
+        fi
+    fi
+
+    if [ -f "$PF_NFT" ] && [ "$has_docker_unit" -eq 1 ]; then
+        mkdir -p "$docker_dropin_dir" || return 1
+        cat > "$docker_dropin" <<EOF || return 1
+[Service]
+ExecStartPost=-/bin/sh -c 'if [ -f "${esc_pf}" ]; then if [ -f "${esc_pause_pf}" ]; then now_ts=\$\$(date +%%s 2>/dev/null || printf "0"); u=\$\$(sed -n "s/^until=//p" "${esc_pause_pf}" 2>/dev/null | head -n 1 | tr -d " \t\r\n"); case "\$\$u" in -1) exit 0 ;; ""|*[!0-9]*) ;; *) case "\$\$now_ts" in ""|0|*[!0-9]*) exit 0 ;; *) [ "\$\$now_ts" -ge "\$\$u" ] || exit 0 ;; esac ;; esac; fi; for ipt in iptables iptables-nft iptables-legacy; do command -v "\$\$ipt" >/dev/null 2>&1 || continue; iw=""; "\$\$ipt" -w 5 -S FORWARD >/dev/null 2>&1 && iw="-w 5"; if "\$\$ipt" \$\$iw -nL DOCKER-USER >/dev/null 2>&1; then "\$\$ipt" \$\$iw -C DOCKER-USER -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || "\$\$ipt" \$\$iw -I DOCKER-USER 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT || true; fi; done; fi'
+EOF
+        chmod 0644 "$docker_dropin" || true
+    elif [ -f "$docker_dropin" ]; then
+        rm -f -- "$docker_dropin" || return 1
+        rmdir "$docker_dropin_dir" 2>/dev/null || true
+    fi
 
     if command -v systemctl >/dev/null 2>&1; then
         _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
@@ -706,9 +879,9 @@ _read_current_crontab() {
     local out="" err_file="" rc=0
     err_file="$(mktemp "${TMPDIR:-/tmp}/setip-cron-err.XXXXXX" 2>/dev/null)" || err_file=""
     if [ -n "$err_file" ]; then
-        out="$(_run_no_lock_fd crontab -l 2>"$err_file")" || rc=$?
+        out="$(_run_no_lock_fd env LC_ALL=C crontab -l 2>"$err_file")" || rc=$?
     else
-        out="$(_run_no_lock_fd crontab -l 2>/dev/null)" || rc=$?
+        out="$(_run_no_lock_fd env LC_ALL=C crontab -l 2>/dev/null)" || rc=$?
     fi
     if [ "$rc" -eq 0 ]; then
         if [ -n "$err_file" ]; then
@@ -723,7 +896,7 @@ _read_current_crontab() {
         rm -f -- "$err_file" 2>/dev/null || true
     fi
     _trim_var err_msg
-    if [ "$rc" -eq 1 ] && { [ -z "$err_msg" ] || [[ "${err_msg,,}" == *"no crontab"* ]]; }; then
+    if [ "$rc" -eq 1 ] && { [ -z "$err_msg" ] || [[ "${err_msg,,}" == *"no crontab"* ]] || [[ "${err_msg,,}" == *"no such file"* ]]; }; then
         return 0
     fi
     log_err "读取当前 crontab 失败（退出码 ${rc}${err_msg:+: ${err_msg}}），已中止修改以保护现有定时任务"
@@ -856,18 +1029,31 @@ cleanup_systemd_timers() {
     local -a timer_units=(
         "${SYSTEMD_UPDATE_TIMER:-setip-update.timer}"
         "${SYSTEMD_PF_TIMER:-setip-pf-refresh.timer}"
+        "setip-resume-fw.timer"
+        "setip-resume-pf.timer"
+        "setip-resume-all.timer"
     )
     local -a all_units=(
         "${SYSTEMD_UPDATE_TIMER:-setip-update.timer}"
         "${SYSTEMD_UPDATE_SERVICE:-setip-update.service}"
         "${SYSTEMD_PF_TIMER:-setip-pf-refresh.timer}"
         "${SYSTEMD_PF_SERVICE:-setip-pf-refresh.service}"
+        "setip-resume-fw.timer"
+        "setip-resume-fw.service"
+        "setip-resume-pf.timer"
+        "setip-resume-pf.service"
+        "setip-resume-all.timer"
+        "setip-resume-all.service"
     )
     if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
         for unit_name in "${timer_units[@]}"; do
             if [ -f "${sys_dir}/${unit_name}" ]; then
                 _run_no_lock_fd systemctl --no-ask-password disable --now "$unit_name" >/dev/null 2>&1 || true
             fi
+        done
+        for unit_name in setip-resume-fw.timer setip-resume-fw.service setip-resume-pf.timer setip-resume-pf.service setip-resume-all.timer setip-resume-all.service; do
+            _run_no_lock_fd systemctl --no-ask-password stop "$unit_name" >/dev/null 2>&1 || true
+            _run_no_lock_fd systemctl --no-ask-password reset-failed "$unit_name" >/dev/null 2>&1 || true
         done
     fi
     for unit_name in "${all_units[@]}"; do
@@ -877,6 +1063,12 @@ cleanup_systemd_timers() {
             removed=$((removed + 1))
         fi
     done
+    local docker_dropin="${sys_dir}/docker.service.d/setip-forward.conf"
+    if [ -f "$docker_dropin" ]; then
+        rm -f -- "$docker_dropin" || true
+        rmdir "${sys_dir}/docker.service.d" 2>/dev/null || true
+        removed=$((removed + 1))
+    fi
     if [ "$removed" -gt 0 ] && [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
         _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
     fi
@@ -1954,7 +2146,7 @@ _probe_base_url_mirror() {
         if _run_no_lock_fd curl "${p_args[@]}" "$probe_url" -o "$probe_file" 2>/dev/null && _is_valid_ip_list_file "$probe_file"; then
             rm -f -- "$probe_file" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
-                log_info "主数据源不可用，已切换镜像源: ${cand}"
+                log_info "主数据源不可用，已切换镜像源: ${cand}" >&2
             fi
             printf '%s' "$cand"
             return 0
@@ -2155,17 +2347,26 @@ sync_ip_lists() {
             url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
             dl_args+=("$url" -o "${dl_dir}/${rf}")
         done
-        _run_no_lock_fd curl "${par_curl_args[@]}" "${dl_args[@]}" || true
+        local par_rc=0
+        _run_no_lock_fd curl "${par_curl_args[@]}" "${dl_args[@]}" || par_rc=$?
 
         local -a retry_files=()
-        for rf in "${download_files[@]}"; do
-            if ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
-                retry_files+=("$rf")
-            fi
-        done
+        if [ "$par_rc" -ne 0 ]; then
+            retry_files=("${download_files[@]}")
+        else
+            for rf in "${download_files[@]}"; do
+                if ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
+                    retry_files+=("$rf")
+                fi
+            done
+        fi
 
         if [ "${#retry_files[@]}" -gt 0 ]; then
-            log_warn "并发下载存在 ${#retry_files[@]} 个未完成或校验未过的名单文件，正在降级串行补拉重试..."
+            if [ "$par_rc" -ne 0 ]; then
+                log_warn "并发下载未完全成功（退出码 ${par_rc}），正在降级串行重拉全部 ${#retry_files[@]} 个名单文件..."
+            else
+                log_warn "并发下载存在 ${#retry_files[@]} 个未完成或校验未过的名单文件，正在降级串行补拉重试..."
+            fi
             for rf in "${retry_files[@]}"; do
                 rm -f -- "${dl_dir}/${rf}" 2>/dev/null || true
                 url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
@@ -2805,6 +3006,34 @@ _wait_pid_exit() {
     return 0
 }
 
+_restore_rb_traps() {
+    local old_hup="${1:-}" old_int="${2:-}" old_term="${3:-}"
+    if [ -n "$old_hup" ]; then
+        eval "$old_hup"
+    else
+        trap - HUP
+    fi
+    if [ -n "$old_int" ]; then
+        eval "$old_int"
+    else
+        trap - INT
+    fi
+    if [ -n "$old_term" ]; then
+        eval "$old_term"
+    else
+        trap - TERM
+    fi
+}
+
+_rollback_nft_before_watchdog() {
+    local has_prev="${1:-0}" prev_backup="${2:-}"
+    if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
+        _run_no_lock_fd nft -f "$prev_backup" >/dev/null 2>&1 || true
+    elif _nft_table_exists inet "$NFT_TABLE"; then
+        _run_no_lock_fd nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
+    fi
+}
+
 apply_nft_with_rollback() {
     local final_nft="$1"
     local ssh_port_covered="${2:-False}"
@@ -2853,14 +3082,27 @@ apply_nft_with_rollback() {
         has_prev=1
     fi
 
+    local old_hup_trap="" old_int_trap="" old_term_trap=""
+    old_hup_trap="$(trap -p HUP || true)"
+    old_int_trap="$(trap -p INT || true)"
+    old_term_trap="$(trap -p TERM || true)"
+    local rb_interrupted=0
+    # 同时捕获 HUP/INT/TERM：确保加载期间或看门狗就绪前中断/断线也能确定性回滚并清理临时目录
+    trap 'rb_interrupted=1' HUP INT TERM
+
     # 先仅将新规则加载至内核内存，严禁在确认 ok 前提前覆盖开机持久化文件 $RULES_NFT（防止硬重启永久锁死 SSH）
     if ! _run_no_lock_fd nft -f "$final_nft"; then
         log_err "加载 nftables 规则失败，正在恢复之前的规则..."
-        if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
-            _run_no_lock_fd nft -f "$prev_backup" >/dev/null 2>&1 || true
-        elif _nft_table_exists inet "$NFT_TABLE"; then
-            _run_no_lock_fd nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
-        fi
+        _rollback_nft_before_watchdog "$has_prev" "$prev_backup"
+        _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
+        rm -rf -- "$rb_dir"
+        return 1
+    fi
+
+    if [ "$rb_interrupted" -ne 0 ]; then
+        log_warn "收到中断/断线信号，已立即回滚防火墙规则！"
+        _rollback_nft_before_watchdog "$has_prev" "$prev_backup"
+        _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
         rm -rf -- "$rb_dir"
         return 1
     fi
@@ -2880,18 +3122,24 @@ apply_nft_with_rollback() {
     fi
 
     if [ "$need_rollback" -eq 0 ]; then
-        if ! install -m 0644 "$final_nft" "$RULES_NFT"; then
-            log_err "写入离线防火墙规则文件失败: ${RULES_NFT}"
+        if [ "$rb_interrupted" -ne 0 ] || ! install -m 0644 "$final_nft" "$RULES_NFT"; then
+            if [ "$rb_interrupted" -ne 0 ]; then
+                log_warn "收到中断/断线信号，已立即回滚防火墙规则！"
+            else
+                log_err "写入离线防火墙规则文件失败: ${RULES_NFT}"
+            fi
             if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
                 _run_no_lock_fd nft -f "$prev_backup" >/dev/null 2>&1 || true
             else
                 clear_firewall_table >/dev/null 2>&1 || true
             fi
+            _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
             rm -rf -- "$rb_dir"
             return 1
         fi
         rm -f -- "$unconfirmed_file" 2>/dev/null || true
         rm -rf -- "$rb_dir"
+        _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
         log_ok "nftables 规则已原子替换并生效（表: table inet ${NFT_TABLE}）"
         return 0
     fi
@@ -2906,6 +3154,20 @@ apply_nft_with_rollback() {
     # 进入确认窗口前先写入未确认标记，防止确认期间异常掉电/强杀导致定时任务静默重载坏规则
     _write_fw_unconfirmed "$cur_fw_hash" || true
 
+    if [ "$rb_interrupted" -ne 0 ]; then
+        if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
+            install -m 0644 "$prev_backup" "$RULES_NFT" || true
+            _run_no_lock_fd nft -f "$RULES_NFT" >/dev/null 2>&1 || true
+        else
+            clear_firewall_table >/dev/null 2>&1 || true
+            write_applied_state_field "APPLIED_FW_HASH" "" "APPLIED_SSH_POLICY_HASH" "" || true
+        fi
+        log_warn "收到中断/断线信号，已立即回滚防火墙规则！"
+        _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
+        rm -rf -- "$rb_dir"
+        return 1
+    fi
+
     local rb_timeout="${SSH_ROLLBACK_TIMEOUT:-60}"
     if ! [[ "$rb_timeout" =~ ^[0-9]+$ ]] || [ "$rb_timeout" -lt 1 ]; then
         rb_timeout=60
@@ -2915,7 +3177,7 @@ apply_nft_with_rollback() {
         bg_wait=$((rb_timeout + 1))
     fi
 
-    cat > "$wd_script" <<'EOF' || { rm -rf -- "$rb_dir"; return 1; }
+    if ! cat > "$wd_script" <<'EOF'
 #!/bin/bash
 trap '' HUP INT TERM
 spid=""
@@ -2968,11 +3230,24 @@ if mkdir "$rb_lock" 2>/dev/null; then
     rm -rf -- "$rb_dir" >/dev/null 2>&1 || true
 fi
 EOF
+    then
+        if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
+            install -m 0644 "$prev_backup" "$RULES_NFT" || true
+            _run_no_lock_fd nft -f "$RULES_NFT" >/dev/null 2>&1 || true
+        else
+            clear_firewall_table >/dev/null 2>&1 || true
+            write_applied_state_field "APPLIED_FW_HASH" "" "APPLIED_SSH_POLICY_HASH" "" || true
+        fi
+        _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
+        rm -rf -- "$rb_dir"
+        return 1
+    fi
     chmod 0700 "$wd_script" 2>/dev/null || true
 
     # 使用 setsid 脱离当前会话（防 KillUserProcesses=yes），关闭动态锁 FD 并通过 fd 3 管道同步握手获取真实看门狗 PID
     local wd_pid=""
     IFS= read -r -t 2 wd_pid < <(
+        trap - HUP INT TERM
         if [ -n "${_SETIP_LOCK_FD:-}" ]; then
             exec {_SETIP_LOCK_FD}>&- 2>/dev/null || true
         fi
@@ -2994,21 +3269,14 @@ EOF
         _trim_var wd_pid
     fi
 
-    local old_hup_trap="" old_int_trap="" old_term_trap=""
-    old_hup_trap="$(trap -p HUP || true)"
-    old_int_trap="$(trap -p INT || true)"
-    old_term_trap="$(trap -p TERM || true)"
-
-    local rb_interrupted=0
     local confirmed=0
     local deadline=$((SECONDS + rb_timeout))
     local rem confirm="" read_rc=0
 
-    # 同时捕获 HUP/INT/TERM：SSH 断线 (SIGHUP) 必须在持锁状态下确定性立即回滚，防止看门狗竞态
-    trap 'rb_interrupted=1' HUP INT TERM
-
-    log_warn "已启动 ${rb_timeout} 秒自动回滚保护"
-    printf '请新开 SSH 测试后输入 ok 并回车确认（超时或中断将自动回滚）: '
+    if [ "$rb_interrupted" -eq 0 ]; then
+        log_warn "已启动 ${rb_timeout} 秒自动回滚保护"
+        printf '请新开 SSH 测试后输入 ok 并回车确认（超时或中断将自动回滚）: '
+    fi
 
     while [ "$rb_interrupted" -eq 0 ]; do
         rem=$((deadline - SECONDS))
@@ -3037,21 +3305,7 @@ EOF
         fi
     done
 
-    if [ -n "$old_hup_trap" ]; then
-        eval "$old_hup_trap"
-    else
-        trap - HUP
-    fi
-    if [ -n "$old_int_trap" ]; then
-        eval "$old_int_trap"
-    else
-        trap - INT
-    fi
-    if [ -n "$old_term_trap" ]; then
-        eval "$old_term_trap"
-    else
-        trap - TERM
-    fi
+    _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
 
     if [ ! -f "$wd_pid_file" ] || ! [[ "$wd_pid" =~ ^[0-9]+$ ]]; then
         if [ -f "$wd_pid_file" ]; then
@@ -3262,7 +3516,7 @@ _apply_fw_only_locked() {
     local cache_mode="${1:-prefer_cache}"
     load_config || return 1
 
-    if [ ! -t 0 ] && [ "${SETIP_FORCE:-0}" != "1" ] && _is_module_paused fw; then
+    if [ "${_SETIP_RESUMING_PAUSE:-0}" != "1" ] && [ ! -t 0 ] && [ "${SETIP_FORCE:-0}" != "1" ] && _is_module_paused fw; then
         log_info "防火墙当前处于暂停状态，非交互模式下已跳过重载防火墙表（可用 setip resume fw 恢复）"
         return 0
     fi
@@ -3272,11 +3526,10 @@ _apply_fw_only_locked() {
         return 0
     fi
 
-    rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
-
     local applied_ssh_hash=""
     if [ "$ENABLE_FW" != "yes" ] || ! _fw_rules_need_generation; then
         clear_firewall_table || return 1
+        rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
         rm -f -- "${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}" 2>/dev/null || true
         if [ "$ENABLE_FW" = "yes" ]; then
             log_info "当前无端口防火墙规则，已确保清空 table inet ${NFT_TABLE}"
@@ -3310,9 +3563,11 @@ _apply_fw_only_locked() {
         _wrap_nft_atomic_table inet "$NFT_TABLE" "$out_nft" "$final_nft" || return 1
 
         apply_nft_with_rollback "$final_nft" "$META_SSH_PORT_COVERED" "$META_SSH_POLICY_HASH" || return 1
+        rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
         applied_ssh_hash="${META_SSH_POLICY_HASH:-}"
     else
         clear_firewall_table || return 1
+        rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
         rm -f -- "${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}" 2>/dev/null || true
         log_info "当前无有效端口防火墙规则，已确保清空 table inet ${NFT_TABLE}"
     fi
@@ -3338,15 +3593,14 @@ apply_fw_only() {
 _apply_pf_only_locked() {
     load_config || return 1
 
-    if [ ! -t 0 ] && [ "${SETIP_FORCE:-0}" != "1" ] && _is_module_paused pf; then
+    if [ "${_SETIP_RESUMING_PAUSE:-0}" != "1" ] && [ ! -t 0 ] && [ "${SETIP_FORCE:-0}" != "1" ] && _is_module_paused pf; then
         log_info "端口转发当前处于暂停状态，非交互模式下已跳过重载转发表（可用 setip resume pf 恢复）"
         return 0
     fi
 
-    rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
-
     if [ "$ENABLE_PF" != "yes" ] || [ "${#PF_RULES[@]}" -eq 0 ]; then
         clear_forward_table || return 1
+        rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
         if [ "$ENABLE_PF" = "yes" ]; then
             log_info "当前无端口转发规则，已确保清空 table ip ${PF_NFT_TABLE}"
         else
@@ -3373,9 +3627,12 @@ _apply_pf_only_locked() {
 
     if [ "$META_PF_RULE_COUNT" -gt 0 ] && [ -s "$out_pf_nft" ]; then
         _apply_pf_nft_payload "$work" "$out_pf_nft" "$out_pf_dns_state" 1 || return 1
+        rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
+        _cleanup_stale_udp_conntrack "${META_PF_STALE_UDP:-}"
         log_ok "端口转发规则已原子替换并生效（表: table ip ${PF_NFT_TABLE}，共 ${META_PF_RULE_COUNT} 条）"
     else
         clear_forward_table || return 1
+        rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
         log_info "当前无有效端口转发规则，已确保清空 table ip ${PF_NFT_TABLE}"
         sync_systemd || return 1
     fi
@@ -3427,7 +3684,7 @@ apply_npm_only() {
     _run_locked_op 1 0 _apply_npm_only_locked "$@"
 }
 
-_apply_all_locked() {
+_apply_all_locked_impl() {
     local cache_mode="${1:-force_refresh}"
     load_config || return 1
 
@@ -3454,16 +3711,16 @@ _apply_all_locked() {
         local fw_h="" pf_h="" npm_h=""
         local -a state_updates=()
         if [ "$fw_skip_paused" -eq 0 ] && [ "$fw_skip_unconfirmed" -eq 0 ]; then
-            rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
             clear_firewall_table || return 1
+            rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
             rm -f -- "${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}" 2>/dev/null || true
             fw_h="$(compute_module_hash fw)" || return 1
             state_updates+=("APPLIED_FW_HASH" "$fw_h" "APPLIED_SSH_POLICY_HASH" "")
             save_fw_last_good || return 1
         fi
         if [ "$pf_skip_paused" -eq 0 ]; then
-            rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
             clear_forward_table || return 1
+            rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
             pf_h="$(compute_module_hash pf)" || return 1
             state_updates+=("APPLIED_PF_HASH" "$pf_h")
         fi
@@ -3477,7 +3734,6 @@ _apply_all_locked() {
         if [ -z "$(get_dirty_modules)" ]; then
             CONFIG_DIRTY=0
         fi
-        _truncate_log_file "$LOG_FILE" 500
         log_ok "防火墙、端口转发与 NPM 均已关闭，已清空所有规则"
         return 0
     fi
@@ -3517,15 +3773,16 @@ _apply_all_locked() {
     # 1) 应用或清空 GeoIP 防火墙表 (table inet setip_geoip)
     local applied_ssh_hash=""
     if [ "$fw_skip_paused" -eq 0 ] && [ "$fw_skip_unconfirmed" -eq 0 ]; then
-        rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
         if [ "$ENABLE_FW" = "yes" ] && [ "$META_FW_RULE_COUNT" -gt 0 ] && [ -s "$out_nft" ]; then
             local final_nft="${work}/final.nft"
             _wrap_nft_atomic_table inet "$NFT_TABLE" "$out_nft" "$final_nft" || return 1
 
             apply_nft_with_rollback "$final_nft" "$META_SSH_PORT_COVERED" "$META_SSH_POLICY_HASH" || return 1
+            rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
             applied_ssh_hash="${META_SSH_POLICY_HASH:-}"
         else
             clear_firewall_table || return 1
+            rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
             rm -f -- "${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}" 2>/dev/null || true
             if [ "$ENABLE_FW" = "yes" ]; then
                 log_info "当前无端口防火墙规则，已确保清空 table inet ${NFT_TABLE}"
@@ -3543,41 +3800,38 @@ _apply_all_locked() {
     # 2) 应用或清空端口转发表 (table ip setip_forward)
     local pf_failed=0
     if [ "$pf_skip_paused" -eq 0 ]; then
-        rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
         if [ "$ENABLE_PF" = "yes" ] && [ "$META_PF_RULE_COUNT" -gt 0 ] && [ -s "$out_pf_nft" ]; then
             if _apply_pf_nft_payload "$work" "$out_pf_nft" "$out_pf_dns_state" 0; then
+                rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
+                _cleanup_stale_udp_conntrack "${META_PF_STALE_UDP:-}"
                 log_ok "端口转发规则已原子替换并生效（表: table ip ${PF_NFT_TABLE}，共 ${META_PF_RULE_COUNT} 条）"
             else
                 pf_failed=1
             fi
         else
-            clear_forward_table || pf_failed=1
-            if [ "$pf_failed" -eq 0 ]; then
+            if clear_forward_table; then
+                rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
                 if [ "$ENABLE_PF" = "yes" ]; then
                     log_info "当前无端口转发规则，已确保清空 table ip ${PF_NFT_TABLE}"
                 else
                     log_info "端口转发开关已关闭，已清空 table ip ${PF_NFT_TABLE}"
                 fi
+            else
+                pf_failed=1
             fi
         fi
     fi
 
     # 统一同步 systemd（当 FW 与 PF 均无效时同步清理闲置 unit）
-    sync_systemd || {
-        invalidate_session_caches || true
-        return 1
-    }
+    local sys_failed=0
+    sync_systemd || sys_failed=1
 
-    if [ "$pf_failed" -ne 0 ]; then
-        sync_cron || true
-        invalidate_session_caches || true
-        return 1
-    fi
-
-    if [ "$pf_skip_paused" -eq 0 ]; then
+    if [ "$pf_skip_paused" -eq 0 ] && [ "$pf_failed" -eq 0 ]; then
         local pf_hash=""
-        pf_hash="$(compute_module_hash pf)" || return 1
-        write_applied_state_field "APPLIED_PF_HASH" "$pf_hash" || return 1
+        pf_hash="$(compute_module_hash pf)" || pf_failed=1
+        if [ "$pf_failed" -eq 0 ]; then
+            write_applied_state_field "APPLIED_PF_HASH" "$pf_hash" || pf_failed=1
+        fi
     fi
 
     # 3) 规则生效后即时检查旧版残留（仅剩被引用旧 .conf 时仅打 WARN，不再反复弹窗打断）
@@ -3626,11 +3880,10 @@ _apply_all_locked() {
     fi
 
     # 4) 同步 NPM 规则
+    local npm_failed=0
     if [ "$ENABLE_NPM" = "yes" ]; then
         if ! deploy_npm_confs "$gen_npm" "${work}/npm_bak"; then
-            sync_cron || true
-            invalidate_session_caches || true
-            return 1
+            npm_failed=1
         fi
     elif [ -d "$NPM_OUT_DIR" ]; then
         local -a preserved_confs=()
@@ -3648,24 +3901,42 @@ _apply_all_locked() {
         fi
     fi
 
-    local npm_hash=""
-    npm_hash="$(compute_module_hash npm)" || return 1
-    write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" || return 1
+    if [ "$npm_failed" -eq 0 ]; then
+        local npm_hash=""
+        npm_hash="$(compute_module_hash npm)" || npm_failed=1
+        if [ "$npm_failed" -eq 0 ]; then
+            write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" || npm_failed=1
+        fi
+    fi
 
-    sync_cron || return 1
+    local cron_failed=0
+    sync_cron || cron_failed=1
     invalidate_session_caches || true
+    rm -rf -- "$work" 2>/dev/null || true
+
+    if [ "$pf_failed" -ne 0 ] || [ "$npm_failed" -ne 0 ] || [ "$sys_failed" -ne 0 ] || [ "$cron_failed" -ne 0 ]; then
+        return 1
+    fi
     if [ "$fw_skip_paused" -eq 0 ] && [ "$pf_skip_paused" -eq 0 ] && [ "$fw_skip_unconfirmed" -eq 0 ]; then
         # shellcheck disable=SC2034
         CONFIG_DIRTY=0
     fi
-    _truncate_log_file "$LOG_FILE" 500
-    rm -rf -- "$work" 2>/dev/null || true
     log_ok "全部配置已同步完成！"
     return 0
 }
 
+_apply_all_locked() {
+    local rc=0
+    _apply_all_locked_impl "$@" || rc=$?
+    _truncate_log_file "${LOG_FILE:-}" 500
+    return "$rc"
+}
+
 apply_all() {
-    _run_locked_op 1 0 _apply_all_locked "$@"
+    local rc=0
+    _run_locked_op 1 0 _apply_all_locked "$@" || rc=$?
+    _truncate_log_file "${LOG_FILE:-}" 500
+    return "$rc"
 }
 
 _cleanup_stale_udp_conntrack() {
@@ -3697,13 +3968,11 @@ _cleanup_stale_udp_conntrack() {
     return 0
 }
 
-_refresh_pf_dns_locked() {
+_refresh_pf_dns_locked_impl() {
     load_config || return 1
 
     if [ "${SETIP_FORCE:-0}" != "1" ] && _is_module_paused pf; then
         log_info "端口转发当前处于暂停状态，已跳过域名解析刷新"
-        _truncate_log_file "$PF_LOG_FILE" 500
-        _truncate_log_file "$LOG_FILE" 500
         return 0
     fi
 
@@ -3711,8 +3980,6 @@ _refresh_pf_dns_locked() {
         if [ -t 1 ]; then
             log_info "当前未启用端口转发或无有效端口转发规则，无需刷新域名解析"
         fi
-        _truncate_log_file "$PF_LOG_FILE" 500
-        _truncate_log_file "$LOG_FILE" 500
         return 0
     fi
 
@@ -3727,8 +3994,6 @@ _refresh_pf_dns_locked() {
             log_info "当前无有效的端口转发规则"
         fi
         rm -rf -- "$work" 2>/dev/null || true
-        _truncate_log_file "$PF_LOG_FILE" 500
-        _truncate_log_file "$LOG_FILE" 500
         return 0
     fi
 
@@ -3784,12 +4049,22 @@ _refresh_pf_dns_locked() {
         fi
     fi
 
-    _truncate_log_file "$PF_LOG_FILE" 500
-    _truncate_log_file "$LOG_FILE" 500
     rm -rf -- "$work" 2>/dev/null || true
     return 0
 }
 
+_refresh_pf_dns_locked() {
+    local rc=0
+    _refresh_pf_dns_locked_impl "$@" || rc=$?
+    _truncate_log_file "${PF_LOG_FILE:-}" 500
+    _truncate_log_file "${LOG_FILE:-}" 500
+    return "$rc"
+}
+
 refresh_pf_dns() {
-    _run_locked_op 0 1 _refresh_pf_dns_locked
+    local rc=0
+    _run_locked_op 0 1 _refresh_pf_dns_locked || rc=$?
+    _truncate_log_file "${PF_LOG_FILE:-}" 500
+    _truncate_log_file "${LOG_FILE:-}" 500
+    return "$rc"
 }
