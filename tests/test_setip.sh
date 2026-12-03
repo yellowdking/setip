@@ -2410,6 +2410,7 @@ if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] || [ "${SETIP_REAL_NGINX_CHECK:-0}" = 
     printf '\n=== 10.12 CI 真实 nftables 与 nginx -t 校验 ===\n'
     write_conf "yes" "yes" "yes" "1.2.3.4,2001:db8::1" '    "gx|55822,50000-50010"' '    "50000-50010|198.51.100.10|same|both|range_same"
     "51000-51002|198.51.100.20|52000-52002|tcp|range_off"'
+    sed -i 's/^NPM_ALL_PROVINCES=.*/NPM_ALL_PROVINCES="yes"/' "${MOCK_SETIP_DIR}/geoip.conf"
     "$SETIP_SH" npm cf-realip on </dev/null >/dev/null
     "$SETIP_SH" apply </dev/null >/dev/null
 
@@ -2417,21 +2418,24 @@ if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] || [ "${SETIP_REAL_NGINX_CHECK:-0}" = 
     if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
         real_prefix="sudo -n"
     fi
+    real_sys_path="${PATH#"${MOCK_BIN}":}"
+    real_nft="$(PATH="$real_sys_path" command -v nft 2>/dev/null || true)"
+    real_nginx="$(PATH="$real_sys_path" command -v nginx 2>/dev/null || true)"
 
-    if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] && command -v nft >/dev/null 2>&1; then
-        if $real_prefix nft -c -f "${MOCK_SETIP_DIR}/fw-rules.nft"; then
+    if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] && [ -n "$real_nft" ]; then
+        if $real_prefix "$real_nft" -c -f "${MOCK_SETIP_DIR}/fw-rules.nft"; then
             pass "真实 nft -c -f 校验 fw-rules.nft（含 IPv6 extra6 与端口范围）通过"
         else
             fail "真实 nft -c -f 校验 fw-rules.nft 失败"
         fi
-        if $real_prefix nft -c -f "${MOCK_SETIP_DIR}/pf-rules.nft"; then
+        if $real_prefix "$real_nft" -c -f "${MOCK_SETIP_DIR}/pf-rules.nft"; then
             pass "真实 nft -c -f 校验 pf-rules.nft（含 1:1 范围与 dport map）通过"
         else
             fail "真实 nft -c -f 校验 pf-rules.nft 失败"
         fi
-        if command -v unshare >/dev/null 2>&1 && $real_prefix unshare -n nft -f "${MOCK_SETIP_DIR}/fw-rules.nft" 2>/dev/null; then
+        if command -v unshare >/dev/null 2>&1 && $real_prefix unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/fw-rules.nft" 2>/dev/null; then
             pass "真实 unshare -n nft -f 加载 fw-rules.nft 通过"
-            if $real_prefix unshare -n nft -f "${MOCK_SETIP_DIR}/pf-rules.nft" 2>/dev/null; then
+            if $real_prefix unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/pf-rules.nft" 2>/dev/null; then
                 pass "真实 unshare -n nft -f 加载 pf-rules.nft 通过"
             else
                 fail "真实 unshare -n nft -f 加载 pf-rules.nft 失败"
@@ -2439,7 +2443,7 @@ if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] || [ "${SETIP_REAL_NGINX_CHECK:-0}" = 
         fi
     fi
 
-    if [ "${SETIP_REAL_NGINX_CHECK:-0}" = "1" ] && command -v nginx >/dev/null 2>&1; then
+    if [ "${SETIP_REAL_NGINX_CHECK:-0}" = "1" ] && [ -n "$real_nginx" ]; then
         REAL_NGX_DIR="${TEST_ROOT}/real_nginx_test"
         mkdir -p "$REAL_NGX_DIR"
         cat > "${REAL_NGX_DIR}/nginx.conf" <<EOF
@@ -2449,6 +2453,11 @@ error_log ${REAL_NGX_DIR}/error.log;
 events { worker_connections 64; }
 http {
     access_log ${REAL_NGX_DIR}/access.log;
+    client_body_temp_path ${REAL_NGX_DIR}/body;
+    proxy_temp_path ${REAL_NGX_DIR}/proxy;
+    fastcgi_temp_path ${REAL_NGX_DIR}/fastcgi;
+    uwsgi_temp_path ${REAL_NGX_DIR}/uwsgi;
+    scgi_temp_path ${REAL_NGX_DIR}/scgi;
     include ${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf;
     server {
         listen 18080;
@@ -2457,11 +2466,12 @@ http {
     }
 }
 EOF
-        if $real_prefix nginx -t -c "${REAL_NGX_DIR}/nginx.conf" -p "$REAL_NGX_DIR" 2>&1; then
+        if $real_prefix "$real_nginx" -t -c "${REAL_NGX_DIR}/nginx.conf" -p "$REAL_NGX_DIR" 2>&1; then
             pass "真实 nginx -t 校验 cloudflare-realip.conf + gx.conf 通过"
         else
             fail "真实 nginx -t 校验失败"
         fi
+        $real_prefix rm -rf "$REAL_NGX_DIR"
     fi
 fi
 
