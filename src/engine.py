@@ -1175,7 +1175,7 @@ def _format_pf_dnat_action(lport_spec: str, tport_raw: str, ip: str, proto: str)
             f"端口偏移范围过大（{l_width} 个端口，最多支持 256 个端口的偏移映射）"
         )
     pairs = ", ".join(f"{l_start + i} : {ip} . {t_start + i}" for i in range(l_width))
-    return f"dnat to {proto} dport map {{ {pairs} }}", tport_spec
+    return f"dnat ip addr . port to {proto} dport map {{ {pairs} }}", tport_spec
 
 
 def write_pf_nft(

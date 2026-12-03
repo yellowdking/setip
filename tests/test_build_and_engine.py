@@ -440,7 +440,7 @@ class TestEngineV140(unittest.TestCase):
             )
 
             # Offset range emits dport map
-            self.assertIn("dport map", pf_txt)
+            self.assertIn("dnat ip addr . port to tcp dport map", pf_txt)
             self.assertIn("51000 : 198.51.100.20 . 52000", pf_txt)
             self.assertIn("51002 : 198.51.100.20 . 52002", pf_txt)
             self.assertIn(
