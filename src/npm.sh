@@ -3,10 +3,12 @@ detect_npm() {
     DETECTED_NPM_FOUND="no"
     DETECTED_NPM_RUNTIME="none"
     DETECTED_NPM_CONTAINER=""
+    # shellcheck disable=SC2034
     DETECTED_NPM_DATA_DIR=""
     DETECTED_NPM_OUT_DIR=""
     DETECTED_NPM_INCLUDE_PREFIX="/data/geoip"
     DETECTED_NPM_STATUS=""
+    # shellcheck disable=SC2034
     DETECTED_NPM_MOUNT_TYPE=""
 
     local rt cname cimage cstatus ps_out
@@ -20,7 +22,7 @@ detect_npm() {
         ps_out="$("$rt" ps -a --format '{{.Names}}|{{.Image}}|{{.Status}}' 2>/dev/null || true)"
         [ -z "$ps_out" ] && continue
 
-        local best_score=0 best_name="" best_status="" best_data_dir="" best_out_dir="" best_mount_type="" best_has_mount=0
+        local best_score=0 best_name="" best_status="" best_data_dir="" best_out_dir="" best_include_prefix="/data/geoip" best_mount_type="" best_has_mount=0
         local -a matched_candidates=()
 
         while IFS='|' read -r cname cimage cstatus; do
@@ -42,9 +44,11 @@ detect_npm() {
                     ;;
             esac
 
-            local img_match=0 name_match=0
+            local img_match=0 name_match=0 or_img_match=0 or_name_match=0
             if [[ "$lower_img" == *nginx-proxy-manager* ]] || [[ "$lower_img" == *npmplus* ]]; then
                 img_match=1
+            elif [[ "$lower_img" == *1panel/openresty* ]] || [[ "$lower_img" == *1panel-openresty* ]]; then
+                or_img_match=1
             fi
             if [[ "$lower_name" == "npm" ]] \
                 || [[ "$lower_name" == *nginx-proxy-manager* ]] \
@@ -54,21 +58,27 @@ detect_npm() {
                 || [[ "$lower_name" == *[-_]npm ]] \
                 || [[ "$lower_name" == *[-_]npm[-_]* ]]; then
                 name_match=1
+            elif [[ "$lower_name" == *1panel-openresty* ]] || [[ "$lower_name" == *1panel_openresty* ]]; then
+                or_name_match=1
             fi
-            if [ "$img_match" -eq 0 ] && [ "$name_match" -eq 0 ]; then
+            if [ "$img_match" -eq 0 ] && [ "$name_match" -eq 0 ] && [ "$or_img_match" -eq 0 ] && [ "$or_name_match" -eq 0 ]; then
                 continue
             fi
 
             local score=0 c_state="stopped"
-            [ "$img_match" -eq 1 ] && score=$((score + 100))
-            [ "$name_match" -eq 1 ] && score=$((score + 20))
+            [ "$img_match" -eq 1 ] && score=$((score + 200))
+            [ "$name_match" -eq 1 ] && score=$((score + 100))
+            [ "$or_img_match" -eq 1 ] && score=$((score + 20))
+            [ "$or_name_match" -eq 1 ] && score=$((score + 10))
             if [[ "${cstatus,,}" == up* ]]; then
                 c_state="running"
                 score=$((score + 10))
             fi
 
             local mounts_out m_line m_dest m_src m_type
-            local geoip_src="" geoip_type="" data_src="" data_type=""
+            local geoip_src="" geoip_dest="" geoip_type=""
+            local data_src="" data_type=""
+            local conf_src="" conf_dest="" conf_type=""
             mounts_out="$("$rt" inspect --format "$mount_fmt" "$cname" 2>/dev/null || true)"
             while IFS= read -r m_line; do
                 [ -z "$m_line" ] && continue
@@ -76,13 +86,27 @@ detect_npm() {
                     IFS='|' read -r m_dest m_src m_type <<< "$m_line"
                     m_dest="$(strip_trailing_slash "$m_dest")"
                     m_src="$(strip_trailing_slash "$m_src")"
-                    if [ "$m_dest" = "/data/geoip" ] && [ -n "$m_src" ]; then
-                        geoip_src="$m_src"
-                        geoip_type="${m_type:-bind}"
-                    elif [ "$m_dest" = "/data" ] && [ -n "$m_src" ]; then
-                        data_src="$m_src"
-                        data_type="${m_type:-bind}"
-                    fi
+                    [ -z "$m_src" ] && continue
+                    case "$m_dest" in
+                        /data/geoip|/etc/nginx/geoip|/usr/local/openresty/nginx/conf/geoip|*/geoip)
+                            if [ -z "$geoip_src" ] || [ "$m_dest" = "/data/geoip" ] || [ "$m_dest" = "/usr/local/openresty/nginx/conf/geoip" ]; then
+                                geoip_src="$m_src"
+                                geoip_dest="$m_dest"
+                                geoip_type="${m_type:-bind}"
+                            fi
+                            ;;
+                        /data)
+                            data_src="$m_src"
+                            data_type="${m_type:-bind}"
+                            ;;
+                        /usr/local/openresty/nginx/conf|/etc/nginx)
+                            if [ -z "$conf_src" ] || [ "$m_dest" = "/usr/local/openresty/nginx/conf" ]; then
+                                conf_src="$m_src"
+                                conf_dest="$m_dest"
+                                conf_type="${m_type:-bind}"
+                            fi
+                            ;;
+                    esac
                 elif [ -z "$data_src" ] && [[ "$m_line" == /* ]]; then
                     # 兼容仅返回单个宿主机 /data 路径的精简 inspect 输出
                     data_src="$(strip_trailing_slash "$m_line")"
@@ -90,29 +114,36 @@ detect_npm() {
                 fi
             done <<< "$mounts_out"
 
-            local cand_data="" cand_out="" cand_mtype="" cand_has_mount=0
+            local cand_data="" cand_out="" cand_prefix="/data/geoip" cand_mtype="" cand_has_mount=0
             if [ -n "$geoip_src" ]; then
                 cand_out="$geoip_src"
-                if [ -n "$data_src" ]; then
-                    cand_data="$data_src"
-                else
-                    cand_data="$(dirname "$geoip_src")"
-                fi
+                cand_prefix="${geoip_dest:-/data/geoip}"
+                cand_data="${data_src:-${conf_src:-$(dirname "$geoip_src")}}"
                 cand_mtype="$geoip_type"
                 if [ -d "$geoip_src" ] || [ -d "$(dirname "$geoip_src")" ]; then
                     cand_has_mount=1
-                    score=$((score + 40))
+                    score=$((score + 540))
                 fi
-            elif [ -n "$data_src" ] && [ -d "$data_src" ]; then
-                cand_data="$data_src"
-                cand_out="${data_src}/geoip"
-                cand_mtype="$data_type"
-                cand_has_mount=1
-                score=$((score + 30))
             elif [ -n "$data_src" ]; then
                 cand_data="$data_src"
                 cand_out="${data_src}/geoip"
+                cand_prefix="/data/geoip"
                 cand_mtype="$data_type"
+                if [ -d "$data_src" ]; then
+                    cand_has_mount=1
+                    score=$((score + 530))
+                fi
+            elif [ -n "$conf_src" ]; then
+                cand_data="$conf_src"
+                cand_out="${conf_src}/geoip"
+                cand_prefix="${conf_dest}/geoip"
+                cand_mtype="$conf_type"
+                if [ -d "$conf_src" ]; then
+                    cand_has_mount=1
+                    score=$((score + 530))
+                fi
+            elif [ "$or_img_match" -eq 1 ] || [ "$or_name_match" -eq 1 ]; then
+                cand_prefix="/usr/local/openresty/nginx/conf/geoip"
             fi
 
             matched_candidates+=("${cname}(${cimage}, ${c_state})")
@@ -122,6 +153,7 @@ detect_npm() {
                 best_status="$c_state"
                 best_data_dir="$cand_data"
                 best_out_dir="$cand_out"
+                best_include_prefix="$cand_prefix"
                 best_mount_type="$cand_mtype"
                 best_has_mount="$cand_has_mount"
             fi
@@ -129,16 +161,18 @@ detect_npm() {
 
         if [ -n "$best_name" ]; then
             if [ "${#matched_candidates[@]}" -gt 1 ]; then
-                log_warn "检测到多个疑似 NPM 容器 (${matched_candidates[*]})，已自动优先选择: ${best_name}"
+                log_warn "检测到多个反代容器 (${matched_candidates[*]})，优先选择: ${best_name}"
             fi
             if [ "$best_has_mount" -eq 1 ]; then
                 DETECTED_NPM_FOUND="yes"
                 DETECTED_NPM_RUNTIME="$rt"
                 DETECTED_NPM_CONTAINER="$best_name"
+                # shellcheck disable=SC2034
                 DETECTED_NPM_DATA_DIR="$best_data_dir"
                 DETECTED_NPM_OUT_DIR="$best_out_dir"
-                DETECTED_NPM_INCLUDE_PREFIX="/data/geoip"
+                DETECTED_NPM_INCLUDE_PREFIX="${best_include_prefix:-/data/geoip}"
                 DETECTED_NPM_STATUS="$best_status"
+                # shellcheck disable=SC2034
                 DETECTED_NPM_MOUNT_TYPE="$best_mount_type"
                 return 0
             else
@@ -147,19 +181,20 @@ detect_npm() {
                     DETECTED_NPM_RUNTIME="$rt"
                     DETECTED_NPM_CONTAINER="$best_name"
                     DETECTED_NPM_STATUS="$best_status"
+                    # shellcheck disable=SC2034
                     DETECTED_NPM_MOUNT_TYPE="${best_mount_type:-none}"
                 fi
                 if [ -n "$best_data_dir" ] || [ -n "$best_out_dir" ]; then
-                    log_warn "检测到 ${rt} 容器 '${best_name}' (${best_status})，但宿主机挂载路径 '${best_data_dir:-$best_out_dir}' (${best_mount_type:-unknown}) 不存在或不可访问，未自动采用默认目录；将继续探测其他环境（也可在菜单中手动配置宿主机目录）。"
+                    log_warn "${rt} 容器 '${best_name}' (${best_status}) 挂载路径 '${best_data_dir:-$best_out_dir}' 不可访问，跳过并继续探测"
                 else
-                    log_warn "检测到 ${rt} 容器 '${best_name}' (${best_status})，但未找到 /data 或 /data/geoip 宿主机挂载目录，未自动采用默认目录；将继续探测其他环境（请确认容器挂载配置或在菜单中手动指定）。"
+                    log_warn "${rt} 容器 '${best_name}' (${best_status}) 未挂载 geoip 目录，跳过并继续探测"
                 fi
             fi
         fi
     done
 
     # 原生目录回退检测
-    local native_dirs_str="${SETIP_NATIVE_NPM_DIRS:-/opt/npm/data:/etc/nginx/geoip:/etc/nginx:/usr/local/openresty/nginx/conf}"
+    local native_dirs_str="${SETIP_NATIVE_NPM_DIRS:-/opt/npm/data:/etc/nginx/geoip:/etc/nginx:/opt/1panel/apps/openresty/openresty/conf:/usr/local/openresty/nginx/conf:/www/server/nginx/conf}"
     local -a native_dirs=()
     local ndir clean_ndir
     IFS=':' read -ra native_dirs <<< "$native_dirs_str"
@@ -171,12 +206,15 @@ detect_npm() {
             DETECTED_NPM_RUNTIME="native"
             DETECTED_NPM_CONTAINER=""
             DETECTED_NPM_STATUS="native"
+            # shellcheck disable=SC2034
             DETECTED_NPM_MOUNT_TYPE="local"
             if [[ "$clean_ndir" == */geoip ]]; then
+                # shellcheck disable=SC2034
                 DETECTED_NPM_DATA_DIR="$(dirname "$clean_ndir")"
                 DETECTED_NPM_OUT_DIR="$clean_ndir"
                 DETECTED_NPM_INCLUDE_PREFIX="$clean_ndir"
             else
+                # shellcheck disable=SC2034
                 DETECTED_NPM_DATA_DIR="$clean_ndir"
                 DETECTED_NPM_OUT_DIR="${clean_ndir}/geoip"
                 DETECTED_NPM_INCLUDE_PREFIX="${clean_ndir}/geoip"
@@ -191,24 +229,20 @@ detect_npm() {
 print_npm_detection() {
     detect_npm
     if [ "$DETECTED_NPM_FOUND" = "yes" ]; then
-        log_ok "检测到 NPM 环境:"
-        printf '  运行方式 : %s\n' "$DETECTED_NPM_RUNTIME"
+        local container_disp="-"
         if [ -n "$DETECTED_NPM_CONTAINER" ]; then
-            printf '  容器名称 : %s (%s)\n' "$DETECTED_NPM_CONTAINER" "${DETECTED_NPM_STATUS:-unknown}"
+            container_disp="${DETECTED_NPM_CONTAINER} (${DETECTED_NPM_STATUS:-unknown})"
         fi
-        if [ -n "${DETECTED_NPM_MOUNT_TYPE:-}" ] && [ "$DETECTED_NPM_RUNTIME" != "native" ]; then
-            printf '  挂载类型 : %s\n' "$DETECTED_NPM_MOUNT_TYPE"
-        fi
-        printf '  数据目录 : %s\n' "$DETECTED_NPM_DATA_DIR"
-        printf '  规则目录 : %s\n' "$DETECTED_NPM_OUT_DIR"
-        printf '  引用前缀 : %s\n' "$DETECTED_NPM_INCLUDE_PREFIX"
+        log_ok "环境: ${DETECTED_NPM_RUNTIME}"
+        printf '容器: %s\n' "$container_disp"
+        printf '规则目录: %s\n' "$DETECTED_NPM_OUT_DIR"
+        printf '映射前缀: %s\n' "$DETECTED_NPM_INCLUDE_PREFIX"
     else
-        log_warn "未自动检测到可用的 Docker/Podman NPM 容器或原生 Nginx/NPM 目录"
-        printf '  如需使用 NPM 规则，可在菜单中手动指定输出目录（默认 /opt/npm/data/geoip）。\n'
+        log_warn "未检测到 NPM / Nginx 环境"
     fi
 }
 
-# 判断目标 .conf 文件是否为 setip 管理的 GeoIP ACL 规则文件（防误删/误覆盖用户自建站点 .conf）
+# 判断目标 .conf 文件是否为 setip 管理的 GeoIP/Real-IP 规则文件（防误删/误覆盖用户自建站点 .conf）
 _is_managed_geoip_conf() {
     local f="${1:-}"
     if [ ! -f "$f" ] || [ ! -r "$f" ]; then
@@ -223,6 +257,24 @@ _is_managed_geoip_conf() {
     fi
     local base=""
     base="$(basename "$f")"
+    if [ "$base" = "cloudflare-realip.conf" ]; then
+        awk '
+            BEGIN { has_realip = 0 }
+            {
+                line = $0
+                sub(/\r$/, "", line)
+                sub(/^[ \t]+/, "", line)
+                if (line == "" || substr(line, 1, 1) == "#") next
+                if (line ~ /^(set_real_ip_from|real_ip_header|real_ip_recursive)[ \t]+[^;{}]+[ \t]*;[ \t]*(#.*)?$/) {
+                    has_realip = 1
+                    next
+                }
+                exit 1
+            }
+            END { exit(has_realip ? 0 : 1) }
+        ' "$f" 2>/dev/null
+        return $?
+    fi
     if [[ "$base" =~ ^([0-9]{6}|allow)\.conf$ ]]; then
         if awk '
             {
@@ -300,6 +352,21 @@ _restore_npm_backup() {
     return 0
 }
 
+_rollback_npm_with_persist() {
+    local target_out_dir="$1"
+    local backup_dir="$2"
+    local err_msg="$3"
+    local ok_warn_msg="$4"
+    log_err "$err_msg"
+    if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
+        log_warn "$ok_warn_msg"
+    else
+        local saved_bak=""
+        saved_bak="$(_persist_failed_npm_backup "$backup_dir" || true)"
+        log_err "自动回滚 NPM 规则文件失败，备份已转存保留于 ${saved_bak:-$backup_dir}"
+    fi
+}
+
 deploy_npm_confs() {
     local gen_npm="$1"
     local backup_dir="$2"
@@ -349,7 +416,7 @@ deploy_npm_confs() {
     fi
 
     if ! validate_npm_out_dir "$target_out_dir"; then
-        log_err "NPM_OUT_DIR 路径无效或属于受保护的站点配置目录: '${target_out_dir}'，已中止部署以防误删文件（请改用独立子目录如 /opt/npm/data/geoip 或 /etc/nginx/geoip）"
+        log_err "NPM_OUT_DIR 无效或为受保护目录: '${target_out_dir}'"
         return 1
     fi
 
@@ -371,12 +438,12 @@ deploy_npm_confs() {
     for nf in ${new_files[@]+"${new_files[@]}"}; do
         nf_base="$(basename "$nf")"
         if [ -e "${target_out_dir}/${nf_base}" ] && ! _is_managed_geoip_conf "${target_out_dir}/${nf_base}"; then
-            log_err "目标目录中已存在非 setip 管理的同名配置文件: ${target_out_dir}/${nf_base}，已中止部署以保护现有站点配置"
+            log_err "目标目录存在非受管同名文件: ${target_out_dir}/${nf_base}，已中止"
             return 1
         fi
     done
 
-    # 仅将受 setip 管理的 GeoIP ACL 文件纳入备份与陈旧清理范围，绝不触碰用户自建站点 .conf
+    # 仅将受 setip 管理的 GeoIP/Real-IP 文件纳入备份与陈旧清理范围，绝不触碰用户自建站点 .conf
     local -a existing_files=()
     local f base
     for f in ${raw_existing_files[@]+"${raw_existing_files[@]}"}; do
@@ -385,11 +452,6 @@ deploy_npm_confs() {
         fi
     done
 
-    if [ "${#existing_files[@]}" -gt 0 ]; then
-        cp -a "${existing_files[@]}" "$backup_dir/" || return 1
-    fi
-
-    # 检查并清理陈旧/已删除的受管 .conf 文件（单次扫描全量引用映射表，循环内 O(1) 查表）
     local -a stale_files=()
     for f in ${existing_files[@]+"${existing_files[@]}"}; do
         base="$(basename "$f")"
@@ -398,6 +460,32 @@ deploy_npm_confs() {
         fi
     done
 
+    # 零重载短路：无陈旧文件且所有生成文件与目标目录字节一致时直接返回
+    if [ "${#stale_files[@]}" -eq 0 ] && [ "${#new_files[@]}" -gt 0 ]; then
+        local all_unchanged=1
+        for nf in "${new_files[@]}"; do
+            nf_base="$(basename "$nf")"
+            if [ ! -f "${target_out_dir}/${nf_base}" ] || ! cmp -s -- "$nf" "${target_out_dir}/${nf_base}"; then
+                all_unchanged=0
+                break
+            fi
+        done
+        if [ "$all_unchanged" -eq 1 ]; then
+            if [ "$auto_detected_cfg_changed" -eq 1 ]; then
+                [ -n "$detected_new_out_dir" ] && NPM_OUT_DIR="$detected_new_out_dir"
+                [ -n "$detected_new_include_prefix" ] && NPM_INCLUDE_PREFIX="$detected_new_include_prefix"
+                save_config || true
+            fi
+            log_ok "NPM 规则无变更，跳过重载"
+            return 0
+        fi
+    fi
+
+    if [ "${#existing_files[@]}" -gt 0 ]; then
+        cp -a "${existing_files[@]}" "$backup_dir/" || return 1
+    fi
+
+    # 检查并清理陈旧/已删除的受管 .conf 文件（单次扫描全量引用映射表，循环内 O(1) 查表）
     if [ "${#stale_files[@]}" -gt 0 ]; then
         local -A ref_map=()
         local ref_tmp=""
@@ -435,9 +523,9 @@ deploy_npm_confs() {
             for f in "${stale_files[@]}"; do
                 kept_stale_names+=("$(basename "$f")")
             done
-            log_warn "未检测到 NPM/Nginx 站点配置目录，为防误删已保守保留旧规则文件: ${kept_stale_names[*]}（如需自动清理，请确保宿主机挂载完整 /data 目录或显式设置 SETIP_NPM_PROXY_HOST_DIR）"
+            log_warn "未检测到站点配置目录，保留旧规则文件: ${kept_stale_names[*]}"
         else
-            local stem refs saved_bak=""
+            local stem refs
             for f in "${stale_files[@]}"; do
                 base="$(basename "$f")"
                 [[ "$base" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] || continue
@@ -445,19 +533,15 @@ deploy_npm_confs() {
                 if [ -n "$refs" ]; then
                     stem="${base%.conf}"
                     if [ "$NPM_ALL_PROVINCES" != "yes" ] && [[ "${stem,,}" =~ ^[a-z]{2}$ ]] && [ -n "${PROV_SHORT_TO_CODE[${stem,,}]:-}" ]; then
-                        log_warn "保留单省规则文件 ${base}：检测到站点配置仍在引用 (${refs})；注意：关闭 NPM_ALL_PROVINCES 后该文件将停止自动更新！如需保持自动更新，请在菜单 3 -> 7 重新开启全 34 省生成或将其添加为自定义组。"
+                        log_warn "保留 ${base}（站点引用中: ${refs}，已关闭全 34 省将停止更新）"
                     else
-                        log_warn "保留旧规则文件 ${base}：检测到 NPM 站点配置仍在引用 (${refs})！请先在 NPM 面板更新引用路径，避免 Nginx 报错。"
+                        log_warn "保留旧规则 ${base}（站点引用中: ${refs}）"
                     fi
                 else
                     if ! rm -f -- "$f"; then
-                        log_err "删除旧 NPM 规则文件失败: ${base}，正在自动回滚 ${target_out_dir} ..."
-                        if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
-                            log_warn "已回滚到之前的 NPM 规则文件，请检查目录权限"
-                        else
-                            saved_bak="$(_persist_failed_npm_backup "$backup_dir" || true)"
-                            log_err "自动回滚 NPM 规则文件失败，备份已转存保留于 ${saved_bak:-$backup_dir}"
-                        fi
+                        _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
+                            "删除旧 NPM 规则文件失败: ${base}，正在自动回滚 ${target_out_dir} ..." \
+                            "已回滚到之前的 NPM 规则文件，请检查目录权限"
                         return 1
                     fi
                     log_info "已清理未被引用的旧 NPM 文件: ${base}"
@@ -468,14 +552,9 @@ deploy_npm_confs() {
 
     if [ "${#new_files[@]}" -gt 0 ]; then
         if ! cp -a "${new_files[@]}" "$target_out_dir/"; then
-            log_err "部署新 NPM 规则文件至 ${target_out_dir} 失败，正在自动回滚..."
-            if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
-                log_warn "已回滚到之前的 NPM 规则文件，请检查磁盘空间与目录权限"
-            else
-                local saved_cp_bak=""
-                saved_cp_bak="$(_persist_failed_npm_backup "$backup_dir" || true)"
-                log_err "自动回滚 NPM 规则文件失败，备份已转存保留于 ${saved_cp_bak:-$backup_dir}"
-            fi
+            _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
+                "部署新 NPM 规则文件至 ${target_out_dir} 失败，正在自动回滚..." \
+                "已回滚到之前的 NPM 规则文件，请检查磁盘空间与目录权限"
             return 1
         fi
     fi
@@ -489,13 +568,13 @@ deploy_npm_confs() {
                 if "$runtime" exec "$container" nginx -s reload 9>&-; then
                     log_ok "NPM (${runtime}:${container}) 配置校验通过并已重载"
                 else
-                    log_warn "NPM (${runtime}:${container}) 配置校验通过，但 nginx -s reload 执行失败（请检查容器内 Nginx 进程状态）"
+                    log_warn "NPM (${runtime}:${container}) 配置校验通过，但 nginx -s reload 执行失败"
                 fi
                 # 容器内挂载可达性探针（仅告警不阻断）
                 local probe_prefix="${eff_include_prefix:-/data/geoip}"
                 local probe_file="${probe_prefix%/}/china.conf"
                 if ! "$runtime" exec "$container" test -f "$probe_file" >/dev/null 2>&1 9>&-; then
-                    log_warn "容器 '${container}' 内未找到 ${probe_file}：宿主机规则目录 (${target_out_dir}) 与容器内 NPM_INCLUDE_PREFIX (${probe_prefix}) 可能映射不一致，请核对容器挂载配置！"
+                    log_warn "容器 '${container}' 内未找到 ${probe_file}，请核对目录映射 (${target_out_dir} -> ${probe_prefix})"
                 fi
             else
                 check_ok=0
@@ -504,13 +583,25 @@ deploy_npm_confs() {
             log_info "未检测到运行中的 ${runtime} 容器 '${container}'，.conf 文件已写入 ${target_out_dir}"
         fi
     elif [ "$runtime" = "native" ]; then
+        local nginx_bin=""
         if command -v nginx >/dev/null 2>&1; then
+            nginx_bin="$(command -v nginx)"
+        else
+            local cand_ngx=""
+            for cand_ngx in /www/server/nginx/sbin/nginx /usr/local/openresty/nginx/sbin/nginx; do
+                if [ -x "$cand_ngx" ]; then
+                    nginx_bin="$cand_ngx"
+                    break
+                fi
+            done
+        fi
+        if [ -n "$nginx_bin" ]; then
             reload_needed=1
-            if nginx -t 9>&-; then
-                if nginx -s reload 2>/dev/null 9>&-; then
+            if "$nginx_bin" -t 9>&-; then
+                if "$nginx_bin" -s reload 2>/dev/null 9>&-; then
                     log_ok "原生 Nginx 配置校验通过并已重载"
                 else
-                    log_warn "原生 Nginx 配置校验通过，但 nginx -s reload 失败（Nginx 服务可能未启动），.conf 文件已写入 ${target_out_dir}"
+                    log_warn "原生 Nginx 配置校验通过，但 nginx -s reload 失败，.conf 文件已写入 ${target_out_dir}"
                 fi
             else
                 check_ok=0
@@ -523,14 +614,9 @@ deploy_npm_confs() {
     fi
 
     if [ "$reload_needed" -eq 1 ] && [ "$check_ok" -eq 0 ]; then
-        log_err "Nginx 配置校验失败，正在自动回滚 ${target_out_dir} ..."
-        if _restore_npm_backup "$target_out_dir" "$backup_dir"; then
-            log_warn "已回滚到之前的 NPM 规则文件，请检查 NPM 配置"
-        else
-            local saved_ngx_bak=""
-            saved_ngx_bak="$(_persist_failed_npm_backup "$backup_dir" || true)"
-            log_err "自动回滚 NPM 规则文件失败，备份已转存保留于 ${saved_ngx_bak:-$backup_dir}"
-        fi
+        _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
+            "Nginx 配置校验失败，正在自动回滚 ${target_out_dir} ..." \
+            "已回滚到之前的 NPM 规则文件，请检查 NPM 配置"
         return 1
     fi
 
@@ -562,6 +648,7 @@ show_npm_cheatsheet() {
     known_geoip_confs[china.conf]=1
     known_geoip_confs[cn.conf]=1
     known_geoip_confs[allow.conf]=1
+    known_geoip_confs[cloudflare-realip.conf]=1
     local p_item p_short
     for p_item in "${PROVINCE_LIST[@]}"; do
         IFS='|' read -r _ _ _ p_short <<< "$p_item"
@@ -599,17 +686,16 @@ show_npm_cheatsheet() {
     local has_pending=0
     local fname suffix ref_n
 
-    printf '\n%s==================== NPM 面板引用清单 ====================%s\n' "$C_CYAN" "$C_RESET"
+    printf '\n%s--- NPM 引用清单 ---%s\n' "$C_CYAN" "$C_RESET"
     if [ "$ENABLE_NPM" != "yes" ]; then
-        printf '%s[注意] 当前 NPM 规则开关为关闭状态，以下引用清单仅作预览；请先在菜单 3 开启 NPM 并确认生效（或主菜单选 5 同步应用）。%s\n\n' "$C_YELLOW" "$C_RESET"
+        printf '%sNPM: 已关闭（预览）%s\n' "$C_YELLOW" "$C_RESET"
     elif module_is_dirty npm; then
-        printf '%s[提示] 当前 NPM 规则配置有未应用的更改，请在菜单 3 确认生效或执行 setip apply --npm 更新磁盘文件。%s\n\n' "$C_YELLOW" "$C_RESET"
+        printf '%s状态: 待应用%s\n' "$C_YELLOW" "$C_RESET"
     fi
-    printf '在 NPM 后台 -> Proxy Hosts -> 目标域名 -> Advanced -> Custom Nginx Configuration 中粘贴:\n\n'
 
-    printf '%s[内置全国规则]%s\n' "$C_BOLD" "$C_RESET"
+    printf '%s[内置规则]%s\n' "$C_BOLD" "$C_RESET"
     local builtin_item builtin_name builtin_desc builtin_pad
-    for builtin_item in "china|   |仅允许中国大陆（不含港澳台）" "cn|      |允许中国（含港澳台）"; do
+    for builtin_item in "china|   |中国大陆" "cn|      |中国含港澳台"; do
         IFS='|' read -r builtin_name builtin_pad builtin_desc <<< "$builtin_item"
         fname="${builtin_name}.conf"
         suffix=""
@@ -619,18 +705,30 @@ show_npm_cheatsheet() {
         fi
         ref_n="${ref_counts[$fname]:-0}"
         if [ "$ref_n" -gt 0 ]; then
-            suffix="${suffix} (已被 ${ref_n} 个站点引用)"
+            suffix="${suffix} (${ref_n} 个站点)"
         fi
         printf '  include %s/%s;%s # %s%s\n' "${inc_prefix%/}" "$fname" "$builtin_pad" "$builtin_desc" "$suffix"
     done
+    if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
+        fname="cloudflare-realip.conf"
+        suffix=""
+        if [ ! -f "${out_dir%/}/${fname}" ]; then
+            suffix="${suffix} [待生成]"
+            has_pending=1
+        fi
+        ref_n="${ref_counts[$fname]:-0}"
+        if [ "$ref_n" -gt 0 ]; then
+            suffix="${suffix} (${ref_n} 个站点)"
+        fi
+        printf '  include %s/%s; # Cloudflare Real-IP%s\n' "${inc_prefix%/}" "$fname" "$suffix"
+        printf '  %s[!] 开启 CF 还原需限制源站 443 仅允许 CF 回源%s\n' "$C_YELLOW" "$C_RESET"
+    fi
     printf '\n'
 
-    local r codes target has_custom=0 max_custom_len=10
+    local r codes target r_state has_custom=0 max_custom_len=10
     for r in ${RULES[@]+"${RULES[@]}"}; do
         [ -z "${r//[[:space:]]/}" ] && continue
-        IFS='|' read -r codes target <<< "$r"
-        target="$(trim_str "${target:-}")"
-        [ -z "$target" ] && continue
+        _parse_fw_rule "$r" codes target r_state || continue
         if ! is_port_target "$target"; then
             fname="${target}.conf"
             if [ "${#fname}" -gt "$max_custom_len" ]; then
@@ -642,12 +740,10 @@ show_npm_cheatsheet() {
     local custom_pad_len custom_pad
     for r in ${RULES[@]+"${RULES[@]}"}; do
         [ -z "${r//[[:space:]]/}" ] && continue
-        IFS='|' read -r codes target <<< "$r"
-        target="$(trim_str "${target:-}")"
-        [ -z "$target" ] && continue
+        _parse_fw_rule "$r" codes target r_state || continue
         if ! is_port_target "$target"; then
             if [ "$has_custom" -eq 0 ]; then
-                printf '%s[自定义多省合并组]%s\n' "$C_BOLD" "$C_RESET"
+                printf '%s[自定义组]%s\n' "$C_BOLD" "$C_RESET"
                 has_custom=1
             fi
             fname="${target}.conf"
@@ -655,8 +751,10 @@ show_npm_cheatsheet() {
                 known_geoip_confs[$fname]=1
             fi
             suffix=""
-            if [ ! -f "${out_dir%/}/${fname}" ]; then
-                suffix="${suffix} [待生成]"
+            if [ "$r_state" = "off" ]; then
+                suffix=" [停用]"
+            elif [ ! -f "${out_dir%/}/${fname}" ]; then
+                suffix=" [待生成]"
                 has_pending=1
             fi
             ref_n=0
@@ -664,7 +762,7 @@ show_npm_cheatsheet() {
                 ref_n="${ref_counts[$fname]:-0}"
             fi
             if [ "$ref_n" -gt 0 ]; then
-                suffix="${suffix} (已被 ${ref_n} 个站点引用)"
+                suffix="${suffix} (${ref_n} 个站点)"
             fi
             custom_pad_len=$((max_custom_len - ${#fname} + 3))
             printf -v custom_pad '%*s' "$custom_pad_len" ''
@@ -676,7 +774,7 @@ show_npm_cheatsheet() {
     fi
 
     if [ "$NPM_ALL_PROVINCES" = "yes" ]; then
-        printf '%s[单省规则（已开启全 34 省生成，均使用 2 位拼音简码）]%s\n' "$C_BOLD" "$C_RESET"
+        printf '%s[单省规则]%s\n' "$C_BOLD" "$C_RESET"
         local item name short
         local prov_has_extra=0
         for item in "${PROVINCE_LIST[@]}"; do
@@ -717,14 +815,14 @@ show_npm_cheatsheet() {
                 fi
                 ref_n="${ref_counts[$fname]:-0}"
                 if [ "$ref_n" -gt 0 ]; then
-                    suffix="${suffix} (已被 ${ref_n} 个站点引用)"
+                    suffix="${suffix} (${ref_n} 个站点)"
                 fi
                 printf '  include %s/%s;    # %s%s\n' "${inc_prefix%/}" "$fname" "$name" "$suffix"
             done
         fi
         printf '\n'
     else
-        printf '%s[提示]%s 全 34 省自动生成当前为关闭状态，可在「菜单 3 -> 7」中开启。\n\n' "$C_YELLOW" "$C_RESET"
+        printf '单省规则: 已关闭\n\n'
     fi
 
     # 汇总当前被站点引用的 GeoIP .conf（过滤非 GeoIP 的 Nginx 公共 include）
@@ -739,23 +837,16 @@ show_npm_cheatsheet() {
         if [ "${#matched_ref_keys[@]}" -gt 0 ]; then
             local -a sorted_ref_keys=()
             mapfile -t sorted_ref_keys < <(printf '%s\n' "${matched_ref_keys[@]}" | LC_ALL=C sort)
-            printf '%s[站点引用汇总]%s\n' "$C_BOLD" "$C_RESET"
+            printf '%s[站点引用]%s\n' "$C_BOLD" "$C_RESET"
             for k in "${sorted_ref_keys[@]}"; do
-                printf '  %s <- %s (共 %d 个站点)\n' "$k" "${ref_files[$k]:-}" "${ref_counts[$k]:-0}"
+                printf '  %s <- %s (%d 个站点)\n' "$k" "${ref_files[$k]:-}" "${ref_counts[$k]:-0}"
             done
             printf '\n'
         fi
     fi
 
-    printf '%s[注意事项]%s\n' "$C_YELLOW" "$C_RESET"
-    printf '  1. 宿主机规则目录: %s（容器内映射: %s）\n' "$NPM_OUT_DIR" "$NPM_INCLUDE_PREFIX"
+    printf '规则目录: %s（映射: %s）\n' "$NPM_OUT_DIR" "$NPM_INCLUDE_PREFIX"
     if [ "$has_pending" -eq 1 ]; then
-        printf '  2. 标注 [待生成] 的规则文件尚未写入磁盘，请先在菜单 3 确认生效或在主菜单选 5（或执行 setip apply --npm）后再粘贴至 NPM。\n'
-        printf '  3. 若域名套用了 Cloudflare CDN 代理，需先在 Nginx 配置 set_real_ip_from 还原真实客户端 IP，\n'
-        printf '     或直接使用 Cloudflare WAF 地区规则，否则 allow/deny 匹配的是 CF 节点 IP。\n'
-    else
-        printf '  2. 若域名套用了 Cloudflare CDN 代理，需先在 Nginx 配置 set_real_ip_from 还原真实客户端 IP，\n'
-        printf '     或直接使用 Cloudflare WAF 地区规则，否则 allow/deny 匹配的是 CF 节点 IP。\n'
+        printf '%s待生成规则需应用后写入磁盘%s\n' "$C_YELLOW" "$C_RESET"
     fi
-    printf '==========================================================\n'
 }

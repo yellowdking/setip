@@ -7,9 +7,15 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="1.3.1"
+SETIP_VERSION="1.4.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
+_SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
+SETIP_BASE_URL_MIRRORS="${SETIP_BASE_URL_MIRRORS:-}"
+SETIP_GH_MIRROR="${SETIP_GH_MIRROR:-}"
+SETIP_UPDATE_SHA256_URL="${SETIP_UPDATE_SHA256_URL:-}"
+SETIP_CF_V4_URL="${SETIP_CF_V4_URL:-https://www.cloudflare.com/ips-v4}"
+SETIP_CF_V6_URL="${SETIP_CF_V6_URL:-https://www.cloudflare.com/ips-v6}"
 
 # 可通过环境变量覆盖，便于无 root 隔离测试
 SETIP_DIR="${SETIP_DIR:-/opt/geoip}"
@@ -35,6 +41,9 @@ PF_LOG_FILE="${SETIP_DIR}/pf-dns.log"
 APPLIED_STATE_FILE="${SETIP_DIR}/.applied_state"
 FW_UNCONFIRMED_FILE="${SETIP_DIR}/.fw_unconfirmed"
 FW_LAST_GOOD_FILE="${SETIP_DIR}/.fw_last_good.json"
+PAUSE_FW_FILE="${SETIP_DIR}/.pause_fw"
+PAUSE_PF_FILE="${SETIP_DIR}/.pause_pf"
+PREV_BIN_FILE="${SETIP_DIR}/.setip.prev"
 LOCK_FILE="${SETIP_DIR}/.setip.lock"
 IP_CACHE_TTL="${SETIP_IP_CACHE_TTL:-604800}"
 
@@ -43,7 +52,12 @@ PF_NFT_TABLE="setip_forward"
 PF_CONNMARK="0x5e710000"
 PF_CONNMARK_MASK="0xffff0000"
 SYSTEMD_UNIT="setip-geoip.service"
-SYSCTL_PF_FILE="${SETIP_SYSCTL_DIR}/99-setip-forward.conf"
+SYSTEMD_UPDATE_SERVICE="setip-update.service"
+SYSTEMD_UPDATE_TIMER="setip-update.timer"
+SYSTEMD_PF_SERVICE="setip-pf-refresh.service"
+SYSTEMD_PF_TIMER="setip-pf-refresh.timer"
+SYSCTL_PF_FILE="${SETIP_SYSCTL_DIR}/99-zzz-setip-forward.conf"
+LEGACY_SYSCTL_PF_FILE="${SETIP_SYSCTL_DIR}/99-setip-forward.conf"
 CRON_TAG="# setip-geoip-auto-update"
 PF_CRON_TAG="# setip-pf-dns-refresh"
 
@@ -57,6 +71,7 @@ NPM_CONTAINER="npm"
 NPM_OUT_DIR="/opt/npm/data/geoip"
 NPM_INCLUDE_PREFIX="/data/geoip"
 NPM_ALL_PROVINCES="yes"
+NPM_CF_REALIP="no"
 ENABLE_FW="yes"
 LOCAL_ALLOW="yes"
 IPV6_MODE="drop"
@@ -99,6 +114,7 @@ DETECTED_NPM_MOUNT_TYPE=""
 # 临时目录清理列表与异常退出锁回收
 CLEANUP_DIRS=()
 _SETIP_LOCK_DEPTH=0
+_SETIP_LOCK_FD=""
 cleanup_temp() {
     local d
     for d in ${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}; do
@@ -109,10 +125,18 @@ cleanup_temp() {
     CLEANUP_DIRS=()
     if [ "${_SETIP_LOCK_DEPTH:-0}" -gt 0 ]; then
         _SETIP_LOCK_DEPTH=0
-        if command -v flock >/dev/null 2>&1; then
-            flock -u 9 2>/dev/null || true
+        local lock_fd="${_SETIP_LOCK_FD:-9}"
+        if [[ "$lock_fd" =~ ^[0-9]+$ ]]; then
+            if command -v flock >/dev/null 2>&1; then
+                flock -u "$lock_fd" 2>/dev/null || true
+            fi
+            if [ "$lock_fd" -eq 9 ]; then
+                exec 9>&- 2>/dev/null || true
+            else
+                exec {lock_fd}>&- 2>/dev/null || true
+            fi
         fi
-        exec 9>&- 2>/dev/null || true
+        _SETIP_LOCK_FD=""
     fi
 }
 _cleanup_on_signal() {
@@ -347,20 +371,19 @@ format_regions_display() {
     printf '%s' "$out"
 }
 
-# 显示美观的多列中文 34 省菜单（支持 compact 紧凑提示与 full 完整列表）
+# 显示多列中文 34 省菜单（支持 compact 与 full 列表）
 print_province_table() {
     local mode="${1:-full}"
     if [ "$mode" = "compact" ]; then
-        printf '\n%s=== 地区快捷提示（支持序号 1-34 / 简码 / 中文省名 / 6位代码，逗号或空格分隔）===%s\n' "$C_CYAN" "$C_RESET"
-        printf '  常用: %schina%s(中国大陆)  %scn%s(含港澳台)  %sbj%s(北京)  %ssh%s(上海)  %sgd%s(广东)  %szj%s(浙江)  %sjs%s(江苏)\n' \
+        printf '\n%s常用地区:%s\n' "$C_CYAN" "$C_RESET"
+        printf '  %schina%s(中国大陆)  %scn%s(含港澳台)  %sbj%s(北京)  %ssh%s(上海)  %sgd%s(广东)  %szj%s(浙江)  %sjs%s(江苏)\n' \
             "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
-        printf '        %ssc%s(四川)  %shb%s(湖北)  %sgx%s(广西)  %sfj%s(福建)  %ssd%s(山东)  %shk%s(香港)  %stw%s(台湾)\n' \
+        printf '  %ssc%s(四川)  %shb%s(湖北)  %sgx%s(广西)  %sfj%s(福建)  %ssd%s(山东)  %shk%s(香港)  %stw%s(台湾)\n' \
             "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
-        printf '  示例: gx  |  20,17,19  |  广西,湖北,广东  |  450000  |  china\n'
-        printf '  %s提示: 输入 ? 展开全部 34 省列表，输入 q 取消%s\n\n' "$C_DIM" "$C_RESET"
+        printf '  %s? 全表 | q 取消%s\n\n' "$C_DIM" "$C_RESET"
         return 0
     fi
-    printf '\n%s=== 中国 34 省级地区列表（可混用序号 / 简码 / 中文名 / 6位代码，逗号或空格分隔）===%s\n' "$C_CYAN" "$C_RESET"
+    printf '\n%s=== 34 省列表 ===%s\n' "$C_CYAN" "$C_RESET"
     local rows=9 r c idx item num name short cell pad
     for ((r = 0; r < rows; r++)); do
         for ((c = 0; c < 4; c++)); do
@@ -380,8 +403,7 @@ print_province_table() {
         printf '\n'
     done
     printf '%s--------------------------------------------------------------------------%s\n' "$C_DIM" "$C_RESET"
-    printf '  %schina%s) 中国大陆（不含港澳台）      %scn%s) 中国（含港澳台）\n' "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
-    printf '  示例: 20,17,19  或  gx,hb,gd  或  广西,湖北,广东  或  450000  或  china\n\n'
+    printf '  %schina%s) 中国大陆      %scn%s) 中国含港澳台\n\n' "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
 }
 
 # ==================== 权限与依赖检查 ====================
@@ -400,8 +422,12 @@ ensure_dependencies() {
         return 0
     fi
     local -a missing_cmds=()
+    local -a required_cmds=(curl python3 nft)
+    if ! { [ "$SETIP_SKIP_SYSTEMD" != "1" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }; then
+        required_cmds+=(crontab)
+    fi
     local cmd
-    for cmd in curl python3 nft crontab; do
+    for cmd in "${required_cmds[@]}"; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             missing_cmds+=("$cmd")
         fi
@@ -505,6 +531,7 @@ _reset_config_defaults() {
     NPM_OUT_DIR="/opt/npm/data/geoip"
     NPM_INCLUDE_PREFIX="/data/geoip"
     NPM_ALL_PROVINCES="yes"
+    NPM_CF_REALIP="no"
     ENABLE_FW="yes"
     LOCAL_ALLOW="yes"
     IPV6_MODE="drop"
@@ -536,9 +563,19 @@ _source_conf_file_safe() {
     local _orig_applied="$APPLIED_STATE_FILE"
     local _orig_unconf="$FW_UNCONFIRMED_FILE"
     local _orig_last_good="$FW_LAST_GOOD_FILE"
+    local _orig_pause_fw="$PAUSE_FW_FILE"
+    local _orig_pause_pf="$PAUSE_PF_FILE"
+    local _orig_prev_bin="$PREV_BIN_FILE"
     local _orig_lock="$LOCK_FILE"
     local _orig_nft_tbl="$NFT_TABLE"
     local _orig_pf_tbl="$PF_NFT_TABLE"
+    local _orig_sysctl_pf="$SYSCTL_PF_FILE"
+    local _orig_legacy_sysctl_pf="$LEGACY_SYSCTL_PF_FILE"
+    local _orig_systemd_unit="$SYSTEMD_UNIT"
+    local _orig_systemd_upd_svc="$SYSTEMD_UPDATE_SERVICE"
+    local _orig_systemd_upd_tmr="$SYSTEMD_UPDATE_TIMER"
+    local _orig_systemd_pf_svc="$SYSTEMD_PF_SERVICE"
+    local _orig_systemd_pf_tmr="$SYSTEMD_PF_TIMER"
 
     _reset_config_defaults
 
@@ -593,9 +630,19 @@ _source_conf_file_safe() {
     APPLIED_STATE_FILE="$_orig_applied"
     FW_UNCONFIRMED_FILE="$_orig_unconf"
     FW_LAST_GOOD_FILE="$_orig_last_good"
+    PAUSE_FW_FILE="$_orig_pause_fw"
+    PAUSE_PF_FILE="$_orig_pause_pf"
+    PREV_BIN_FILE="$_orig_prev_bin"
     LOCK_FILE="$_orig_lock"
     NFT_TABLE="$_orig_nft_tbl"
     PF_NFT_TABLE="$_orig_pf_tbl"
+    SYSCTL_PF_FILE="$_orig_sysctl_pf"
+    LEGACY_SYSCTL_PF_FILE="$_orig_legacy_sysctl_pf"
+    SYSTEMD_UNIT="$_orig_systemd_unit"
+    SYSTEMD_UPDATE_SERVICE="$_orig_systemd_upd_svc"
+    SYSTEMD_UPDATE_TIMER="$_orig_systemd_upd_tmr"
+    SYSTEMD_PF_SERVICE="$_orig_systemd_pf_svc"
+    SYSTEMD_PF_TIMER="$_orig_systemd_pf_tmr"
 
     if [ "$src_rc" -ne 0 ]; then
         _reset_config_defaults
@@ -623,6 +670,7 @@ save_config() {
         printf 'NPM_OUT_DIR="%s"\n' "$(escape_conf_val "$NPM_OUT_DIR")"
         printf 'NPM_INCLUDE_PREFIX="%s"\n' "$(escape_conf_val "$NPM_INCLUDE_PREFIX")"
         printf 'NPM_ALL_PROVINCES="%s"\n' "$(escape_conf_val "$NPM_ALL_PROVINCES")"
+        printf 'NPM_CF_REALIP="%s"\n' "$(escape_conf_val "$NPM_CF_REALIP")"
         printf '\n'
         printf '# 防火墙配置\n'
         printf 'ENABLE_FW="%s"\n' "$(escape_conf_val "$ENABLE_FW")"
@@ -710,6 +758,16 @@ load_config_readonly() {
 }
 
 # ==================== 公共输入、提示与会话状态辅助 ====================
+_trim_var() {
+    local __tv_name="${1:-}"
+    [[ "$__tv_name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    local __tv_val="${!__tv_name-}"
+    __tv_val="${__tv_val//$'\r'/}"
+    __tv_val="${__tv_val#"${__tv_val%%[![:space:]]*}"}"
+    __tv_val="${__tv_val%"${__tv_val##*[![:space:]]}"}"
+    printf -v "$__tv_name" '%s' "$__tv_val"
+}
+
 trim_str() {
     local v="${1:-}"
     v="${v//$'\r'/}"
@@ -836,13 +894,141 @@ prompt_select_index() {
                 fi
             fi
         fi
-        log_err "编号无效，请输入 1-${_psi_max} 之间的数字（输入 q 取消）"
+        log_err "编号无效 [1-${_psi_max}]"
+    done
+}
+
+# 多选 1..max 序号（支持 1, 1,3, 1-4, all, q）；合法时将排序去重 1-based 编号空格分隔输出到 stdout 返回 0，q/EOF 返回 2，参数非法返回 1
+prompt_select_indices() {
+    local _psi_prompt="${1:-}"
+    local _psi_max="${2:-0}"
+    [[ "$_psi_max" =~ ^[1-9][0-9]*$ ]] || return 1
+
+    local _psi_raw="" _psi_rc=0 _psi_norm="" _psi_tok=""
+    local _psi_s=0 _psi_e=0 _psi_k=0 _psi_sc="" _psi_ec="" _psi_num=0
+    local -a _psi_toks=() _psi_out=()
+    local -A _psi_seen=()
+    while true; do
+        _psi_rc=0
+        prompt_read _psi_raw "$_psi_prompt" "" 1 >&2 || _psi_rc=$?
+        if [ "$_psi_rc" -eq 1 ] || [ "$_psi_rc" -eq 2 ]; then
+            return 2
+        fi
+        _psi_norm="${_psi_raw//，/,}"
+        _psi_norm="${_psi_norm//、/,}"
+        _psi_norm="${_psi_norm//；/,}"
+        _psi_norm="${_psi_norm//;/,}"
+        _psi_norm="${_psi_norm//$'\t'/ }"
+        _psi_norm="${_psi_norm//,/ }"
+        _psi_toks=()
+        read -ra _psi_toks <<< "$_psi_norm" || true
+        if [ "${#_psi_toks[@]}" -eq 0 ]; then
+            log_err "编号无效 [1-${_psi_max}]"
+            continue
+        fi
+        _psi_seen=()
+        local _psi_valid=1
+        for _psi_tok in "${_psi_toks[@]}"; do
+            if [ "${_psi_tok,,}" = "all" ] || [ "$_psi_tok" = "*" ]; then
+                for ((_psi_k = 1; _psi_k <= _psi_max; _psi_k++)); do
+                    _psi_seen[$_psi_k]=1
+                done
+            elif [[ "$_psi_tok" =~ ^0*([1-9][0-9]*)$ ]]; then
+                _psi_sc="${BASH_REMATCH[1]}"
+                if [ "${#_psi_sc}" -gt 9 ]; then
+                    _psi_valid=0
+                    break
+                fi
+                _psi_num=$((10#$_psi_sc))
+                if [ "$_psi_num" -lt 1 ] || [ "$_psi_num" -gt "$_psi_max" ]; then
+                    _psi_valid=0
+                    break
+                fi
+                _psi_seen[$_psi_num]=1
+            elif [[ "$_psi_tok" =~ ^0*([1-9][0-9]*)-0*([1-9][0-9]*)$ ]]; then
+                _psi_sc="${BASH_REMATCH[1]}"
+                _psi_ec="${BASH_REMATCH[2]}"
+                if [ "${#_psi_sc}" -gt 9 ] || [ "${#_psi_ec}" -gt 9 ]; then
+                    _psi_valid=0
+                    break
+                fi
+                _psi_s=$((10#$_psi_sc))
+                _psi_e=$((10#$_psi_ec))
+                if [ "$_psi_s" -lt 1 ] || [ "$_psi_e" -gt "$_psi_max" ] || [ "$_psi_s" -gt "$_psi_e" ]; then
+                    _psi_valid=0
+                    break
+                fi
+                for ((_psi_k = _psi_s; _psi_k <= _psi_e; _psi_k++)); do
+                    _psi_seen[$_psi_k]=1
+                done
+            else
+                _psi_valid=0
+                break
+            fi
+        done
+        if [ "$_psi_valid" -eq 1 ] && [ "${#_psi_seen[@]}" -gt 0 ]; then
+            _psi_out=()
+            for ((_psi_k = 1; _psi_k <= _psi_max; _psi_k++)); do
+                if [ -n "${_psi_seen[$_psi_k]:-}" ]; then
+                    _psi_out+=("$_psi_k")
+                fi
+            done
+            printf '%s\n' "${_psi_out[*]}"
+            return 0
+        fi
+        log_err "编号无效 [1-${_psi_max}]"
     done
 }
 
 # ==================== 规则分类、端口与地址校验辅助 ====================
 escape_ere() {
-    printf '%s' "${1:-}" | sed 's/[][\.^$*+?{}()|]/\\&/g'
+    local s="${1:-}"
+    case "$s" in
+        *\\*|*.*|*\^*|*\$*|*\**|*+*|*\?*|*\(*|*\)*|*\[*|*\]*|*\{*|*\}*|*\|*) ;;
+        *) printf '%s' "$s"; return 0 ;;
+    esac
+    local out="" i ch len="${#s}"
+    for ((i = 0; i < len; i++)); do
+        ch="${s:i:1}"
+        case "$ch" in
+            \\|.|\^|\$|\*|\+|\?|\(|\)|\[|\]|\{|\}|\|) out+="\\${ch}" ;;
+            *) out+="$ch" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+_semver_cmp() {
+    local v1="${1:-0}" v2="${2:-0}"
+    v1="${v1#[vV]}"
+    v2="${v2#[vV]}"
+    local -a a1=() a2=()
+    IFS='.' read -ra a1 <<< "$v1" || true
+    IFS='.' read -ra a2 <<< "$v2" || true
+    local max="${#a1[@]}"
+    if [ "${#a2[@]}" -gt "$max" ]; then
+        max="${#a2[@]}"
+    fi
+    local i p1 p2 n1 n2
+    for ((i = 0; i < max; i++)); do
+        p1="${a1[$i]:-0}"
+        p2="${a2[$i]:-0}"
+        p1="${p1%%[^0-9]*}"
+        p2="${p2%%[^0-9]*}"
+        [ -n "$p1" ] || p1="0"
+        [ -n "$p2" ] || p2="0"
+        n1=$((10#$p1))
+        n2=$((10#$p2))
+        if [ "$n1" -lt "$n2" ]; then
+            printf '%s' "-1"
+            return 0
+        elif [ "$n1" -gt "$n2" ]; then
+            printf '%s' "1"
+            return 0
+        fi
+    done
+    printf '%s' "0"
+    return 0
 }
 
 strip_trailing_slash() {
@@ -944,7 +1130,9 @@ validate_npm_out_dir() {
     fi
     case "$p" in
         /etc/nginx|/etc/nginx/conf.d|/etc/nginx/sites-enabled|/etc/nginx/sites-available|/etc/nginx/modules-enabled|\
-        */nginx/proxy_host|*/nginx/redirection_host|*/nginx/dead_host|*/nginx/stream|*/nginx/custom)
+        */nginx/proxy_host|*/nginx/redirection_host|*/nginx/dead_host|*/nginx/stream|*/nginx/custom|\
+        */custom_nginx|*/openresty/conf/conf.d|*/nginx/conf/conf.d|\
+        /www/server/panel/vhost/nginx|/www/server/nginx/conf)
             return 1
             ;;
     esac
@@ -972,8 +1160,54 @@ validate_include_prefix() {
 }
 
 is_valid_port() {
-    local p="$1"
+    local p="${1:-}"
     [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ]
+}
+
+is_valid_port_or_range() {
+    local tok="${1:-}"
+    if is_valid_port "$tok"; then
+        return 0
+    fi
+    if [[ "$tok" =~ ^([1-9][0-9]{0,4})-([1-9][0-9]{0,4})$ ]]; then
+        local s="${BASH_REMATCH[1]}"
+        local e="${BASH_REMATCH[2]}"
+        if [ "$s" -ge 1 ] && [ "$e" -le 65535 ] && [ "$s" -le "$e" ]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+_parse_port_spec_bounds() {
+    local _ppsb_spec="${1:-}"
+    local _ppsb_svar="${2:-}"
+    local _ppsb_evar="${3:-}"
+    [[ "$_ppsb_svar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$_ppsb_evar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    local _ppsb_s=0 _ppsb_e=0
+    if is_valid_port "$_ppsb_spec"; then
+        _ppsb_s="$_ppsb_spec"
+        _ppsb_e="$_ppsb_spec"
+    elif [[ "$_ppsb_spec" =~ ^([1-9][0-9]{0,4})-([1-9][0-9]{0,4})$ ]]; then
+        _ppsb_s="${BASH_REMATCH[1]}"
+        _ppsb_e="${BASH_REMATCH[2]}"
+        if [ "$_ppsb_s" -lt 1 ] || [ "$_ppsb_e" -gt 65535 ] || [ "$_ppsb_s" -gt "$_ppsb_e" ]; then
+            return 1
+        fi
+    else
+        return 1
+    fi
+    printf -v "$_ppsb_svar" '%d' "$_ppsb_s"
+    printf -v "$_ppsb_evar" '%d' "$_ppsb_e"
+    return 0
+}
+
+_ports_overlap() {
+    local _po_a1=0 _po_a2=0 _po_b1=0 _po_b2=0
+    _parse_port_spec_bounds "${1:-}" _po_a1 _po_a2 || return 1
+    _parse_port_spec_bounds "${2:-}" _po_b1 _po_b2 || return 1
+    [ "$_po_a1" -le "$_po_b2" ] && [ "$_po_b1" -le "$_po_a2" ]
 }
 
 is_port_target() {
@@ -984,7 +1218,7 @@ is_port_target() {
     IFS=' ' read -ra toks <<< "$target" || true
     [ "${#toks[@]}" -eq 0 ] && return 1
     for t in "${toks[@]}"; do
-        if ! is_valid_port "$t"; then
+        if ! is_valid_port_or_range "$t"; then
             return 1
         fi
     done
@@ -1006,11 +1240,161 @@ is_valid_npm_group_name() {
         return 1
     fi
     case "${name,,}" in
-        china|cn|allow)
+        china|cn|allow|cloudflare-realip)
             return 1
             ;;
     esac
     if [ -n "${PROV_SHORT_TO_CODE[${name,,}]:-}" ] || [ -n "${PROV_CODE_TO_SHORT[${name,,}]:-}" ]; then
+        return 1
+    fi
+    return 0
+}
+
+_validate_extra_allow_v6() {
+    local tok="${1:-}"
+    local ip_part="" prefix_part="128"
+    if [[ "$tok" == */* ]]; then
+        if [[ "$tok" == */*/* ]]; then
+            log_err "无效的 IP/CIDR: ${tok}"
+            return 1
+        fi
+        ip_part="${tok%%/*}"
+        prefix_part="${tok#*/}"
+        if [ "$prefix_part" = "0" ]; then
+            log_err "EXTRA_ALLOW 禁止配置 /0 全网放行网段: ${tok}"
+            return 1
+        fi
+        if ! [[ "$prefix_part" =~ ^[1-9][0-9]*$ ]] || [ "$prefix_part" -gt 128 ]; then
+            log_err "无效的 IPv6 CIDR 掩码长度 (须为 1-128): ${tok}"
+            return 1
+        fi
+    else
+        ip_part="$tok"
+    fi
+
+    if [ -z "$ip_part" ] || ! [[ "$ip_part" =~ ^[0-9A-Fa-f:.]+$ ]] || [[ "$ip_part" == *:::* ]]; then
+        log_err "无效的 IPv6 地址/网段: ${tok}"
+        return 1
+    fi
+    if [[ "$ip_part" == :* && "$ip_part" != ::* ]] || [[ "$ip_part" == *: && "$ip_part" != *:: ]]; then
+        log_err "无效的 IPv6 地址/网段: ${tok}"
+        return 1
+    fi
+
+    local left="" right="" has_dcolon=0
+    if [[ "$ip_part" == *::* ]]; then
+        has_dcolon=1
+        left="${ip_part%%::*}"
+        right="${ip_part#*::}"
+        if [[ "$right" == *::* ]]; then
+            log_err "无效的 IPv6 地址/网段: ${tok}"
+            return 1
+        fi
+    else
+        left="$ip_part"
+    fi
+
+    local -a lparts=() rparts=()
+    if [ -n "$left" ]; then
+        IFS=':' read -ra lparts <<< "${left}:_END_" || { log_err "无效的 IPv6 地址/网段: ${tok}"; return 1; }
+        unset 'lparts[${#lparts[@]}-1]'
+    fi
+    if [ -n "$right" ]; then
+        IFS=':' read -ra rparts <<< "${right}:_END_" || { log_err "无效的 IPv6 地址/网段: ${tok}"; return 1; }
+        unset 'rparts[${#rparts[@]}-1]'
+    fi
+
+    local -a lhex=() rhex=()
+    local i tval o1=0 o2=0 o3=0 o4=0
+    local lcount="${#lparts[@]}" rcount="${#rparts[@]}"
+    for ((i = 0; i < lcount; i++)); do
+        tval="${lparts[$i]}"
+        if [ -z "$tval" ]; then
+            log_err "无效的 IPv6 地址/网段: ${tok}"
+            return 1
+        fi
+        if [[ "$tval" == *.* ]]; then
+            if [ "$has_dcolon" -ne 0 ] || [ "$i" -ne $((lcount - 1)) ] || ! is_ipv4_addr "$tval"; then
+                log_err "无效的 IPv6 地址/网段: ${tok}"
+                return 1
+            fi
+            IFS='.' read -r o1 o2 o3 o4 <<< "$tval"
+            lhex+=($(( (10#$o1 << 8) | 10#$o2 )) $(( (10#$o3 << 8) | 10#$o4 )))
+        elif [[ "$tval" =~ ^[0-9A-Fa-f]{1,4}$ ]]; then
+            lhex+=($((16#$tval)))
+        else
+            log_err "无效的 IPv6 地址/网段: ${tok}"
+            return 1
+        fi
+    done
+    for ((i = 0; i < rcount; i++)); do
+        tval="${rparts[$i]}"
+        if [ -z "$tval" ]; then
+            log_err "无效的 IPv6 地址/网段: ${tok}"
+            return 1
+        fi
+        if [[ "$tval" == *.* ]]; then
+            if [ "$i" -ne $((rcount - 1)) ] || ! is_ipv4_addr "$tval"; then
+                log_err "无效的 IPv6 地址/网段: ${tok}"
+                return 1
+            fi
+            IFS='.' read -r o1 o2 o3 o4 <<< "$tval"
+            rhex+=($(( (10#$o1 << 8) | 10#$o2 )) $(( (10#$o3 << 8) | 10#$o4 )))
+        elif [[ "$tval" =~ ^[0-9A-Fa-f]{1,4}$ ]]; then
+            rhex+=($((16#$tval)))
+        else
+            log_err "无效的 IPv6 地址/网段: ${tok}"
+            return 1
+        fi
+    done
+
+    local total=$(( ${#lhex[@]} + ${#rhex[@]} ))
+    if [ "$has_dcolon" -eq 1 ]; then
+        if [ "$total" -gt 7 ]; then
+            log_err "无效的 IPv6 地址/网段: ${tok}"
+            return 1
+        fi
+    elif [ "$total" -ne 8 ]; then
+        log_err "无效的 IPv6 地址/网段: ${tok}"
+        return 1
+    fi
+
+    local zeros=$(( 8 - total ))
+    local -a full=()
+    for tval in ${lhex[@]+"${lhex[@]}"}; do full+=("$tval"); done
+    for ((i = 0; i < zeros; i++)); do full+=(0); done
+    for tval in ${rhex[@]+"${rhex[@]}"}; do full+=("$tval"); done
+
+    local -a net_full=()
+    local rem="$prefix_part" bits mask all_zero=1
+    for ((i = 0; i < 8; i++)); do
+        if [ "$rem" -ge 16 ]; then
+            bits=16
+            rem=$((rem - 16))
+        elif [ "$rem" -gt 0 ]; then
+            bits="$rem"
+            rem=0
+        else
+            bits=0
+        fi
+        if [ "$bits" -eq 0 ]; then
+            mask=0
+        else
+            mask=$(( (0xFFFF << (16 - bits)) & 0xFFFF ))
+        fi
+        tval=$(( full[i] & mask ))
+        net_full+=("$tval")
+        if [ "$tval" -ne 0 ]; then
+            all_zero=0
+        fi
+    done
+
+    if [ "$all_zero" -eq 1 ]; then
+        log_err "EXTRA_ALLOW 不支持未指定 IPv6 地址段: ${tok}"
+        return 1
+    fi
+    if [ "${net_full[0]}" -ge 65280 ]; then
+        log_err "EXTRA_ALLOW 不支持 IPv6 多播地址段 ff00::/8: ${tok}"
         return 1
     fi
     return 0
@@ -1026,8 +1410,8 @@ validate_extra_allow() {
     for tok in ${toks[@]+"${toks[@]}"}; do
         [ -z "$tok" ] && continue
         if [[ "$tok" == *:* ]]; then
-            log_err "EXTRA_ALLOW 仅支持 IPv4 地址或网段，不支持 IPv6: ${tok}"
-            return 1
+            _validate_extra_allow_v6 "$tok" || return 1
+            continue
         fi
         if [[ "$tok" == */* ]]; then
             if [[ "$tok" == */*/* ]]; then
@@ -1127,48 +1511,184 @@ is_valid_pf_host() {
     return 0
 }
 
-# 检查某端口是否已在现有防火墙规则中存在（可选跳过索引 skip_idx）
+_parse_fw_rule() {
+    local __pfr_raw="${1:-}"
+    local __pfr_cvar="${2:-}"
+    local __pfr_tvar="${3:-}"
+    local __pfr_svar="${4:-}"
+    [[ "$__pfr_cvar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$__pfr_tvar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$__pfr_svar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    _trim_var __pfr_raw
+    [ -n "$__pfr_raw" ] || return 1
+    [[ "$__pfr_raw" != \#* ]] || return 1
+
+    local -a __pfr_parts=()
+    IFS='|' read -ra __pfr_parts <<< "${__pfr_raw}|_SETIP_END_" || return 1
+    local __pfr_n=$(( ${#__pfr_parts[@]} - 1 ))
+    if [ "$__pfr_n" -ne 2 ] && [ "$__pfr_n" -ne 3 ]; then
+        return 1
+    fi
+    local __pfr_codes="${__pfr_parts[0]}"
+    local __pfr_target="${__pfr_parts[1]}"
+    local __pfr_state="on"
+    _trim_var __pfr_codes
+    _trim_var __pfr_target
+    [ -n "$__pfr_codes" ] && [ -n "$__pfr_target" ] || return 1
+    if [ "$__pfr_n" -eq 3 ]; then
+        __pfr_state="${__pfr_parts[2]}"
+        _trim_var __pfr_state
+        __pfr_state="${__pfr_state,,}"
+        case "$__pfr_state" in
+            on|off) ;;
+            *) return 1 ;;
+        esac
+    fi
+    printf -v "$__pfr_cvar" '%s' "$__pfr_codes"
+    printf -v "$__pfr_tvar" '%s' "$__pfr_target"
+    printf -v "$__pfr_svar" '%s' "$__pfr_state"
+    return 0
+}
+
+_format_fw_rule() {
+    local codes="${1:-}"
+    local target="${2:-}"
+    local state="${3:-on}"
+    state="${state,,}"
+    if [ "$state" = "off" ]; then
+        printf '%s|%s|off' "$codes" "$target"
+    else
+        printf '%s|%s' "$codes" "$target"
+    fi
+}
+
+_parse_pf_rule() {
+    local __ppr_raw="${1:-}"
+    local __ppr_lvar="${2:-}"
+    local __ppr_hvar="${3:-}"
+    local __ppr_tvar="${4:-}"
+    local __ppr_pvar="${5:-}"
+    local __ppr_nvar="${6:-}"
+    local __ppr_svar="${7:-}"
+    [[ "$__ppr_lvar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$__ppr_hvar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$__ppr_tvar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$__ppr_pvar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$__ppr_nvar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    [[ "$__ppr_svar" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    _trim_var __ppr_raw
+    [ -n "$__ppr_raw" ] || return 1
+    [[ "$__ppr_raw" != \#* ]] || return 1
+
+    local -a __ppr_parts=()
+    IFS='|' read -ra __ppr_parts <<< "${__ppr_raw}|_SETIP_END_" || return 1
+    local __ppr_n=$(( ${#__ppr_parts[@]} - 1 ))
+    if [ "$__ppr_n" -lt 4 ] || [ "$__ppr_n" -gt 6 ]; then
+        return 1
+    fi
+    local __ppr_lport="${__ppr_parts[0]}"
+    local __ppr_thost="${__ppr_parts[1]}"
+    local __ppr_tport="${__ppr_parts[2]}"
+    local __ppr_proto="${__ppr_parts[3]}"
+    local __ppr_label=""
+    local __ppr_state="on"
+    _trim_var __ppr_lport
+    _trim_var __ppr_thost
+    _trim_var __ppr_tport
+    _trim_var __ppr_proto
+    __ppr_proto="${__ppr_proto,,}"
+    [ -n "$__ppr_lport" ] && [ -n "$__ppr_thost" ] && [ -n "$__ppr_tport" ] && [ -n "$__ppr_proto" ] || return 1
+    if [ "$__ppr_n" -ge 5 ]; then
+        __ppr_label="${__ppr_parts[4]}"
+        _trim_var __ppr_label
+    fi
+    if [ "$__ppr_n" -eq 6 ]; then
+        __ppr_state="${__ppr_parts[5]}"
+        _trim_var __ppr_state
+        __ppr_state="${__ppr_state,,}"
+        case "$__ppr_state" in
+            on|off) ;;
+            *) return 1 ;;
+        esac
+    fi
+    printf -v "$__ppr_lvar" '%s' "$__ppr_lport"
+    printf -v "$__ppr_hvar" '%s' "$__ppr_thost"
+    printf -v "$__ppr_tvar" '%s' "$__ppr_tport"
+    printf -v "$__ppr_pvar" '%s' "$__ppr_proto"
+    printf -v "$__ppr_nvar" '%s' "$__ppr_label"
+    printf -v "$__ppr_svar" '%s' "$__ppr_state"
+    return 0
+}
+
+_format_pf_rule() {
+    local lport="${1:-}"
+    local thost="${2:-}"
+    local tport="${3:-}"
+    local proto="${4:-}"
+    local label="${5:-}"
+    local state="${6:-on}"
+    state="${state,,}"
+    if [ "$state" = "off" ]; then
+        printf '%s|%s|%s|%s|%s|off' "$lport" "$thost" "$tport" "$proto" "$label"
+    else
+        printf '%s|%s|%s|%s|%s' "$lport" "$thost" "$tport" "$proto" "$label"
+    fi
+}
+
+# 检查某端口是否已在现有活跃防火墙规则中存在（可选跳过索引 skip_idx）
 port_exists_in_rules() {
     local check_port="$1"
     local skip_idx="${2:--1}"
-    local i r target norm_target t
+    local norm_check="" cp=""
+    norm_check="$(normalize_list_input "$check_port")"
+    local -a check_toks=()
+    IFS=' ' read -ra check_toks <<< "$norm_check" || true
+    [ "${#check_toks[@]}" -gt 0 ] || return 1
+
+    local i r _codes="" target="" state="" norm_target="" t=""
     local -a toks=()
     for ((i = 0; i < ${#RULES[@]}; i++)); do
         [ "$i" -eq "$skip_idx" ] && continue
         r="${RULES[$i]}"
-        IFS='|' read -r _ target <<< "$r"
+        _parse_fw_rule "$r" _codes target state || continue
+        [ "$state" = "off" ] && continue
         if is_port_target "$target"; then
             norm_target="$(normalize_list_input "$target")"
             IFS=' ' read -ra toks <<< "$norm_target" || true
             for t in ${toks[@]+"${toks[@]}"}; do
-                if [ "$t" = "$check_port" ]; then
-                    return 0
-                fi
+                for cp in "${check_toks[@]}"; do
+                    if _ports_overlap "$t" "$cp" || [ "$t" = "$cp" ]; then
+                        return 0
+                    fi
+                done
             done
         fi
     done
     return 1
 }
 
-# 从所有防火墙规则中移除指定端口（如 443 切换为 NPM 模式，或联动删除转发端口限制）
+# 从所有防火墙规则中移除指定端口（如 443 切换为 NPM 模式，或联动删除转发端口限制；保留规则状态）
 remove_port_from_fw_rules() {
     local rm_port="$1"
     local -a new_rules=()
-    local r codes target norm_target t
+    local r codes="" target="" state="" norm_target="" t=""
     local -a toks=() kept=()
     for r in ${RULES[@]+"${RULES[@]}"}; do
-        IFS='|' read -r codes target <<< "$r"
-        if is_port_target "$target"; then
-            norm_target="$(normalize_list_input "$target")"
-            IFS=' ' read -ra toks <<< "$norm_target" || true
-            kept=()
-            for t in ${toks[@]+"${toks[@]}"}; do
-                if [ "$t" != "$rm_port" ]; then
-                    kept+=("$t")
+        if _parse_fw_rule "$r" codes target state; then
+            if is_port_target "$target"; then
+                norm_target="$(normalize_list_input "$target")"
+                IFS=' ' read -ra toks <<< "$norm_target" || true
+                kept=()
+                for t in ${toks[@]+"${toks[@]}"}; do
+                    if [ "$t" != "$rm_port" ]; then
+                        kept+=("$t")
+                    fi
+                done
+                if [ "${#kept[@]}" -gt 0 ]; then
+                    new_rules+=("$(_format_fw_rule "$codes" "${kept[*]}" "$state")")
                 fi
-            done
-            if [ "${#kept[@]}" -gt 0 ]; then
-                new_rules+=("${codes}|${kept[*]}")
+            else
+                new_rules+=("$(_format_fw_rule "$codes" "$target" "$state")")
             fi
         else
             new_rules+=("$r")
@@ -1181,24 +1701,23 @@ remove_port_from_fw_rules() {
     return 0
 }
 
-# 按监听端口与协议检查端口转发规则冲突（可选跳过索引 skip_idx）
-# tcp 与 tcp/both 冲突；udp 与 udp/both 冲突；both 与任意同端口规则冲突
+# 按监听端口与协议检查活跃端口转发规则冲突（可选跳过索引 skip_idx）
+# tcp 与 tcp/both 冲突；udp 与 udp/both 冲突；both 与任意重叠端口规则冲突
 pf_port_proto_exists() {
     local check_port="${1:-}"
     local check_proto="${2:-both}"
     local skip_idx="${3:--1}"
     check_proto="${check_proto,,}"
-    local i r lport proto
+    local i r lport="" _thost="" _tport="" proto="" _label="" state=""
     for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
         [ "$i" -eq "$skip_idx" ] && continue
         r="${PF_RULES[$i]}"
         [ -z "$r" ] && continue
-        IFS='|' read -r lport _ _ proto _ <<< "$r"
-        lport="$(trim_str "$lport")"
-        proto="$(trim_str "$proto")"
+        _parse_pf_rule "$r" lport _thost _tport proto _label state || continue
+        [ "$state" = "off" ] && continue
         proto="${proto:-both}"
         proto="${proto,,}"
-        if [ "$lport" != "$check_port" ]; then
+        if ! _ports_overlap "$lport" "$check_port"; then
             continue
         fi
         case "$check_proto" in
@@ -1509,16 +2028,15 @@ _hash_stdin_sha256() {
     fi
 }
 
-_header_nft_table_exists() {
-    local fam="$1"
-    local tbl="$2"
+_nft_table_exists() {
+    local fam="${1:-}"
+    local tbl="${2:-}"
+    if [ -z "$fam" ] || [ -z "$tbl" ]; then
+        return 1
+    fi
     if [ "${_SETIP_NFT_SNAPSHOT_SET:-0}" = "1" ]; then
         [ -n "${_SETIP_NFT_TABLES_SNAPSHOT:-}" ] || return 1
         grep -qxF -- "table ${fam} ${tbl}" <<< "$_SETIP_NFT_TABLES_SNAPSHOT"
-        return $?
-    fi
-    if declare -F _nft_table_exists >/dev/null 2>&1; then
-        _nft_table_exists "$fam" "$tbl"
         return $?
     fi
     command -v nft >/dev/null 2>&1 || return 1
@@ -1528,11 +2046,299 @@ _header_nft_table_exists() {
     grep -qxF -- "table ${fam} ${tbl}" <<< "$tables_out"
 }
 
+_header_nft_table_exists() {
+    _nft_table_exists "${1:-}" "${2:-}"
+}
+
+_pause_file_for_module() {
+    case "${1:-}" in
+        fw) printf '%s' "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" ;;
+        pf) printf '%s' "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" ;;
+        *) return 1 ;;
+    esac
+}
+
+_read_pause_until() {
+    local pfile="${1:-}"
+    [ -f "$pfile" ] && [ -r "$pfile" ] || return 1
+    local line="" val=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            until=*)
+                val="${line#until=}"
+                _trim_var val
+                break
+                ;;
+        esac
+    done < "$pfile"
+    if [ "$val" = "-1" ] || [[ "$val" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$val"
+        return 0
+    fi
+    return 1
+}
+
+_is_module_paused() {
+    local pfile="" until=""
+    pfile="$(_pause_file_for_module "${1:-}")" || return 1
+    [ -f "$pfile" ] || return 1
+    if ! until="$(_read_pause_until "$pfile")"; then
+        rm -f -- "$pfile" 2>/dev/null || true
+        return 1
+    fi
+    if [ "$until" = "-1" ]; then
+        return 0
+    fi
+    local now=0
+    if ! printf -v now '%(%s)T' -1 2>/dev/null || ! [[ "$now" =~ ^[0-9]+$ ]]; then
+        now="$(date +%s 2>/dev/null || printf '0')"
+    fi
+    if [[ "$now" =~ ^[0-9]+$ ]] && [ "$now" -ge "$until" ]; then
+        rm -f -- "$pfile" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+_get_pause_remaining_str() {
+    local mod="${1:-}"
+    _is_module_paused "$mod" || return 1
+    local pfile="" until=""
+    pfile="$(_pause_file_for_module "$mod")" || return 1
+    until="$(_read_pause_until "$pfile")" || return 1
+    if [ "$until" = "-1" ]; then
+        printf '%s' "手动恢复"
+        return 0
+    fi
+    local now=0
+    if ! printf -v now '%(%s)T' -1 2>/dev/null || ! [[ "$now" =~ ^[0-9]+$ ]]; then
+        now="$(date +%s 2>/dev/null || printf '0')"
+    fi
+    local rem=$(( until - now ))
+    [ "$rem" -gt 0 ] || rem=1
+    local mins=$(( (rem + 59) / 60 ))
+    printf '剩余 %dm' "$mins"
+    return 0
+}
+
+read_pf_dns_tsv() {
+    local with_mtime="${1:-0}"
+    [ -s "$PF_DNS_STATE" ] || return 0
+
+    if [ "$with_mtime" = "1" ]; then
+        local ts="" mtime_str=""
+        ts="$(stat -c '%Y' "$PF_DNS_STATE" 2>/dev/null || stat -f '%m' "$PF_DNS_STATE" 2>/dev/null || true)"
+        if [[ "$ts" =~ ^[0-9]+$ ]]; then
+            if ! printf -v mtime_str '%(%Y-%m-%d %H:%M:%S)T' "$ts" 2>/dev/null; then
+                mtime_str="$ts"
+            fi
+            printf '__MTIME__\t%s\n' "$mtime_str"
+        fi
+    fi
+
+    local awk_rc=0
+    LC_ALL=C awk '
+    BEGIN { state = 0; n = 0; bad = 0; need_end = 0 }
+    {
+        line = $0
+        gsub(/\r/, "", line)
+        sub(/^[[:space:]]+/, "", line)
+        sub(/[[:space:]]+$/, "", line)
+        if (line == "") next
+        if (state == 0) {
+            if (line == "{}") { state = 2; next }
+            if (line == "{") { state = 1; next }
+            bad = 1; exit 42
+        }
+        if (state == 1) {
+            if (line == "}") {
+                if (need_end == 1) { bad = 1; exit 42 }
+                state = 2; next
+            }
+            if (need_end == 2) { bad = 1; exit 42 }
+            if (line ~ /^"[^"\\]*"[[:space:]]*:[[:space:]]*"[^"\\]*"[[:space:]]*,?$/) {
+                has_comma = (line ~ /,$/) ? 1 : 0
+                need_end = has_comma ? 1 : 2
+                sub(/^"/, "", line)
+                idx = index(line, "\"")
+                k = substr(line, 1, idx - 1)
+                rest = substr(line, idx + 1)
+                sub(/^[[:space:]]*:[[:space:]]*"/, "", rest)
+                sub(/"[[:space:]]*,?$/, "", rest)
+                v = rest
+                k = tolower(k)
+                sub(/\.+$/, "", k)
+                gsub(/\t/, " ", v)
+                sub(/^[[:space:]]+/, "", v)
+                sub(/[[:space:]]+$/, "", v)
+                if (k ~ /^[a-z0-9_.-]+$/ && v != "") {
+                    out[++n] = k "\t" v
+                    next
+                }
+            }
+            bad = 1; exit 42
+        }
+        bad = 1; exit 42
+    }
+    END {
+        if (bad || state != 2) exit 42
+        for (i = 1; i <= n; i++) print out[i]
+    }
+    ' "$PF_DNS_STATE" 2>/dev/null || awk_rc=$?
+
+    if [ "$awk_rc" -eq 0 ]; then
+        return 0
+    fi
+
+    PF_DNS_FILE="$PF_DNS_STATE" python3 - <<'PY' 2>/dev/null || true
+import json, os, re
+p = os.environ["PF_DNS_FILE"]
+key_re = re.compile(r"^[a-z0-9_.-]+$")
+try:
+    with open(p, encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if isinstance(k, str) and isinstance(v, str):
+                nk = k.strip().rstrip(".").lower()
+                nv = v.replace("\t", " ").replace("\r", "").replace("\n", "").strip()
+                if nk and nv and key_re.fullmatch(nk):
+                    print(f"{nk}\t{nv}")
+except Exception:
+    pass
+PY
+}
+
+declare -gA NFT_FW_PORT_COUNTERS=()
+declare -gA NFT_PF_RULE_COUNTERS=()
+
+refresh_nft_rule_counters() {
+    NFT_FW_PORT_COUNTERS=()
+    NFT_PF_RULE_COUNTERS=()
+    command -v nft >/dev/null 2>&1 || return 0
+
+    local k="" v=""
+    if _nft_table_exists inet "$NFT_TABLE"; then
+        while IFS=$'\t' read -r k v || [ -n "$k" ]; do
+            [ -n "$k" ] && NFT_FW_PORT_COUNTERS["$k"]="$v"
+        done < <(
+            nft list table inet "$NFT_TABLE" 2>/dev/null | LC_ALL=C awk '
+            function fmt_pkts(p) {
+                if (p >= 1000000) return sprintf("%.1fM", p / 1000000.0)
+                if (p >= 1000) return sprintf("%.1fK", p / 1000.0)
+                return sprintf("%d", p)
+            }
+            function fmt_bytes(b) {
+                if (b >= 1073741824) return sprintf("%.2f GB", b / 1073741824.0)
+                if (b >= 1048576) return sprintf("%.1f MB", b / 1048576.0)
+                if (b >= 1024) return sprintf("%.1f KB", b / 1024.0)
+                return sprintf("%d B", b)
+            }
+            /counter packets [0-9]+ bytes [0-9]+/ && /dport / && !/meta nfproto ipv6/ && /(tcp|udp) dport / {
+                line = $0
+                if (!match(line, /counter packets [0-9]+ bytes [0-9]+/)) next
+                cpart = substr(line, RSTART, RLENGTH)
+                split(cpart, ca, " ")
+                pkts = ca[3] + 0
+                bytes = ca[5] + 0
+                pos = index(line, " dport ")
+                if (pos <= 0) next
+                rest = substr(line, pos + 7)
+                if (substr(rest, 1, 1) == "{") {
+                    endb = index(rest, "}")
+                    if (endb <= 1) next
+                    dpart = substr(rest, 2, endb - 2)
+                } else {
+                    sp = index(rest, " ")
+                    dpart = (sp > 0 ? substr(rest, 1, sp - 1) : rest)
+                }
+                gsub(/[ \t]/, "", dpart)
+                n = split(dpart, pts, ",")
+                for (i = 1; i <= n; i++) {
+                    p = pts[i]
+                    if (p ~ /^[0-9]+(-[0-9]+)?$/) {
+                        pkts_map[p] += pkts
+                        bytes_map[p] += bytes
+                        ports[p] = 1
+                    }
+                }
+            }
+            END {
+                for (p in ports) {
+                    printf "%s\t%s pkts / %s\n", p, fmt_pkts(pkts_map[p]), fmt_bytes(bytes_map[p])
+                }
+            }
+            ' || true
+        )
+    fi
+
+    if _nft_table_exists ip "$PF_NFT_TABLE"; then
+        while IFS=$'\t' read -r k v || [ -n "$k" ]; do
+            [ -n "$k" ] && NFT_PF_RULE_COUNTERS["$k"]="$v"
+        done < <(
+            nft list table ip "$PF_NFT_TABLE" 2>/dev/null | LC_ALL=C awk '
+            function fmt_pkts(p) {
+                if (p >= 1000000) return sprintf("%.1fM", p / 1000000.0)
+                if (p >= 1000) return sprintf("%.1fK", p / 1000.0)
+                return sprintf("%d", p)
+            }
+            function fmt_bytes(b) {
+                if (b >= 1073741824) return sprintf("%.2f GB", b / 1073741824.0)
+                if (b >= 1048576) return sprintf("%.1f MB", b / 1048576.0)
+                if (b >= 1024) return sprintf("%.1f KB", b / 1024.0)
+                return sprintf("%d B", b)
+            }
+            /counter packets [0-9]+ bytes [0-9]+/ && /dnat / && /(tcp|udp) dport / {
+                line = $0
+                if (!match(line, /counter packets [0-9]+ bytes [0-9]+/)) next
+                cpart = substr(line, RSTART, RLENGTH)
+                split(cpart, ca, " ")
+                pkts = ca[3] + 0
+                bytes = ca[5] + 0
+                proto = ""
+                if (line ~ /tcp dport /) proto = "tcp"
+                else if (line ~ /udp dport /) proto = "udp"
+                if (proto == "") next
+                pos = index(line, proto " dport ")
+                if (pos <= 0) next
+                rest = substr(line, pos + length(proto) + 7)
+                sp = index(rest, " ")
+                lport = (sp > 0 ? substr(rest, 1, sp - 1) : rest)
+                if (lport ~ /^[0-9]+(-[0-9]+)?$/) {
+                    pkts_map[lport, proto] += pkts
+                    bytes_map[lport, proto] += bytes
+                    lports[lport] = 1
+                }
+            }
+            END {
+                for (lp in lports) {
+                    has_tcp = ((lp, "tcp") in pkts_map)
+                    has_udp = ((lp, "udp") in pkts_map)
+                    if (has_tcp) {
+                        printf "%s/tcp\t%s pkts / %s\n", lp, fmt_pkts(pkts_map[lp, "tcp"]), fmt_bytes(bytes_map[lp, "tcp"])
+                    }
+                    if (has_udp) {
+                        printf "%s/udp\t%s pkts / %s\n", lp, fmt_pkts(pkts_map[lp, "udp"]), fmt_bytes(bytes_map[lp, "udp"])
+                    }
+                    if (has_tcp && has_udp) {
+                        tp = pkts_map[lp, "tcp"] + pkts_map[lp, "udp"]
+                        tb = bytes_map[lp, "tcp"] + bytes_map[lp, "udp"]
+                        printf "%s/both\t%s pkts / %s\n", lp, fmt_pkts(tp), fmt_bytes(tb)
+                    }
+                }
+            }
+            ' || true
+        )
+    fi
+    return 0
+}
+
 _has_fw_port_rules() {
-    local r target
+    local r="" _codes="" target="" state=""
     for r in ${RULES[@]+"${RULES[@]}"}; do
-        [ -z "$r" ] && continue
-        IFS='|' read -r _ target <<< "$r"
+        _parse_fw_rule "$r" _codes target state || continue
+        [ "$state" = "off" ] && continue
         if is_port_target "$target"; then
             return 0
         fi
@@ -1541,17 +2347,19 @@ _has_fw_port_rules() {
 }
 
 _has_pf_rules() {
-    local r trimmed
+    local r="" _lport="" _thost="" _tport="" _proto="" _label="" state=""
     for r in ${PF_RULES[@]+"${PF_RULES[@]}"}; do
-        trimmed="$(trim_str "$r")"
-        [ -n "$trimmed" ] && return 0
+        _parse_pf_rule "$r" _lport _thost _tport _proto _label state || continue
+        [ "$state" = "off" ] && continue
+        return 0
     done
     return 1
 }
 
 compute_module_hash() {
     local mod="${1:-}"
-    local payload="" r codes target norm_extra
+    local payload="" r codes="" target="" state="" norm_extra
+    local lport="" thost="" tport="" proto="" label=""
     norm_extra="$(normalize_list_input "${EXTRA_ALLOW:-}")"
     case "$mod" in
         fw)
@@ -1562,10 +2370,10 @@ compute_module_hash() {
                 printf 'IPV6_MODE=%s\n' "${IPV6_MODE:-}"
                 printf 'EXTRA_ALLOW=%s\n' "$norm_extra"
                 for r in ${RULES[@]+"${RULES[@]}"}; do
-                    [ -z "$r" ] && continue
-                    IFS='|' read -r codes target <<< "$r"
+                    _parse_fw_rule "$r" codes target state || continue
+                    [ "$state" = "off" ] && continue
                     if is_port_target "$target"; then
-                        printf 'RULE=%s|%s\n' "$(trim_str "$codes")" "$(normalize_list_input "$target")"
+                        printf 'RULE=%s|%s\n' "$codes" "$(normalize_list_input "$target")"
                     fi
                 done
             )"
@@ -1575,8 +2383,9 @@ compute_module_hash() {
                 printf 'v1|pf\n'
                 printf 'ENABLE_PF=%s\n' "${ENABLE_PF:-}"
                 for r in ${PF_RULES[@]+"${PF_RULES[@]}"}; do
-                    [ -z "$r" ] && continue
-                    printf 'PF=%s\n' "$(trim_str "$r")"
+                    _parse_pf_rule "$r" lport thost tport proto label state || continue
+                    [ "$state" = "off" ] && continue
+                    printf 'PF=%s\n' "$(_format_pf_rule "$lport" "$thost" "$tport" "$proto" "$label" "$state")"
                 done
             )"
             ;;
@@ -1589,12 +2398,15 @@ compute_module_hash() {
                 printf 'NPM_OUT_DIR=%s\n' "$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
                 printf 'NPM_INCLUDE_PREFIX=%s\n' "$(strip_trailing_slash "${NPM_INCLUDE_PREFIX:-}")"
                 printf 'NPM_ALL_PROVINCES=%s\n' "${NPM_ALL_PROVINCES:-}"
+                if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
+                    printf 'NPM_CF_REALIP=yes\n'
+                fi
                 printf 'EXTRA_ALLOW=%s\n' "$norm_extra"
                 for r in ${RULES[@]+"${RULES[@]}"}; do
-                    [ -z "$r" ] && continue
-                    IFS='|' read -r codes target <<< "$r"
+                    _parse_fw_rule "$r" codes target state || continue
+                    [ "$state" = "off" ] && continue
                     if ! is_port_target "$target"; then
-                        printf 'NPM=%s|%s\n' "$(trim_str "$codes")" "$(trim_str "$target")"
+                        printf 'NPM=%s|%s\n' "$codes" "$target"
                     fi
                 done
             )"
@@ -1692,7 +2504,7 @@ write_applied_state_field() {
     return 0
 }
 
-# 对比当前模块配置与已生效状态，返回 0=有待应用改动，1=已同步
+# 对比当前模块配置与已生效状态，返回 0=有待应用改动，1=已同步（暂停中的 fw/pf 视为未待应用）
 module_is_dirty() {
     local mod="${1:-}"
     if [ "${_SETIP_PRELOADED_STATE:-0}" != "1" ]; then
@@ -1701,6 +2513,9 @@ module_is_dirty() {
     local cur_hash=""
     case "$mod" in
         fw)
+            if _is_module_paused fw; then
+                return 1
+            fi
             local table_loaded=0 has_rules=0
             if _header_nft_table_exists inet "$NFT_TABLE"; then
                 table_loaded=1
@@ -1724,6 +2539,9 @@ module_is_dirty() {
             return 0
             ;;
         pf)
+            if _is_module_paused pf; then
+                return 1
+            fi
             local table_loaded=0 has_rules=0
             if _header_nft_table_exists ip "$PF_NFT_TABLE"; then
                 table_loaded=1
@@ -1761,15 +2579,14 @@ module_is_dirty() {
                     [ -s "${out_dir}/${_sh}.conf" ] || return 0
                 done
             fi
-            local _r="" _trimmed_r="" _target=""
+            if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
+                [ -s "${out_dir}/cloudflare-realip.conf" ] || return 0
+            fi
+            local _r="" _codes="" _target="" _state=""
             for _r in ${RULES[@]+"${RULES[@]}"}; do
-                _trimmed_r="$(trim_str "$_r")"
-                if [ -z "$_trimmed_r" ] || [[ "$_trimmed_r" == \#* ]]; then
-                    continue
-                fi
-                IFS='|' read -r _ _target <<< "$_trimmed_r"
-                _target="$(trim_str "$_target")"
-                if [ -n "$_target" ] && ! is_port_target "$_target"; then
+                _parse_fw_rule "$_r" _codes _target _state || continue
+                [ "$_state" = "off" ] && continue
+                if ! is_port_target "$_target"; then
                     [ -s "${out_dir}/${_target}.conf" ] || return 0
                 fi
             done
