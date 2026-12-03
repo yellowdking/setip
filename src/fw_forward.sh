@@ -218,6 +218,10 @@ EOF
                     _trim_var fwd_val
                 fi
                 if [ "$fwd_val" != "1" ]; then
+                    if [ "${SETIP_NO_ROOT_CHECK:-0}" = "1" ]; then
+                        log_warn "非 root 测试模式无权限修改 ${ip_fwd_file}（当前=${fwd_val:-unknown}），已跳过内核转发拦截"
+                        return 0
+                    fi
                     log_err "内核 IPv4 转发未启用（${ip_fwd_file}=${fwd_val:-unknown}），端口转发无法正常工作！请检查宿主机或容器内核参数 net.ipv4.ip_forward=1"
                     return 1
                 fi
