@@ -68,22 +68,22 @@ jobs:
           print("All text files use pure LF line endings without UTF-8 BOM.")
           PY
 
-      - name: Install test dependencies (shellcheck, nftables, nginx-light)
+      - name: Install test dependencies (shellcheck, nftables, nginx with realip)
         run: |
-          need_update=0
-          for pkg in shellcheck nftables nginx-light; do
-            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
-              need_update=1
-              break
-            fi
-          done
-          if [ "$need_update" -eq 1 ]; then
+          pkgs=()
+          command -v shellcheck >/dev/null 2>&1 || pkgs+=(shellcheck)
+          command -v nft >/dev/null 2>&1 || pkgs+=(nftables)
+          if ! command -v nginx >/dev/null 2>&1 || ! nginx -V 2>&1 | grep -q http_realip_module; then
+            pkgs+=(nginx-core)
+          fi
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo systemctl stop apache2 2>/dev/null || true
             sudo apt-get update -qq
-            sudo apt-get install -y -qq shellcheck nftables nginx-light
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"
           fi
           shellcheck --version
           nft --version
-          nginx -v
+          nginx -V
 
       - name: Syntax check, ShellCheck & Python compile
         run: |

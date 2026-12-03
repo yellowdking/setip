@@ -19,6 +19,9 @@ pass() {
 fail() {
     FAIL_COUNT=$((FAIL_COUNT + 1))
     printf '[FAIL] %s\n' "$1" >&2
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+        printf '::error::[FAIL] %s\n' "${1//$'\n'/ }"
+    fi
 }
 
 assert_eq() {
@@ -2423,22 +2426,26 @@ if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] || [ "${SETIP_REAL_NGINX_CHECK:-0}" = 
     real_nginx="$(PATH="$real_sys_path" command -v nginx 2>/dev/null || true)"
 
     if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] && [ -n "$real_nft" ]; then
-        if $real_prefix "$real_nft" -c -f "${MOCK_SETIP_DIR}/fw-rules.nft"; then
+        if err_out="$($real_prefix "$real_nft" -c -f "${MOCK_SETIP_DIR}/fw-rules.nft" 2>&1)"; then
             pass "真实 nft -c -f 校验 fw-rules.nft（含 IPv6 extra6 与端口范围）通过"
         else
-            fail "真实 nft -c -f 校验 fw-rules.nft 失败"
+            fail "真实 nft -c -f 校验 fw-rules.nft 失败 (${err_out})"
         fi
-        if $real_prefix "$real_nft" -c -f "${MOCK_SETIP_DIR}/pf-rules.nft"; then
+        if err_out="$($real_prefix "$real_nft" -c -f "${MOCK_SETIP_DIR}/pf-rules.nft" 2>&1)"; then
             pass "真实 nft -c -f 校验 pf-rules.nft（含 1:1 范围与 dport map）通过"
         else
-            fail "真实 nft -c -f 校验 pf-rules.nft 失败"
+            fail "真实 nft -c -f 校验 pf-rules.nft 失败 (${err_out})"
         fi
-        if command -v unshare >/dev/null 2>&1 && $real_prefix unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/fw-rules.nft" 2>/dev/null; then
-            pass "真实 unshare -n nft -f 加载 fw-rules.nft 通过"
-            if $real_prefix unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/pf-rules.nft" 2>/dev/null; then
-                pass "真实 unshare -n nft -f 加载 pf-rules.nft 通过"
+        if command -v unshare >/dev/null 2>&1; then
+            if err_out="$($real_prefix unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/fw-rules.nft" 2>&1)"; then
+                pass "真实 unshare -n nft -f 加载 fw-rules.nft 通过"
+                if err_out="$($real_prefix unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/pf-rules.nft" 2>&1)"; then
+                    pass "真实 unshare -n nft -f 加载 pf-rules.nft 通过"
+                else
+                    fail "真实 unshare -n nft -f 加载 pf-rules.nft 失败 (${err_out})"
+                fi
             else
-                fail "真实 unshare -n nft -f 加载 pf-rules.nft 失败"
+                pass "跳过 unshare -n nft -f 实态加载 (${err_out%%$'\n'*})"
             fi
         fi
     fi
@@ -2466,10 +2473,10 @@ http {
     }
 }
 EOF
-        if $real_prefix "$real_nginx" -t -c "${REAL_NGX_DIR}/nginx.conf" -p "$REAL_NGX_DIR" 2>&1; then
+        if err_out="$($real_prefix "$real_nginx" -t -c "${REAL_NGX_DIR}/nginx.conf" -p "$REAL_NGX_DIR" 2>&1)"; then
             pass "真实 nginx -t 校验 cloudflare-realip.conf + gx.conf 通过"
         else
-            fail "真实 nginx -t 校验失败"
+            fail "真实 nginx -t 校验失败 (${err_out})"
         fi
         $real_prefix rm -rf "$REAL_NGX_DIR"
     fi
