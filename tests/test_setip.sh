@@ -3055,8 +3055,6 @@ assert_file_not_exists "$MOCK_SETIP_DIR" "卸载后删除配置目录"
 assert_file_not_exists "$MOCK_SETIP_BIN" "卸载后删除命令文件"
 if [ -f "${MOCK_STATE}/crontab.txt" ] && grep -qE 'setip-geoip-auto-update|setip-pf-dns-refresh' "${MOCK_STATE}/crontab.txt"; then
     fail "卸载后应移除全部带注释标记的 setip crontab 任务"
-elif [ -f "${MOCK_STATE}/crontab.txt" ] && grep -qF -- "$MOCK_SETIP_BIN" "${MOCK_SETIP_DIR}" && false; then
-    fail "unreachable"
 elif [ -f "${MOCK_STATE}/crontab.txt" ] && grep -qF -- "$MOCK_SETIP_BIN" "${MOCK_STATE}/crontab.txt"; then
     fail "卸载后应彻底移除带双引号路径的 setip crontab 任务"
 else
