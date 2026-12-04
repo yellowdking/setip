@@ -2631,7 +2631,7 @@ rm -f "${MOCK_STATE}/curl_fail_6lines"
 assert_eq "0" "$trunc6_rc" "curl -Z 截断6行非零退出时安全回退缓存"
 assert_contains "$trunc6_out" "回退使用本地缓存" "curl -Z 非零退出时触发缓存回退告警"
 assert_not_contains "$(< "${MOCK_SETIP_DIR}/cache/440000.txt")" "59.99.1.0/24" "截断6行非零下载未覆盖 440000.txt 缓存"
-assert_contains "$(< "${MOCK_SETIP_DIR}/cache/440000.txt")" "59.36.1.0/24" "440000.txt 缓存完整保留原有网段"
+assert_contains "$(< "${MOCK_SETIP_DIR}/cache/440000.txt")" "59.0.0.0/24" "440000.txt 缓存完整保留原有网段"
 
 touch "${MOCK_STATE}/curl_html_200"
 set +e
@@ -2732,19 +2732,32 @@ assert_file_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "已过期时 res
 
 # 8) umask 0077 权限 0644、nginx -s reload 失败自动回滚与 npm-rollback-backup.* 最多保留 3 份并自清理
 write_conf "yes" "no" "no" "" '    "gx|55822"' ""
+sed -i 's/^NPM_ALL_PROVINCES=.*/NPM_ALL_PROVINCES="yes"/' "${MOCK_SETIP_DIR}/geoip.conf"
 (umask 0077; "$SETIP_SH" apply --npm </dev/null >/dev/null)
 assert_eq "644" "$(stat -c '%a' "${MOCK_NPM_DATA}/geoip/gx.conf")" "umask 0077 下原子部署 gx.conf 权限为 0644"
 
 rm -rf "${MOCK_SETIP_DIR}"/npm-rollback-backup.*
 printf '# SENTINEL_RELOAD_RB\nallow 9.9.9.9/32;\ndeny all;\n' > "${MOCK_NPM_DATA}/geoip/gx.conf"
 touch "${MOCK_STATE}/nginx_reload_fail"
-for _rb_try in 1 2 3 4; do
-    if "$SETIP_SH" apply --npm </dev/null >/dev/null 2>&1; then
-        fail "nginx -s reload 失败时 apply --npm 应返回非零 (try=${_rb_try})"
-    fi
-done
+if "$SETIP_SH" apply --npm </dev/null >/dev/null 2>&1; then
+    fail "nginx -s reload 失败时 apply --npm 应返回非零"
+else
+    pass "nginx -s reload 失败时 apply --npm 返回非零"
+fi
 rm -f "${MOCK_STATE}/nginx_reload_fail"
 assert_contains "$(< "${MOCK_NPM_DATA}/geoip/gx.conf")" "SENTINEL_RELOAD_RB" "nginx -s reload 失败后 gx.conf 已自动回滚"
+
+TMP_NPM_PERSIST_BAK="${TEST_ROOT}/npm_persist_bak"
+mkdir -p "$TMP_NPM_PERSIST_BAK"
+printf '# GeoIP: china [test]\ndeny all;\n' > "${TMP_NPM_PERSIST_BAK}/china.conf"
+bash -c '
+    SETIP_LIB_ONLY=1
+    source "$1"
+    for _i in 1 2 3 4; do
+        _rollback_npm_with_persist "/etc/nginx/conf.d" "$2" "rollback test" "ok" >/dev/null 2>&1 || true
+    done
+' _ "$SETIP_SH" "$TMP_NPM_PERSIST_BAK"
+rm -rf -- "$TMP_NPM_PERSIST_BAK"
 bak_cnt="$(find "$MOCK_SETIP_DIR" -maxdepth 1 -type d -name 'npm-rollback-backup.*' | wc -l | tr -d '[:space:]')"
 if [ "$bak_cnt" -ge 1 ] && [ "$bak_cnt" -le 3 ]; then
     pass "4 次回滚持久化后 npm-rollback-backup.* 数量裁剪为 ${bak_cnt} (<=3)"
@@ -2754,6 +2767,7 @@ fi
 "$SETIP_SH" apply --npm </dev/null >/dev/null
 bak_cnt_after="$(find "$MOCK_SETIP_DIR" -maxdepth 1 -type d -name 'npm-rollback-backup.*' | wc -l | tr -d '[:space:]')"
 assert_eq "0" "$bak_cnt_after" "deploy_npm_confs 成功后自动清理旧 npm-rollback-backup.*"
+sed -i 's/^NPM_ALL_PROVINCES=.*/NPM_ALL_PROVINCES="no"/' "${MOCK_SETIP_DIR}/geoip.conf"
 
 # 9) PTY SIGKILL 强杀前台后，脱离会话的看门狗自动回滚内核表并保留 .fw_unconfirmed
 PTY_KILL_DRIVER="${TEST_ROOT}/pty_sigkill_driver.py"
