@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/build.py and src/engine.py (v1.4.0)."""
+"""Unit tests for scripts/build.py and src/engine.py (v1.4.1)."""
 
 from __future__ import annotations
 
@@ -100,29 +100,25 @@ def _run_engine_with_env(env_updates: dict[str, str]) -> tuple[str, str]:
     """Invoke engine.main() with isolated env vars and capture stdout/stderr."""
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
-    base_env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("SETIP_")
-        and k
-        not in {
-            "SSH_CONNECTION",
-            "SSH_CLIENT",
-            "EXTRA_ALLOW",
-            "RULES_STR",
-            "PF_RULES_STR",
-            "OUT_NFT",
-            "OUT_PF_NFT",
-            "OUT_META",
-            "OUT_META_TSV",
-            "OUT_PF_DNS_STATE",
-            "PF_DNS_CACHE_FILE",
-            "GEN_NPM",
-            "SRC_DIR",
-            "TEST_IP",
-            "TEST_PORT",
-        }
+    allow_keys = {
+        "PATH",
+        "SYSTEMROOT",
+        "PATHEXT",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "SystemDrive",
+        "WINDIR",
     }
+    base_env = {k: v for k, v in os.environ.items() if k in allow_keys}
     base_env.update(env_updates)
     with mock.patch.dict(os.environ, base_env, clear=True):
         with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
@@ -205,7 +201,7 @@ class TestBuildScript(unittest.TestCase):
         # cli.sh segment
         cli_seg = next(seg for seg in segments if seg[2] == "src/cli.sh")
         mapped_cli = build.resolve_source_line(cli_seg[0], total_lines, segments)
-        self.assertIn("-> src/cli.sh:", mapped_cli)
+        self.assertEqual(mapped_cli, f"setip.sh:{cli_seg[0]} -> src/cli.sh:{cli_seg[3]}")
 
         # Separator blank line between header.sh and fw_forward.sh
         sep_line = segments[0][1] + 1
@@ -217,6 +213,45 @@ class TestBuildScript(unittest.TestCase):
         with contextlib.redirect_stderr(err_buf):
             bad_rc = build.main(["--map", str(total_lines + 100)])
         self.assertEqual(bad_rc, 1)
+
+    def test_embed_engine_marker_mismatch(self) -> None:
+        with self.assertRaises(ValueError):
+            build.embed_engine_with_info("echo hello\n", "print(1)\n")
+        with self.assertRaises(ValueError):
+            build.embed_engine_with_info(
+                f"echo 1\n{build.EMBED_MARKER}\necho 2\n",
+                "print(1)\n",
+            )
+        with self.assertRaises(ValueError):
+            build.embed_engine_with_info(
+                f"cat <<'PY'\n{build.EMBED_MARKER}\nPY\ncat <<'PY'\n{build.EMBED_MARKER}\nPY\n",
+                "print(1)\n",
+            )
+        with self.assertRaises(ValueError):
+            build.embed_engine_with_info(
+                f"cat <<'PY'\n{build.EMBED_MARKER}\nPY\n",
+                "PY\n",
+            )
+
+    def test_build_check_map_conflict_and_cr_rejection(self) -> None:
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                build.main(["--check", "--map", "1"])
+        self.assertEqual(ctx.exception.code, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            (src_dir / "header.sh").write_bytes(b"#!/bin/bash\r\necho ok\r\n")
+            with self.assertRaises(ValueError) as cr_ctx:
+                build.verify_src_hygiene(src_dir)
+            self.assertIn("CR byte", str(cr_ctx.exception))
+
+            (src_dir / "header.sh").write_bytes(b"\xef\xbb\xbf#!/bin/bash\n")
+            with self.assertRaises(ValueError) as bom_ctx:
+                build.verify_src_hygiene(src_dir)
+            self.assertIn("BOM", str(bom_ctx.exception))
 
 
 class TestEngineV140(unittest.TestCase):
@@ -297,7 +332,7 @@ class TestEngineV140(unittest.TestCase):
         self.assertEqual([str(n) for n in extra_v4], ["1.2.3.4/32"])
         self.assertEqual([str(n) for n in extra_v6], ["2001:db8::1/128", "240e::/32"])
 
-        for bad_val in ("::/0", "::/128", "::", "ff02::1", "2001:db8::/129", "0.0.0.0/0"):
+        for bad_val in ("::/0", "::/1", "::/64", "::/128", "::", "ff02::1", "2001:db8::/129", "0.0.0.0/0"):
             with self.subTest(bad_val=bad_val):
                 with self.assertRaises(SystemExit):
                     engine.parse_extra_allow_v4_v6(bad_val)
@@ -326,7 +361,7 @@ class TestEngineV140(unittest.TestCase):
                     "EXTRA_ALLOW": "2001:db8::1,240e::/32",
                     "RULES_STR": "gx|55822\ngx|custom_grp",
                     "SSH_CONNECTION": "2001:db8::1 40000 ::1 55822",
-                    "SETIP_SSHD_PORT_HINT": "55822",
+                    "DETECTED_SSH_PORTS": "55822",
                 }
             )
 
@@ -349,6 +384,27 @@ class TestEngineV140(unittest.TestCase):
             meta = json.loads(out_meta.read_text(encoding="utf-8"))
             self.assertTrue(meta["ssh_port_covered"])
             self.assertEqual(meta["ssh_risk"], "none")
+
+            # Unset SSH_CONNECTION with DETECTED_SSH_PORTS still detects SSH coverage
+            out_meta_nossh = root / "meta_nossh.json"
+            _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "generate",
+                    "SRC_DIR": str(cache),
+                    "GEN_NPM": str(gen_npm),
+                    "OUT_NFT": str(out_nft),
+                    "OUT_META": str(out_meta_nossh),
+                    "ENABLE_FW": "yes",
+                    "ENABLE_NPM": "no",
+                    "ENABLE_PF": "no",
+                    "RULES_STR": "gx|55822",
+                    "DETECTED_SSH_PORTS": "55822",
+                }
+            )
+            meta_nossh = json.loads(out_meta_nossh.read_text(encoding="utf-8"))
+            self.assertTrue(meta_nossh["ssh_port_covered"])
+            self.assertTrue(meta_nossh["ssh_client_unknown"])
+            self.assertTrue(meta_nossh["ssh_policy_hash"])
 
             # Unlisted IPv6 SSH client triggers ipv6_drop risk
             out_meta_bad = root / "meta_bad.json"
@@ -426,11 +482,11 @@ class TestEngineV140(unittest.TestCase):
 
             # 1:1 range MUST emit dnat to <ip> WITHOUT :port
             self.assertIn(
-                "fib daddr type local tcp dport 50000-50010 ct mark set ct mark | 0x5e710000 counter dnat to 198.51.100.10\n",
+                "fib daddr type local tcp dport 50000-50010 ct mark set ct mark & 0x0000ffff | 0x5e710000 counter dnat to 198.51.100.10\n",
                 pf_txt,
             )
             self.assertIn(
-                "fib daddr type local udp dport 50000-50010 ct mark set ct mark | 0x5e710000 counter dnat to 198.51.100.10\n",
+                "fib daddr type local udp dport 50000-50010 ct mark set ct mark & 0x0000ffff | 0x5e710000 counter dnat to 198.51.100.10\n",
                 pf_txt,
             )
             self.assertNotIn("198.51.100.10:50000", pf_txt)
@@ -635,6 +691,223 @@ class TestEngineV140(unittest.TestCase):
 
             self.assertEqual(rows[3][0], "9001")
             self.assertEqual(rows[3][7], "dns_fail")
+
+    def test_non_utf8_cache_file_tolerance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            _write_sample_ip_cache(cache)
+            raw_bytes = b"\xff\xfe# bad bytes\n116.10.0.0/24\n116.10.1.0/24\n116.10.2.0/24\n116.10.3.0/24\n116.20.0.0/24\n"
+            (cache / "450000.txt").write_bytes(raw_bytes)
+            nets = engine.load_file_nets(cache / "450000.txt", warn_invalid=False)
+            self.assertEqual(len(nets), 5)
+
+            out_test, _ = _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "test_ip",
+                    "SRC_DIR": str(cache),
+                    "ENABLE_FW": "yes",
+                    "ENABLE_NPM": "no",
+                    "RULES_STR": "gx|55822",
+                    "TEST_IP": "116.10.0.1",
+                    "TEST_PORT": "55822",
+                }
+            )
+            self.assertIn("ALLOW", out_test)
+
+            out_lookup, _ = _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "lookup_ip_province",
+                    "SRC_DIR": str(cache),
+                    "TEST_IP": "116.10.0.1",
+                }
+            )
+            self.assertEqual(out_lookup.strip(), "广西(gx)")
+
+    def test_timeout_validation_nan_inf_huge(self) -> None:
+        for bad_t in ("nan", "inf", "-inf", "1e20", "-5", "abc"):
+            with self.subTest(bad_t=bad_t):
+                with mock.patch.dict(os.environ, {"PF_DNS_TIMEOUT": bad_t}, clear=True):
+                    val = engine._get_pf_dns_timeout()
+                    self.assertEqual(val, 5.0)
+                stdout, _ = _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "probe_dns",
+                        "PROBE_HOST": "198.51.100.10",
+                        "PROBE_TIMEOUT": bad_t,
+                    }
+                )
+                self.assertEqual(stdout.strip(), "OK|198.51.100.10|1")
+                stdout_doc, _ = _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "doctor_probe",
+                        "PF_RULES_STR": "9000|198.51.100.30|9000|udp|udp_only",
+                        "SETIP_DOCTOR_TIMEOUT": bad_t,
+                    }
+                )
+                self.assertIn("udp_skip", stdout_doc)
+
+    def test_doctor_probe_malformed_refused_off_and_cached_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_json = root / "pf-dns.json"
+            cache_json.write_text('{"stale.invalid": "203.0.113.77"}\n', encoding="utf-8")
+            stdout, _ = _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "doctor_probe",
+                    "PF_DNS_CACHE_FILE": str(cache_json),
+                    "PF_RULES_STR": "\n".join(
+                        [
+                            "bad_row_missing_fields",
+                            "8096|198.51.100.10|8096|tcp|refused_srv",
+                            "8097|198.51.100.20|8097|tcp|off_srv|off",
+                            "9001|stale.invalid|9001|tcp|cached_fail",
+                        ]
+                    ),
+                    "SETIP_MOCK_TCP_PROBE": "198.51.100.10:8096=refused",
+                }
+            )
+            rows = [line.split("\t") for line in stdout.strip().splitlines() if line.strip()]
+            self.assertEqual(len(rows), 3)
+            for row in rows:
+                self.assertEqual(len(row), 9)
+            self.assertEqual(rows[0][7], "invalid")
+            self.assertEqual(rows[1][0], "8096")
+            self.assertEqual(rows[1][7], "refused")
+            self.assertEqual(rows[2][0], "9001")
+            self.assertEqual(rows[2][6], "203.0.113.77->fail")
+            self.assertEqual(rows[2][7], "dns_fail")
+
+    def test_gen_npm_empty_aborts_when_npm_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            _write_sample_ip_cache(cache)
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "generate",
+                        "SRC_DIR": str(cache),
+                        "GEN_NPM": "",
+                        "ENABLE_FW": "no",
+                        "ENABLE_NPM": "yes",
+                        "NPM_ALL_PROVINCES": "no",
+                        "ENABLE_PF": "no",
+                    }
+                )
+
+    def test_resolve_pf_host_cache_fallback_and_sticky_multi_ip(self) -> None:
+        with mock.patch.object(engine, "_getaddrinfo_ipv4_timeout", side_effect=OSError("dns down")):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                ip, is_dom, norm = engine.resolve_pf_host(
+                    "Emby.Example.COM.",
+                    {},
+                    {"emby.example.com": "203.0.113.55"},
+                )
+            self.assertEqual(ip, "203.0.113.55")
+            self.assertTrue(is_dom)
+            self.assertEqual(norm, "emby.example.com")
+            self.assertIn("回退使用缓存 IP: 203.0.113.55", err_buf.getvalue())
+
+            with self.assertRaises(SystemExit):
+                engine.resolve_pf_host("missing.example.com", {}, {})
+
+        with mock.patch.object(
+            engine,
+            "_getaddrinfo_ipv4_timeout",
+            return_value={"203.0.113.10", "203.0.113.20"},
+        ):
+            chosen, _, _ = engine.resolve_pf_host(
+                "emby.example.com",
+                {},
+                {"emby.example.com": "203.0.113.20"},
+            )
+            self.assertEqual(chosen, "203.0.113.20")
+
+    def test_few_cidrs_and_bad_cf_v6_aborts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            _write_sample_ip_cache(cache)
+            (cache / "450000.txt").write_text("116.10.0.0/24\n116.10.1.0/24\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                engine.load_and_collapse(cache, ["gx"])
+
+            _write_sample_ip_cache(cache)
+            for bad_v6 in (
+                "2400:cb00::/32\n2606:4700::/32\n",  # < 3 CIDRs
+                "::/64\n2400:cb00::/32\n2606:4700::/32\n",  # contains ::/128
+                "fc00::/7\n2400:cb00::/32\n2606:4700::/32\n",  # private ULA
+                "173.245.48.0/20\n2400:cb00::/32\n2606:4700::/32\n",  # wrong version
+            ):
+                (cache / "cf-ips-v6.txt").write_text(bad_v6, encoding="utf-8", newline="\n")
+                with self.subTest(bad_v6=bad_v6):
+                    with self.assertRaises(SystemExit):
+                        engine.load_and_collapse_cf_ips(cache)
+
+    def test_off_rules_in_generate_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            _write_sample_ip_cache(cache)
+            gen_npm = root / "gen_npm"
+            out_nft = root / "fw-rules.nft"
+            out_pf = root / "pf-rules.nft"
+            out_meta = root / "meta.json"
+
+            _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "generate",
+                    "SRC_DIR": str(cache),
+                    "GEN_NPM": str(gen_npm),
+                    "OUT_NFT": str(out_nft),
+                    "OUT_PF_NFT": str(out_pf),
+                    "OUT_META": str(out_meta),
+                    "ENABLE_FW": "yes",
+                    "ENABLE_NPM": "yes",
+                    "NPM_ALL_PROVINCES": "no",
+                    "ENABLE_PF": "yes",
+                    "RULES_STR": "gx|55822|off\ngd|off_grp|off",
+                    "PF_RULES_STR": "8096|198.51.100.10|8096|tcp|off_pf|off",
+                }
+            )
+            meta = json.loads(out_meta.read_text(encoding="utf-8"))
+            self.assertEqual(meta["fw_rule_count"], 0)
+            self.assertEqual(meta["npm_rule_count"], 0)
+            self.assertEqual(meta["pf_rule_count"], 0)
+            self.assertFalse(out_nft.exists())
+            self.assertFalse(out_pf.exists())
+            self.assertFalse((gen_npm / "off_grp.conf").exists())
+            self.assertTrue((gen_npm / "china.conf").exists())
+
+    def test_validate_connmark_pair_mismatch(self) -> None:
+        engine.validate_connmark_pair("0x5e710000", "0xffff0000")
+        with self.assertRaises(SystemExit):
+            engine.validate_connmark_pair("0x5e710001", "0xffff0000")
+
+    def test_run_lookup_ip_province_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            _write_sample_ip_cache(cache)
+            cases = [
+                ("192.168.1.1", "内网"),
+                ("224.0.0.1", "特殊/保留地址"),
+                ("240e::1", "IPv6"),
+                ("116.10.0.1", "广西(gx)"),
+                ("110.1.0.1", "中国大陆"),
+                ("111.1.0.1", "中国含港澳台"),
+                ("8.8.8.8", "海外"),
+            ]
+            for ip_val, expected in cases:
+                with self.subTest(ip_val=ip_val):
+                    out, _ = _run_engine_with_env(
+                        {
+                            "SETIP_ENGINE_MODE": "lookup_ip_province",
+                            "SRC_DIR": str(cache),
+                            "TEST_IP": ip_val,
+                        }
+                    )
+                    self.assertEqual(out.strip(), expected)
 
 
 if __name__ == "__main__":
