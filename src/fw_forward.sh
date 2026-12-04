@@ -99,6 +99,9 @@ _run_locked_op() {
     local nonblock="${2:-0}"
     local fn="$3"
     shift 3
+    if [ "${SETIP_NONBLOCK_LOCK:-0}" = "1" ]; then
+        nonblock=1
+    fi
     require_root || return 1
     if [ "$need_deps" = "1" ]; then
         ensure_dependencies || return 1
