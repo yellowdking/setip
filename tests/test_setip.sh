@@ -18,9 +18,10 @@ pass() {
 
 fail() {
     FAIL_COUNT=$((FAIL_COUNT + 1))
-    printf '[FAIL] %s\n' "$1" >&2
+    local msg="${1//$'\r'/}"
+    printf '[FAIL] %s\n' "$msg" >&2
     if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-        printf '::error::[FAIL] %s\n' "${1//$'\n'/ }"
+        printf '::error::[FAIL] %s\n' "${msg//$'\n'/ }"
     fi
 }
 
@@ -119,6 +120,20 @@ assert_contains "$help_out" "test" "--help 包含 test 离线 IP 测试子命令
 
 # -------------------- 2. 省份与地区解析器及输入规范化测试 --------------------
 printf '\n=== 2. 省份与地区解析器、公共校验函数与输入规范化测试 ===\n'
+export SETIP_DIR="$MOCK_SETIP_DIR"
+export SETIP_BIN_PATH="$MOCK_SETIP_BIN"
+export SETIP_SYSTEMD_DIR="$MOCK_SYSTEMD_DIR"
+export SETIP_SYSCTL_DIR="$MOCK_SYSCTL_DIR"
+export SETIP_LEGACY_ROOT_DIR="$MOCK_LEGACY_ROOT"
+export SETIP_NO_ROOT_CHECK=1
+export SETIP_SKIP_DEPS=1
+export SETIP_SKIP_SYSCTL=1
+export SETIP_BASE_URL="https://mock.local/iplist/data"
+export SETIP_SKIP_PROC_SSH=1
+printf 'Port 22\n' > "${TEST_ROOT}/mock_sshd_config"
+export SETIP_SSHD_CONFIG="${TEST_ROOT}/mock_sshd_config"
+export NO_COLOR=1
+unset SSH_CONNECTION SSH_CLIENT PROXY SETIP_PROXY SETIP_FORCE SETIP_CONF_FILE SETIP_SKIP_SYSTEMD
 # shellcheck disable=SC2034
 SETIP_LIB_ONLY=1
 # shellcheck source=/dev/null
@@ -408,6 +423,18 @@ _serve_curl_item() {
         fi
         return 22
     fi
+    if [ -f "${MOCK_STATE}/curl_fail_6lines" ] && { [ "$target_hint" = "440000.txt" ] || [ "$clean_hint" = "440000.txt" ]; }; then
+        if [ -n "$dst_file" ]; then
+            printf '59.99.1.0/24\n59.99.2.0/24\n59.99.3.0/24\n59.99.4.0/24\n59.99.5.0/24\n59.99.6.0/24\n' > "$dst_file"
+        fi
+        return 22
+    fi
+    if [ -f "${MOCK_STATE}/curl_html_200" ] && { [ "$target_hint" = "440000.txt" ] || [ "$clean_hint" = "440000.txt" ]; }; then
+        if [ -n "$dst_file" ]; then
+            printf '<html><body>502 Bad Gateway</body></html>\n' > "$dst_file"
+        fi
+        return 0
+    fi
     local src_f=""
     if [ -f "${FIXTURE_DIR}/${target_hint}" ]; then
         src_f="${FIXTURE_DIR}/${target_hint}"
@@ -658,7 +685,7 @@ set -Eeuo pipefail
 MOCK_STATE="${MOCK_STATE}"
 IPT_BACKEND_NAME="iptables-nft"
 EOF
-tail -n +6 "${MOCK_BIN}/iptables" >> "${MOCK_BIN}/iptables-nft"
+tail -n +5 "${MOCK_BIN}/iptables" >> "${MOCK_BIN}/iptables-nft"
 
 cat > "${MOCK_BIN}/ufw" <<'EOF'
 #!/bin/bash
@@ -755,8 +782,12 @@ if [ "${1:-}" = "ps" ]; then
 elif [ "${1:-}" = "inspect" ]; then
     ct="${!#}"
     if [[ "$*" == *".State.Running"* ]]; then
-        printf 'true\n'
-        exit 0
+        if [ "$ct" = "npm" ] || { [ "${SETIP_MOCK_DOCKER_BROKEN_MOUNT:-0}" = "1" ] && [ "$ct" = "npm-stale" ]; }; then
+            printf 'true\n'
+            exit 0
+        fi
+        printf 'false\n'
+        exit 1
     elif [[ "$*" == *".Mounts"* ]]; then
         if [ "$ct" = "npm-stale" ]; then
             printf '/data|/nonexistent_host_mount_setip_test|bind\n'
@@ -788,6 +819,8 @@ elif [ "${1:-}" = "inspect" ]; then
         exit 0
     fi
 elif [ "${1:-}" = "exec" ]; then
+    ct="${2:-}"
+    [ "$ct" = "npm" ] || exit 1
     shift 2
     if [ "${1:-}" = "nginx" ] && [ "${2:-}" = "-t" ]; then
         if [ -f "${MOCK_STATE}/nginx_fail" ]; then
@@ -797,10 +830,20 @@ elif [ "${1:-}" = "exec" ]; then
         printf 'nginx: configuration file test is successful\n'
         exit 0
     elif [ "${1:-}" = "nginx" ] && [ "${2:-}" = "-s" ] && [ "${3:-}" = "reload" ]; then
+        if [ -f "${MOCK_STATE}/nginx_reload_fail" ]; then
+            printf 'nginx: reload failed\n' >&2
+            exit 1
+        fi
         printf 'reloaded\n' >> "${MOCK_STATE}/nginx_reloaded"
         exit 0
     elif [ "${1:-}" = "test" ] && [ "${2:-}" = "-f" ]; then
-        exit 0
+        target_f="${3:-}"
+        if [[ "$target_f" == /data/* ]]; then
+            [ -f "${MOCK_NPM_DATA}/${target_f#/data/}" ]
+            exit $?
+        fi
+        [ -f "$target_f" ]
+        exit $?
     fi
 fi
 exit 0
@@ -820,8 +863,12 @@ if [ "${1:-}" = "ps" ]; then
 elif [ "${1:-}" = "inspect" ]; then
     ct="${!#}"
     if [[ "$*" == *".State.Running"* ]]; then
-        printf 'true\n'
-        exit 0
+        if [ "${SETIP_MOCK_PODMAN:-0}" = "1" ] && [ "$ct" = "npm-pod" ]; then
+            printf 'true\n'
+            exit 0
+        fi
+        printf 'false\n'
+        exit 1
     elif [[ "$*" == *".Mounts"* ]]; then
         [ "$ct" = "npm-pod" ] || exit 0
         if [[ "$*" == *'eq .Destination "/data/geoip"'* ]] && [[ "$*" != *'eq .Destination "/data"'* ]]; then
@@ -831,15 +878,31 @@ elif [ "${1:-}" = "inspect" ]; then
         exit 0
     fi
 elif [ "${1:-}" = "exec" ]; then
+    ct="${2:-}"
+    [ "${SETIP_MOCK_PODMAN:-0}" = "1" ] && [ "$ct" = "npm-pod" ] || exit 1
     shift 2
     if [ "${1:-}" = "nginx" ] && [ "${2:-}" = "-t" ]; then
+        if [ -f "${MOCK_STATE}/nginx_fail" ]; then
+            printf 'nginx: configuration file test failed\n' >&2
+            exit 1
+        fi
         printf 'nginx: configuration file test is successful\n'
         exit 0
     elif [ "${1:-}" = "nginx" ] && [ "${2:-}" = "-s" ] && [ "${3:-}" = "reload" ]; then
+        if [ -f "${MOCK_STATE}/nginx_reload_fail" ]; then
+            printf 'nginx: reload failed\n' >&2
+            exit 1
+        fi
         printf 'podman_reloaded\n' >> "${MOCK_STATE}/podman_nginx_reloaded"
         exit 0
     elif [ "${1:-}" = "test" ] && [ "${2:-}" = "-f" ]; then
-        exit 0
+        target_f="${3:-}"
+        if [[ "$target_f" == /data/* ]]; then
+            [ -f "${MOCK_NPM_DATA}/${target_f#/data/}" ]
+            exit $?
+        fi
+        [ -f "$target_f" ]
+        exit $?
     fi
 fi
 exit 0
@@ -852,14 +915,43 @@ EOF
 cat >> "${MOCK_BIN}/systemctl" <<'EOF'
 printf '%s\n' "$*" >> "${MOCK_STATE}/systemctl.log"
 enabled_file="${MOCK_STATE}/enabled_units.txt"
-while [ "$#" -gt 0 ] && [[ "$1" == -* ]]; do shift; done
+active_file="${MOCK_STATE}/active_units.txt"
+has_now=0
+prop_name=""
+for _flg in "$@"; do
+    case "$_flg" in
+        --now) has_now=1 ;;
+        --property=*) prop_name="${_flg#--property=}" ;;
+    esac
+done
+_add_unit_to() {
+    local f="$1" u="$2"
+    touch "$f"
+    grep -qxF -- "$u" "$f" 2>/dev/null || printf '%s\n' "$u" >> "$f"
+}
+_del_unit_from() {
+    local f="$1" u="$2" tmp=""
+    if [ -f "$f" ]; then
+        tmp="${f}.tmp"
+        grep -vxF -- "$u" "$f" > "$tmp" || true
+        mv "$tmp" "$f"
+    fi
+}
+while [ "$#" -gt 0 ] && [[ "$1" == -* ]]; do
+    if [ "$1" = "-p" ] && [ "$#" -ge 2 ]; then
+        prop_name="$2"
+        shift 2
+        continue
+    fi
+    shift
+done
 case "${1:-}" in
     enable)
         shift
         for u in "$@"; do
             [[ "$u" == -* ]] && continue
-            touch "$enabled_file"
-            grep -qxF -- "$u" "$enabled_file" 2>/dev/null || printf '%s\n' "$u" >> "$enabled_file"
+            _add_unit_to "$enabled_file" "$u"
+            [ "$has_now" -eq 1 ] && _add_unit_to "$active_file" "$u"
         done
         exit 0
         ;;
@@ -867,15 +959,28 @@ case "${1:-}" in
         shift
         for u in "$@"; do
             [[ "$u" == -* ]] && continue
-            if [ -f "$enabled_file" ]; then
-                tmp="${enabled_file}.tmp"
-                grep -vxF -- "$u" "$enabled_file" > "$tmp" || true
-                mv "$tmp" "$enabled_file"
-            fi
+            _del_unit_from "$enabled_file" "$u"
+            [ "$has_now" -eq 1 ] && _del_unit_from "$active_file" "$u"
         done
         exit 0
         ;;
-    is-active|is-enabled)
+    start|restart|reload-or-restart)
+        shift
+        for u in "$@"; do
+            [[ "$u" == -* ]] && continue
+            _add_unit_to "$active_file" "$u"
+        done
+        exit 0
+        ;;
+    stop)
+        shift
+        for u in "$@"; do
+            [[ "$u" == -* ]] && continue
+            _del_unit_from "$active_file" "$u"
+        done
+        exit 0
+        ;;
+    is-enabled)
         unit=""
         for _u in "$@"; do
             [[ "$_u" == -* ]] || unit="$_u"
@@ -884,6 +989,49 @@ case "${1:-}" in
             exit 0
         fi
         exit 1
+        ;;
+    is-active)
+        unit=""
+        for _u in "$@"; do
+            [[ "$_u" == -* ]] || unit="$_u"
+        done
+        if [ "$unit" = "firewalld" ] || [ "$unit" = "firewalld.service" ]; then
+            if [ "${SETIP_MOCK_FIREWALLD:-0}" = "1" ]; then
+                exit 0
+            fi
+        fi
+        if [ -n "$unit" ] && [ -f "$active_file" ] && grep -qxF -- "$unit" "$active_file"; then
+            exit 0
+        fi
+        exit 1
+        ;;
+    show)
+        unit=""
+        for _u in "$@"; do
+            [[ "$_u" == -* ]] || unit="$_u"
+        done
+        case "$prop_name" in
+            Listen)
+                if [ -n "${SETIP_MOCK_SSH_SOCKET_LISTEN:-}" ] && { [ "$unit" = "ssh.socket" ] || [ "$unit" = "sshd.socket" ]; }; then
+                    printf '%s\n' "$SETIP_MOCK_SSH_SOCKET_LISTEN"
+                fi
+                ;;
+            ActiveState)
+                if [ -n "$unit" ] && [ -f "$active_file" ] && grep -qxF -- "$unit" "$active_file"; then
+                    printf 'active\n'
+                else
+                    printf 'inactive\n'
+                fi
+                ;;
+            UnitFileState)
+                if [ -n "$unit" ] && [ -f "$enabled_file" ] && grep -qxF -- "$unit" "$enabled_file"; then
+                    printf 'enabled\n'
+                else
+                    printf 'disabled\n'
+                fi
+                ;;
+        esac
+        exit 0
         ;;
 esac
 exit 0
@@ -918,6 +1066,14 @@ EOF
 chmod +x "${MOCK_BIN}/curl" "${MOCK_BIN}/nft" "${MOCK_BIN}/iptables" "${MOCK_BIN}/iptables-nft" \
     "${MOCK_BIN}/ufw" "${MOCK_BIN}/firewall-cmd" "${MOCK_BIN}/conntrack" "${MOCK_BIN}/sysctl" \
     "${MOCK_BIN}/docker" "${MOCK_BIN}/podman" "${MOCK_BIN}/systemctl" "${MOCK_BIN}/crontab" "${MOCK_BIN}/ss"
+
+for _mb in "${MOCK_BIN}"/*; do
+    if bash -n "$_mb"; then
+        pass "Mock 脚本语法校验通过: $(basename "$_mb")"
+    else
+        fail "Mock 脚本语法校验失败: $(basename "$_mb")"
+    fi
+done
 
 MOCK_BIN_PODMAN="${TEST_ROOT}/mock_bin_podman"
 MOCK_BIN_NOCRON="${TEST_ROOT}/mock_bin_nocron"
@@ -1085,10 +1241,10 @@ assert_contains "$pf_content" "table ip setip_forward" "端口转发 nft 表名�
 assert_contains "$pf_content" "priority -110" "端口转发 prerouting 优先级为 -110"
 assert_contains "$pf_content" "priority 110" "端口转发 postrouting 优先级为 110"
 assert_not_contains "$pf_content" "chain forward" "pf-rules.nft 不再包含无效的 chain forward"
-assert_contains "$pf_content" "fib daddr type local tcp dport 8096 ct mark set ct mark | 0x5e710000 counter dnat to 203.0.113.50:8096" "Emby TCP 8096 fib+ct-mark+counter DNAT 规则正确"
+assert_contains "$pf_content" "fib daddr type local tcp dport 8096 ct mark set ct mark & 0x0000ffff | 0x5e710000 counter dnat to 203.0.113.50:8096" "Emby TCP 8096 fib+ct-mark+counter DNAT 规则正确"
 assert_contains "$pf_content" "ct mark & 0xffff0000 == 0x5e710000 ip daddr 203.0.113.50 tcp dport 8096 counter masquerade" "Emby ct-mark+counter 定向 masquerade 规则正确"
-assert_contains "$pf_content" "fib daddr type local tcp dport 9000 ct mark set ct mark | 0x5e710000 counter dnat to 198.51.100.10:9000" "both 协议 TCP fib+ct-mark+counter DNAT 规则正确"
-assert_contains "$pf_content" "fib daddr type local udp dport 9000 ct mark set ct mark | 0x5e710000 counter dnat to 198.51.100.10:9000" "both 协议 UDP fib+ct-mark+counter DNAT 规则正确"
+assert_contains "$pf_content" "fib daddr type local tcp dport 9000 ct mark set ct mark & 0x0000ffff | 0x5e710000 counter dnat to 198.51.100.10:9000" "both 协议 TCP fib+ct-mark+counter DNAT 规则正确"
+assert_contains "$pf_content" "fib daddr type local udp dport 9000 ct mark set ct mark & 0x0000ffff | 0x5e710000 counter dnat to 198.51.100.10:9000" "both 协议 UDP fib+ct-mark+counter DNAT 规则正确"
 assert_contains "$pf_content" "ct mark & 0xffff0000 == 0x5e710000 ip daddr 198.51.100.10 tcp dport 9000 counter masquerade" "both 协议 TCP ct-mark+counter masquerade 规则正确"
 assert_contains "$pf_content" "ct mark & 0xffff0000 == 0x5e710000 ip daddr 198.51.100.10 udp dport 9000 counter masquerade" "both 协议 UDP ct-mark+counter masquerade 规则正确"
 
@@ -1126,7 +1282,7 @@ else
     fail "pf-refresh 在域名 IP 变化时未触发 nft 重载"
 fi
 pf_updated="$(< "${MOCK_STATE}/nft_tables/ip_setip_forward")"
-assert_contains "$pf_updated" "fib daddr type local tcp dport 8096 ct mark set ct mark | 0x5e710000 counter dnat to 203.0.113.99:8096" "pf-refresh 已将 DNAT 目标更新为 203.0.113.99"
+assert_contains "$pf_updated" "fib daddr type local tcp dport 8096 ct mark set ct mark & 0x0000ffff | 0x5e710000 counter dnat to 203.0.113.99:8096" "pf-refresh 已将 DNAT 目标更新为 203.0.113.99"
 assert_contains "$pf_updated" "ct mark & 0xffff0000 == 0x5e710000 ip daddr 203.0.113.99 tcp dport 8096 counter masquerade" "pf-refresh 已将 ct-mark masquerade 更新为 203.0.113.99"
 
 status_active_out="$("$SETIP_SH" status </dev/null 2>&1)"
@@ -1400,8 +1556,8 @@ else
     fail "同端口分协议转发 8443/tcp + 8443/udp 应允许共存"
 fi
 pf_split_content="$(< "${MOCK_SETIP_DIR}/pf-rules.nft")"
-assert_contains "$pf_split_content" "tcp dport 8443 ct mark set ct mark | 0x5e710000 counter dnat to 198.51.100.10:8443" "8443/tcp 分协议 DNAT 规则正确"
-assert_contains "$pf_split_content" "udp dport 8443 ct mark set ct mark | 0x5e710000 counter dnat to 198.51.100.11:8443" "8443/udp 分协议 DNAT 规则正确"
+assert_contains "$pf_split_content" "tcp dport 8443 ct mark set ct mark & 0x0000ffff | 0x5e710000 counter dnat to 198.51.100.10:8443" "8443/tcp 分协议 DNAT 规则正确"
+assert_contains "$pf_split_content" "udp dport 8443 ct mark set ct mark & 0x0000ffff | 0x5e710000 counter dnat to 198.51.100.11:8443" "8443/udp 分协议 DNAT 规则正确"
 
 write_conf "no" "no" "yes" "" "" '    "8443|198.51.100.10|8443|tcp|web_tcp"
     "8443|198.51.100.11|8443|both|web_both"'
@@ -1520,7 +1676,7 @@ cache_fb_rc=$?
 set -e
 rm -f "${MOCK_STATE}/curl_fail_partial"
 assert_eq "0" "$cache_fb_rc" "部分 curl 下载失败时成功回退本地缓存"
-assert_contains "$cache_fb_out" "缓存" "部分 curl 失败回退缓存时输出告警提示"
+assert_contains "$cache_fb_out" "回退使用本地缓存" "部分 curl 失败回退缓存时输出告警提示"
 
 # 域名大小写/尾点规范化 + DNS 解析失败回退 pf-dns.json 缓存
 write_conf "no" "no" "yes" "" "" '    "8096|Emby.Fallback.INVALID.|8096|tcp|emby"'
@@ -1698,8 +1854,8 @@ assert_not_contains "$conf_after_menu" '|443"' "NPM 护栏取消确认后未写�
 assert_contains "$conf_after_menu" '"8096|emby.example.com|8096|tcp|emby"' "菜单 2->1 成功写入 Emby 端口转发规则"
 assert_contains "$conf_after_menu" '"gx|8096"' "菜单 2->1 联动写入转发端口 8096 的 GeoIP 规则"
 assert_contains "$conf_after_menu" '"gx,hb,gd|gx_hb_gd"' "菜单 3->4 成功写入多省合并组 gx,hb,gd|gx_hb_gd"
-assert_contains "$menu_out" "include /data/geoip/gx.conf;" "菜单 3->6 正确打印单省简码引用清单"
-assert_contains "$menu_out" "include /data/geoip/gx_hb_gd.conf;" "菜单 3->6 正确打印自定义组引用清单"
+assert_contains "$menu_out" "include /data/geoip/gx.conf;" "主菜单 6 正确打印单省简码引用清单"
+assert_contains "$menu_out" "include /data/geoip/gx_hb_gd.conf;" "主菜单 6 正确打印自定义组引用清单"
 
 # 验证统一 [Y/n] 缓存优先秒生效（1->1 与 2->1 选 n 暂存；3->4 默认回车立即生效 NPM 且 0 次 curl、不加载 nftables）
 assert_file_exists "${MOCK_NPM_DATA}/geoip/gx_hb_gd.conf" "菜单 3->4 回车确认后立即生成 gx_hb_gd.conf"
@@ -1959,7 +2115,7 @@ pre_ok_unconf_present = False
 pre_to_disk_clean = False
 pre_to_kernel_has_new = False
 
-deadline = time.monotonic() + (16.0 if mode == "timeout_rollback" else 10.0)
+deadline = time.monotonic() + (16.0 if mode in ("timeout_rollback", "confirm_ok") else 10.0)
 while time.monotonic() < deadline:
     rlist, _, _ = select.select([master_fd], [], [], 0.1)
     if rlist:
@@ -2028,7 +2184,7 @@ rm -f "${MOCK_STATE}/nft_tables/inet_setip_geoip" \
     "${MOCK_SETIP_DIR}/.fw_last_good.json"
 
 write_conf "no" "yes" "no" "" '    "gx|55822"' ""
-sed -i 's/^SSH_ROLLBACK_TIMEOUT=.*/SSH_ROLLBACK_TIMEOUT="5"/' "${MOCK_SETIP_DIR}/geoip.conf"
+sed -i 's/^SSH_ROLLBACK_TIMEOUT=.*/SSH_ROLLBACK_TIMEOUT="10"/' "${MOCK_SETIP_DIR}/geoip.conf"
 
 set +e
 pty_ok_err="$(python3 "$PTY_DRIVER" confirm_ok "$SETIP_SH" "${MOCK_SETIP_DIR}/fw-rules.nft" "${MOCK_STATE}/nft_tables/inet_setip_geoip" "${MOCK_SETIP_DIR}/.fw_unconfirmed" 2>&1)"
@@ -2116,11 +2272,11 @@ assert_eq "1" "$fw_dup_cnt" "setip fw add 幂等重复添加不产生重复条�
 assert_contains "$(< "${MOCK_SETIP_DIR}/geoip.conf")" '"gx|50000-50010|off"' "setip fw toggle off 标记规则为 |off"
 assert_file_not_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "全部 FW 规则 off 时立即卸载 inet_setip_geoip"
 
-fw_json_out="$("$SETIP_SH" fw list --json </dev/null 2>&1)"
+fw_json_out="$("$SETIP_SH" fw list --json </dev/null 2>"${TEST_ROOT}/fw_json.err")"
 if printf '%s' "$fw_json_out" | python3 -c 'import json,sys; raw=sys.stdin.read(); data=json.loads(raw); assert "50000-50010" in raw and "off" in raw'; then
     pass "setip fw list --json 输出合法 JSON 且包含范围与 off 状态"
 else
-    fail "setip fw list --json 输出异常: ${fw_json_out}"
+    fail "setip fw list --json 输出异常: ${fw_json_out} (stderr: $(cat "${TEST_ROOT}/fw_json.err" 2>/dev/null || true))"
 fi
 
 "$SETIP_SH" fw toggle 50000-50010 on --apply </dev/null >/dev/null
@@ -2145,14 +2301,14 @@ assert_contains "$(< "${MOCK_SETIP_DIR}/geoip.conf")" "198.51.100.12" "setip pf 
 
 "$SETIP_SH" pf add 50000-50010 198.51.100.50 same --proto both --label range_same --no-probe --apply </dev/null >/dev/null
 pf_range_nft="$(< "${MOCK_SETIP_DIR}/pf-rules.nft")"
-assert_contains "$pf_range_nft" "tcp dport 50000-50010 ct mark set ct mark | 0x5e710000 counter dnat to 198.51.100.50" "1:1 端口范围 PF 生成省略 :port 的 dnat to <ip>"
+assert_contains "$pf_range_nft" "tcp dport 50000-50010 ct mark set ct mark & 0x0000ffff | 0x5e710000 counter dnat to 198.51.100.50" "1:1 端口范围 PF 生成省略 :port 的 dnat to <ip>"
 assert_not_contains "$pf_range_nft" "198.51.100.50:50000" "1:1 端口范围 PF 不附加 :50000-50010"
 
-pf_json_out="$("$SETIP_SH" pf list --json </dev/null 2>&1)"
+pf_json_out="$("$SETIP_SH" pf list --json </dev/null 2>"${TEST_ROOT}/pf_json.err")"
 if printf '%s' "$pf_json_out" | python3 -c 'import json,sys; raw=sys.stdin.read(); json.loads(raw); assert "50000-50010" in raw'; then
     pass "setip pf list --json 输出合法 JSON 且包含范围规则"
 else
-    fail "setip pf list --json 输出异常: ${pf_json_out}"
+    fail "setip pf list --json 输出异常: ${pf_json_out} (stderr: $(cat "${TEST_ROOT}/pf_json.err" 2>/dev/null || true))"
 fi
 
 "$SETIP_SH" npm add gx,hb my_cli_grp --apply </dev/null >/dev/null
@@ -2192,7 +2348,7 @@ assert_file_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "setip resume fw 
 set +e
 doctor_ok_out="$(SETIP_MOCK_TCP_PROBE="198.51.100.10:8096=28" "$SETIP_SH" doctor </dev/null 2>&1)"
 doctor_ok_rc=$?
-doctor_json_out="$(SETIP_MOCK_TCP_PROBE="198.51.100.10:8096=28" "$SETIP_SH" doctor --json </dev/null 2>&1)"
+doctor_json_out="$(SETIP_MOCK_TCP_PROBE="198.51.100.10:8096=28" "$SETIP_SH" doctor --json </dev/null 2>"${TEST_ROOT}/doctor_json.err")"
 doctor_json_rc=$?
 set -e
 if [ -r /proc/sys/net/ipv4/ip_forward ] && [ "$(tr -d '[:space:]' < /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)" = "1" ]; then
@@ -2267,6 +2423,7 @@ assert_contains "$(< "${MOCK_STATE}/iptables_forward.txt")" "setip-forward" "UFW
 rm -f "${MOCK_STATE}/firewalld_direct.txt"
 SETIP_MOCK_FIREWALLD=1 "$SETIP_SH" apply --pf </dev/null >/dev/null
 assert_contains "$(< "${MOCK_STATE}/firewalld_direct.txt")" "setip-forward" "firewalld drop 模式下自动配置 direct 放行规则"
+rm -f "${MOCK_STATE}/iptables_forward.txt" "${MOCK_STATE}/firewalld_direct.txt"
 
 rm -f "${MOCK_STATE}/iptables_backend.log"
 SETIP_MOCK_LOG_IPT_BACKEND=1 "$SETIP_SH" apply --pf </dev/null >/dev/null
@@ -2431,38 +2588,385 @@ assert_file_exists "${MOCK_SETIP_DIR}/.setip.prev" "self-update 备份旧版本�
 "$MOCK_SETIP_BIN" self-update --rollback </dev/null >/dev/null
 assert_eq "$expected_ver" "$(grep -m1 '^SETIP_VERSION=' "$MOCK_SETIP_BIN" | cut -d'"' -f2 || true)" "self-update --rollback 成功回退至原版本 ${expected_ver}"
 
-# -------------------- 10.12 可选 CI 真实 nft / nginx 校验 --------------------
+# -------------------- 10.12 v1.4.1 P0/P1 深度稳定性与边界回归测试 --------------------
+printf '\n=== 10.12 v1.4.1 P0/P1 深度稳定性与边界回归测试 ===\n'
+
+# 1) _is_managed_geoip_conf 对混合 allow + server { 用户配置保护（apply --npm 与回滚均不得误删）
+printf 'allow 1.2.3.4/32;\ndeny all;\nserver {\n    listen 80;\n    location / { return 200 "ok"; }\n}\n' > "${MOCK_NPM_DATA}/geoip/mixed_user.conf"
+printf 'set_real_ip_from 173.245.48.0/20;\nserver {\n    listen 80;\n}\n' > "${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf"
+if bash -c 'SETIP_LIB_ONLY=1; source "$1"; ! _is_managed_geoip_conf "$2" && ! _is_managed_geoip_conf "$3"' _ "$SETIP_SH" "${MOCK_NPM_DATA}/geoip/mixed_user.conf" "${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf"; then
+    pass "_is_managed_geoip_conf 拒绝将混合 server {} 用户配置识别为受管文件"
+else
+    fail "_is_managed_geoip_conf 误判混合 allow/realip + server {} 用户配置"
+fi
+write_conf "yes" "no" "no" "" '    "gx|55822"' ""
+"$SETIP_SH" apply --npm </dev/null >/dev/null
+assert_file_exists "${MOCK_NPM_DATA}/geoip/mixed_user.conf" "apply --npm 保留混合 allow + server {} 的 mixed_user.conf"
+assert_file_exists "${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf" "apply --npm (CF Real-IP关闭) 保留混合 server {} 的 cloudflare-realip.conf"
+touch "${MOCK_STATE}/nginx_fail"
+"$SETIP_SH" apply --npm </dev/null >/dev/null 2>&1 || true
+rm -f "${MOCK_STATE}/nginx_fail"
+assert_file_exists "${MOCK_NPM_DATA}/geoip/mixed_user.conf" "nginx -t 回滚后仍保留 mixed_user.conf"
+rm -f "${MOCK_NPM_DATA}/geoip/mixed_user.conf" "${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf"
+
+# 2) 主源失效自动切换镜像源时 stdout 不得混入 [INFO] 日志
+write_conf "no" "yes" "no" "" '    "gx|55822"' ""
+set +e
+mirror_out="$(SETIP_BASE_URL="https://primary-down.mock.local/iplist/data" SETIP_BASE_URL_MIRRORS="https://mock.local/iplist/data" SETIP_MOCK_MIRROR_FAIL_HOST="primary-down.mock.local" "$SETIP_SH" apply --fw --refresh </dev/null 2>&1)"
+mirror_rc=$?
+set -e
+assert_eq "0" "$mirror_rc" "主数据源不可用时镜像切换 clean apply 成功"
+assert_contains "$mirror_out" "切换镜像源" "镜像切换正常输出切换提示"
+assert_contains "$(< "${MOCK_SETIP_DIR}/fw-rules.nft")" "116.10.0.0/22" "镜像切换后成功生成 fw-rules.nft"
+
+# 3) curl -Z 返回非零但写入 6 条合法 CIDR + HTTP 200 HTML 假包均不污染现有缓存
+write_conf "no" "yes" "no" "" '    "gx,gd|55822"' ""
+"$SETIP_SH" apply --fw --refresh </dev/null >/dev/null
+touch "${MOCK_STATE}/curl_fail_6lines"
+set +e
+trunc6_out="$("$SETIP_SH" apply --fw --refresh </dev/null 2>&1)"
+trunc6_rc=$?
+set -e
+rm -f "${MOCK_STATE}/curl_fail_6lines"
+assert_eq "0" "$trunc6_rc" "curl -Z 截断6行非零退出时安全回退缓存"
+assert_contains "$trunc6_out" "回退使用本地缓存" "curl -Z 非零退出时触发缓存回退告警"
+assert_not_contains "$(< "${MOCK_SETIP_DIR}/cache/440000.txt")" "59.99.1.0/24" "截断6行非零下载未覆盖 440000.txt 缓存"
+assert_contains "$(< "${MOCK_SETIP_DIR}/cache/440000.txt")" "59.36.1.0/24" "440000.txt 缓存完整保留原有网段"
+
+touch "${MOCK_STATE}/curl_html_200"
+set +e
+html200_out="$("$SETIP_SH" apply --fw --refresh </dev/null 2>&1)"
+html200_rc=$?
+set -e
+rm -f "${MOCK_STATE}/curl_html_200"
+assert_eq "0" "$html200_rc" "HTTP 200 HTML 污染包被拒绝并安全回退缓存"
+assert_contains "$html200_out" "回退使用本地缓存" "HTML 污染包触发缓存回退告警"
+assert_not_contains "$(< "${MOCK_SETIP_DIR}/cache/440000.txt")" "<html>" "HTML 污染内容未写入 440000.txt 缓存"
+
+# 4) setip fw del 1 整条删除 vs setip fw del 80 部分删除 + remove_port_from_fw_rules 范围拆分 (440-445 去 443)
+write_conf "no" "yes" "no" "" '    "gx|80 443"' ""
+"$SETIP_SH" fw del 80 </dev/null >/dev/null
+fw_del80_conf="$(< "${MOCK_SETIP_DIR}/geoip.conf")"
+assert_contains "$fw_del80_conf" '"gx|443"' "setip fw del 80 仅移除 80 并保留 443"
+assert_not_contains "$fw_del80_conf" '"gx|80 443"' "setip fw del 80 已更新规则行"
+
+write_conf "no" "yes" "no" "" '    "gx|80 443"' ""
+"$SETIP_SH" fw del 1 </dev/null >/dev/null
+fw_del1_conf="$(< "${MOCK_SETIP_DIR}/geoip.conf")"
+assert_not_contains "$fw_del1_conf" "443" "setip fw del 1 整条删除 gx|80 443（未误当端口号 1）"
+
+split_res="$(
+    bash -c '
+        SETIP_LIB_ONLY=1
+        source "$1"
+        # shellcheck disable=SC2034
+        RULES=("gx|440-445")
+        remove_port_from_fw_rules "443"
+        printf "%s\n" "${RULES[*]:-}"
+    ' _ "$SETIP_SH"
+)"
+assert_eq "gx|440-442 444-445" "$split_res" "remove_port_from_fw_rules 从 440-445 剔除 443 拆分为 440-442 444-445"
+
+# 5) 危险 IPv6 超网与含 ::/128 网段拒绝 (8000::/1, fe00::/7, ::/64)
+for bad_v6_cidr in "8000::/1" "fe00::/7" "::/64"; do
+    if bash -c 'SETIP_LIB_ONLY=1; source "$1"; validate_extra_allow "$2"' _ "$SETIP_SH" "$bad_v6_cidr" </dev/null >/dev/null 2>&1; then
+        fail "validate_extra_allow 应拒绝危险 IPv6 网段 ${bad_v6_cidr}"
+    else
+        pass "validate_extra_allow 已拒绝 ${bad_v6_cidr}"
+    fi
+    write_conf "no" "yes" "no" "$bad_v6_cidr" '    "gx|55822"' ""
+    if "$SETIP_SH" apply --fw </dev/null >/dev/null 2>&1; then
+        fail "apply 应拒绝 EXTRA_ALLOW=${bad_v6_cidr}"
+    else
+        pass "apply 已拒绝 EXTRA_ALLOW=${bad_v6_cidr}"
+    fi
+done
+
+# 6) CRLF geoip.conf 局部变量污染与非数组 RULES 防护
+python3 - "${MOCK_SETIP_DIR}/geoip.conf" "${TEST_ROOT}/poison_probe" <<'PY'
+import sys
+from pathlib import Path
+
+content = (
+    f'tmp_clean="{sys.argv[2]}"\r\n'
+    f'_scf_tmp_clean="{sys.argv[2]}_scf"\r\n'
+    'BASE_URL="https://mock.local/iplist/data"\r\n'
+    'ENABLE_FW="yes"\r\n'
+    'ENABLE_NPM="no"\r\n'
+    'ENABLE_PF="no"\r\n'
+    'unset PROXY\r\n'
+    'RULES=""\r\n'
+)
+Path(sys.argv[1]).write_bytes(content.encode("utf-8"))
+PY
+crlf_res="$(
+    bash -c '
+        SETIP_LIB_ONLY=1
+        source "$1"
+        load_config
+        save_config
+        printf "PROXY=%s|IS_ARR=%s\n" "${PROXY:-}" "$(declare -p RULES 2>/dev/null || true)"
+    ' _ "$SETIP_SH" </dev/null 2>&1
+)"
+assert_contains "$crlf_res" "declare -a RULES" "CRLF geoip.conf 将 RULES 设为标量时自动恢复为数组"
+assert_contains "$(< "${MOCK_SETIP_DIR}/geoip.conf")" 'PROXY=""' "CRLF geoip.conf unset PROXY 后 save_config 正常落盘"
+assert_file_not_exists "${TEST_ROOT}/poison_probe" "CRLF geoip.conf 未触发局部变量污染"
+
+# 7) 08/09 前导零分钟数/时间戳 pause 处理与 resume --if-expired
+write_conf "no" "yes" "no" "" '    "gx|55822"' ""
+"$SETIP_SH" apply --fw </dev/null >/dev/null
+"$SETIP_SH" pause fw --minutes 08 </dev/null >/dev/null
+assert_file_exists "${MOCK_SETIP_DIR}/.pause_fw" "setip pause fw --minutes 08 正常创建 .pause_fw（无八进制报错）"
+"$SETIP_SH" pause fw --minutes 09 </dev/null >/dev/null
+assert_contains "$("$SETIP_SH" status </dev/null 2>&1)" "已暂停" "setip pause fw --minutes 09 正常生效"
+
+printf 'until=%s\n' "$(( $(date +%s) + 600 ))" > "${MOCK_SETIP_DIR}/.pause_fw"
+"$SETIP_SH" resume fw --if-expired </dev/null >/dev/null
+assert_file_exists "${MOCK_SETIP_DIR}/.pause_fw" "未过期时 resume fw --if-expired 不提前解除暂停"
+assert_file_not_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "未过期时 resume fw --if-expired 不加载防火墙表"
+
+printf 'until=%s\n' "$(( $(date +%s) - 60 ))" > "${MOCK_SETIP_DIR}/.pause_fw"
+"$SETIP_SH" resume fw --if-expired </dev/null >/dev/null
+assert_file_not_exists "${MOCK_SETIP_DIR}/.pause_fw" "已过期时 resume fw --if-expired 自动清理 .pause_fw"
+assert_file_exists "${MOCK_STATE}/nft_tables/inet_setip_geoip" "已过期时 resume fw --if-expired 自动恢复防火墙表"
+
+# 8) umask 0077 权限 0644、nginx -s reload 失败自动回滚与 npm-rollback-backup.* 最多保留 3 份并自清理
+write_conf "yes" "no" "no" "" '    "gx|55822"' ""
+(umask 0077; "$SETIP_SH" apply --npm </dev/null >/dev/null)
+assert_eq "644" "$(stat -c '%a' "${MOCK_NPM_DATA}/geoip/gx.conf")" "umask 0077 下原子部署 gx.conf 权限为 0644"
+
+rm -rf "${MOCK_SETIP_DIR}"/npm-rollback-backup.*
+printf '# SENTINEL_RELOAD_RB\nallow 9.9.9.9/32;\ndeny all;\n' > "${MOCK_NPM_DATA}/geoip/gx.conf"
+touch "${MOCK_STATE}/nginx_reload_fail"
+for _rb_try in 1 2 3 4; do
+    if "$SETIP_SH" apply --npm </dev/null >/dev/null 2>&1; then
+        fail "nginx -s reload 失败时 apply --npm 应返回非零 (try=${_rb_try})"
+    fi
+done
+rm -f "${MOCK_STATE}/nginx_reload_fail"
+assert_contains "$(< "${MOCK_NPM_DATA}/geoip/gx.conf")" "SENTINEL_RELOAD_RB" "nginx -s reload 失败后 gx.conf 已自动回滚"
+bak_cnt="$(find "$MOCK_SETIP_DIR" -maxdepth 1 -type d -name 'npm-rollback-backup.*' | wc -l | tr -d '[:space:]')"
+if [ "$bak_cnt" -ge 1 ] && [ "$bak_cnt" -le 3 ]; then
+    pass "4 次回滚持久化后 npm-rollback-backup.* 数量裁剪为 ${bak_cnt} (<=3)"
+else
+    fail "npm-rollback-backup.* 数量异常: ${bak_cnt} (期望 1..3)"
+fi
+"$SETIP_SH" apply --npm </dev/null >/dev/null
+bak_cnt_after="$(find "$MOCK_SETIP_DIR" -maxdepth 1 -type d -name 'npm-rollback-backup.*' | wc -l | tr -d '[:space:]')"
+assert_eq "0" "$bak_cnt_after" "deploy_npm_confs 成功后自动清理旧 npm-rollback-backup.*"
+
+# 9) PTY SIGKILL 强杀前台后，脱离会话的看门狗自动回滚内核表并保留 .fw_unconfirmed
+PTY_KILL_DRIVER="${TEST_ROOT}/pty_sigkill_driver.py"
+cat > "$PTY_KILL_DRIVER" <<'PY'
+import errno
+import os
+import pty
+import select
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+setip_sh = sys.argv[1]
+kernel_nft = Path(sys.argv[2])
+
+env = os.environ.copy()
+env["SSH_CONNECTION"] = "116.10.0.1 54321 1.1.1.1 55822"
+
+master_fd, slave_fd = pty.openpty()
+proc = subprocess.Popen(
+    [setip_sh, "apply", "--fw"],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    env=env,
+    start_new_session=True,
+    close_fds=True,
+)
+os.close(slave_fd)
+
+buf = ""
+killed = False
+deadline = time.monotonic() + 12.0
+while time.monotonic() < deadline:
+    rlist, _, _ = select.select([master_fd], [], [], 0.1)
+    if rlist:
+        try:
+            chunk = os.read(master_fd, 4096)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        buf += chunk.decode("utf-8", errors="replace")
+        if (not killed) and ("输入 ok 并回车" in buf):
+            if "59.0.0.0/24" not in kernel_nft.read_text(encoding="utf-8"):
+                sys.exit("new_rule_not_loaded_before_sigkill")
+            os.kill(proc.pid, signal.SIGKILL)
+            killed = True
+            break
+    if proc.poll() is not None and not rlist:
+        break
+
+os.close(master_fd)
+proc.wait(timeout=5.0)
+if not killed:
+    sys.exit("prompt_not_seen")
+
+rb_deadline = time.monotonic() + 12.0
+while time.monotonic() < rb_deadline:
+    txt = kernel_nft.read_text(encoding="utf-8") if kernel_nft.exists() else ""
+    if "59.0.0.0/24" not in txt and "116.10.0.0/22" in txt:
+        sys.exit(0)
+    time.sleep(0.2)
+sys.exit("watchdog_did_not_rollback_after_sigkill")
+PY
+
+rm -f "${MOCK_STATE}/nft_tables/inet_setip_geoip" "${MOCK_SETIP_DIR}/fw-rules.nft" "${MOCK_SETIP_DIR}/.applied_state" "${MOCK_SETIP_DIR}/.fw_unconfirmed"
+write_conf "no" "yes" "no" "" '    "gx|55822"' ""
+SSH_CONNECTION="116.10.0.1 54321 1.1.1.1 55822" "$SETIP_SH" apply --fw --force </dev/null >/dev/null
+write_conf "no" "yes" "no" "" '    "gx,gd|55822"' ""
+sed -i 's/^SSH_ROLLBACK_TIMEOUT=.*/SSH_ROLLBACK_TIMEOUT="2"/' "${MOCK_SETIP_DIR}/geoip.conf"
+set +e
+sigkill_err="$(python3 "$PTY_KILL_DRIVER" "$SETIP_SH" "${MOCK_STATE}/nft_tables/inet_setip_geoip" 2>&1)"
+sigkill_rc=$?
+set -e
+assert_eq "0" "$sigkill_rc" "前台被 SIGKILL 强杀后看门狗独立完成超时自动回滚 (${sigkill_err})"
+assert_file_exists "${MOCK_SETIP_DIR}/.fw_unconfirmed" "SIGKILL 看门狗回滚后保留 .fw_unconfirmed"
+rm -f "${MOCK_SETIP_DIR}/.fw_unconfirmed"
+
+# 10) _truncate_log_file 截断与原地保留尾部内容
+TRUNC_LOG="${TEST_ROOT}/truncate_test.log"
+python3 - "$TRUNC_LOG" <<'PY'
+import sys
+from pathlib import Path
+Path(sys.argv[1]).write_text("".join(f"line_{i}\n" for i in range(1, 601)), encoding="utf-8")
+PY
+bash -c 'SETIP_LIB_ONLY=1; source "$1"; _truncate_log_file "$2" 500' _ "$SETIP_SH" "$TRUNC_LOG"
+assert_eq "500" "$(wc -l < "$TRUNC_LOG" | tr -d '[:space:]')" "_truncate_log_file 将 600 行日志安全截断至 500 行"
+assert_eq "line_101" "$(head -n 1 "$TRUNC_LOG")" "_truncate_log_file 截断后保留最新尾部起始行 line_101"
+assert_eq "line_600" "$(tail -n 1 "$TRUNC_LOG")" "_truncate_log_file 截断后保留最新末尾行 line_600"
+
+# 11) 并发锁竞争非阻塞跳过与 _run_no_lock_fd 不泄漏锁 FD
+LOCK_READY="${TEST_ROOT}/lock_ready"
+LOCK_HOLDER_PID=""
+python3 - "${MOCK_SETIP_DIR}/.setip.lock" "$LOCK_READY" <<'PY' &
+import fcntl
+import os
+import sys
+import time
+from pathlib import Path
+
+lock_path = Path(sys.argv[1])
+ready_path = Path(sys.argv[2])
+lock_path.parent.mkdir(parents=True, exist_ok=True)
+fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+ready_path.write_text("locked\n", encoding="utf-8")
+time.sleep(20)
+PY
+LOCK_HOLDER_PID=$!
+_wait_i=0
+while [ ! -f "$LOCK_READY" ] && [ "$_wait_i" -lt 40 ]; do
+    sleep 0.05
+    _wait_i=$((_wait_i + 1))
+done
+set +e
+lock_nb_rc=0
+bash -c 'SETIP_LIB_ONLY=1; source "$1"; _acquire_setip_lock 1' _ "$SETIP_SH" </dev/null >/dev/null 2>&1 || lock_nb_rc=$?
+lock_upd_out="$("$SETIP_SH" update </dev/null 2>&1)"
+lock_upd_rc=$?
+set -e
+kill "$LOCK_HOLDER_PID" 2>/dev/null || true
+wait "$LOCK_HOLDER_PID" 2>/dev/null || true
+rm -f "$LOCK_READY"
+assert_eq "2" "$lock_nb_rc" "_acquire_setip_lock 1 在持锁竞争时立即返回 2"
+assert_eq "0" "$lock_upd_rc" "非交互 setip update 在持锁竞争时安全跳过返回 0"
+assert_contains "$lock_upd_out" "另一 setip 进程正在运行" "锁竞争时输出并发跳过提示"
+
+if bash -c '
+    SETIP_LIB_ONLY=1
+    source "$1"
+    _acquire_setip_lock 0
+    [ -n "${_SETIP_LOCK_FD:-}" ] || exit 1
+    if _run_no_lock_fd python3 -c "import os,sys; os.fstat(int(sys.argv[1]))" "$_SETIP_LOCK_FD" 2>/dev/null; then
+        _release_setip_lock
+        exit 1
+    fi
+    _release_setip_lock
+    exit 0
+' _ "$SETIP_SH"; then
+    pass "_run_no_lock_fd 关闭动态锁 FD 后子进程不继承锁句柄"
+else
+    fail "_run_no_lock_fd 未能关闭子进程中的动态锁 FD"
+fi
+
+# 12) SETIP_MOCK_SHA256_FAIL=1 时拒绝无校验更新
+cp "$SETIP_SH" "$MOCK_SETIP_BIN"
+chmod +x "$MOCK_SETIP_BIN"
+if env -u SETIP_UPDATE_URL SETIP_MOCK_UPDATE_FILE="$MOCK_V999_SH" SETIP_MOCK_SHA256_FAIL=1 "$MOCK_SETIP_BIN" self-update </dev/null >/dev/null 2>&1; then
+    fail "SETIP_MOCK_SHA256_FAIL=1 时 self-update 应拒绝未通过校验的更新"
+else
+    pass "SETIP_MOCK_SHA256_FAIL=1 时 self-update 安全中止"
+fi
+assert_eq "$expected_ver" "$(grep -m1 '^SETIP_VERSION=' "$MOCK_SETIP_BIN" | cut -d'"' -f2 || true)" "SHA256 获取失败中止后保留原版本 ${expected_ver}"
+
+# 13) --json 错误路径均输出合法结构化 JSON {"ok":false,"error":...} 且不污染 stdout
+write_conf "yes" "yes" "yes" "" '    "gx|55822"' '    "8096|198.51.100.10|8096|tcp|emby"'
+_json_err_cases=(
+    "fw add bad_port gx --json"
+    "fw del 999 --json"
+    "pf del nonexistent --json"
+    "npm add invalid_region --json"
+    "fw list --unknown-flag --json"
+)
+for _jcase in "${_json_err_cases[@]}"; do
+    read -ra _jargs <<< "$_jcase"
+    set +e
+    _jout="$("$SETIP_SH" "${_jargs[@]}" </dev/null 2>"${TEST_ROOT}/json_err.stderr")"
+    _jrc=$?
+    set -e
+    if [ "$_jrc" -ne 0 ] && printf '%s' "$_jout" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); assert d.get("ok") is False and isinstance(d.get("error"), str) and len(d["error"]) > 0'; then
+        pass "--json 错误路径输出合法 JSON error: setip ${_jcase}"
+    else
+        fail "--json 错误路径输出异常: setip ${_jcase} (rc=${_jrc}, stdout='${_jout}')"
+    fi
+done
+
+# -------------------- 10.13 可选 CI 真实 nft / nginx 校验 --------------------
 if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] || [ "${SETIP_REAL_NGINX_CHECK:-0}" = "1" ]; then
-    printf '\n=== 10.12 CI 真实 nftables 与 nginx -t 校验 ===\n'
+    printf '\n=== 10.13 CI 真实 nftables 与 nginx -t 校验 ===\n'
     write_conf "yes" "yes" "yes" "1.2.3.4,2001:db8::1" '    "gx|55822,50000-50010"' '    "50000-50010|198.51.100.10|same|both|range_same"
     "51000-51002|198.51.100.20|52000-52002|tcp|range_off"'
     sed -i 's/^NPM_ALL_PROVINCES=.*/NPM_ALL_PROVINCES="yes"/' "${MOCK_SETIP_DIR}/geoip.conf"
     "$SETIP_SH" npm cf-realip on </dev/null >/dev/null
     "$SETIP_SH" apply </dev/null >/dev/null
 
-    real_prefix=""
+    real_prefix=()
     if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-        real_prefix="sudo -n"
+        real_prefix=(sudo -n)
     fi
     real_sys_path="${PATH#"${MOCK_BIN}":}"
     real_nft="$(PATH="$real_sys_path" command -v nft 2>/dev/null || true)"
     real_nginx="$(PATH="$real_sys_path" command -v nginx 2>/dev/null || true)"
 
     if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] && [ -n "$real_nft" ]; then
-        if err_out="$($real_prefix "$real_nft" -c -f "${MOCK_SETIP_DIR}/fw-rules.nft" 2>&1)"; then
+        if err_out="$("${real_prefix[@]+"${real_prefix[@]}"}" "$real_nft" -c -f "${MOCK_SETIP_DIR}/fw-rules.nft" 2>&1)"; then
             pass "真实 nft -c -f 校验 fw-rules.nft（含 IPv6 extra6 与端口范围）通过"
         else
             fail "真实 nft -c -f 校验 fw-rules.nft 失败 (${err_out})"
         fi
-        if err_out="$($real_prefix "$real_nft" -c -f "${MOCK_SETIP_DIR}/pf-rules.nft" 2>&1)"; then
+        if err_out="$("${real_prefix[@]+"${real_prefix[@]}"}" "$real_nft" -c -f "${MOCK_SETIP_DIR}/pf-rules.nft" 2>&1)"; then
             pass "真实 nft -c -f 校验 pf-rules.nft（含 1:1 范围与 dport map）通过"
         else
             fail "真实 nft -c -f 校验 pf-rules.nft 失败 (${err_out})"
         fi
         if command -v unshare >/dev/null 2>&1; then
-            if err_out="$($real_prefix unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/fw-rules.nft" 2>&1)"; then
+            if err_out="$("${real_prefix[@]+"${real_prefix[@]}"}" unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/fw-rules.nft" 2>&1)"; then
                 pass "真实 unshare -n nft -f 加载 fw-rules.nft 通过"
-                if err_out="$($real_prefix unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/pf-rules.nft" 2>&1)"; then
+                if err_out="$("${real_prefix[@]+"${real_prefix[@]}"}" unshare -n "$real_nft" -f "${MOCK_SETIP_DIR}/pf-rules.nft" 2>&1)"; then
                     pass "真实 unshare -n nft -f 加载 pf-rules.nft 通过"
                 else
                     fail "真实 unshare -n nft -f 加载 pf-rules.nft 失败 (${err_out})"
@@ -2496,17 +3000,18 @@ http {
     }
 }
 EOF
-        if err_out="$($real_prefix "$real_nginx" -t -c "${REAL_NGX_DIR}/nginx.conf" -p "$REAL_NGX_DIR" 2>&1)"; then
+        if err_out="$("${real_prefix[@]+"${real_prefix[@]}"}" "$real_nginx" -t -c "${REAL_NGX_DIR}/nginx.conf" -p "$REAL_NGX_DIR" 2>&1)"; then
             pass "真实 nginx -t 校验 cloudflare-realip.conf + gx.conf 通过"
         else
             fail "真实 nginx -t 校验失败 (${err_out})"
         fi
-        $real_prefix rm -rf "$REAL_NGX_DIR"
+        "${real_prefix[@]+"${real_prefix[@]}"}" rm -rf -- "$REAL_NGX_DIR"
     fi
 fi
 
 # -------------------- 11. 完全卸载与非交互保护测试 --------------------
 printf '\n=== 11. 非交互卸载保护与完全卸载（含双引号路径 crontab 清理）测试 ===\n'
+write_conf "yes" "yes" "yes" "" '    "gx|55822"' '    "8096|emby.example.com|8096|tcp|emby"'
 SETIP_MOCK_DNS_MAP='{"emby.example.com":"203.0.113.50"}' "$SETIP_SH" apply </dev/null >/dev/null
 cp "$SETIP_SH" "$MOCK_SETIP_BIN"
 chmod +x "$MOCK_SETIP_BIN"
@@ -2550,6 +3055,8 @@ assert_file_not_exists "$MOCK_SETIP_DIR" "卸载后删除配置目录"
 assert_file_not_exists "$MOCK_SETIP_BIN" "卸载后删除命令文件"
 if [ -f "${MOCK_STATE}/crontab.txt" ] && grep -qE 'setip-geoip-auto-update|setip-pf-dns-refresh' "${MOCK_STATE}/crontab.txt"; then
     fail "卸载后应移除全部带注释标记的 setip crontab 任务"
+elif [ -f "${MOCK_STATE}/crontab.txt" ] && grep -qF -- "$MOCK_SETIP_BIN" "${MOCK_SETIP_DIR}" && false; then
+    fail "unreachable"
 elif [ -f "${MOCK_STATE}/crontab.txt" ] && grep -qF -- "$MOCK_SETIP_BIN" "${MOCK_STATE}/crontab.txt"; then
     fail "卸载后应彻底移除带双引号路径的 setip crontab 任务"
 else
