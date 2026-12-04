@@ -1,13 +1,13 @@
 #!/bin/bash
 # =====================================================================
-# setip - Linux / Debian GeoIP 地区访问限制与端口转发管理工具
+# setip - Linux GeoIP 地区访问限制与端口转发工具
 # 项目地址: https://github.com/yellowdking/setip
 # =====================================================================
 set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="1.4.1"
+SETIP_VERSION="2.0.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -736,7 +736,7 @@ save_config() {
         printf 'ENABLE_CRON="%s"\n' "$(escape_conf_val "${ENABLE_CRON:-}")"
         printf 'CRON_SCHEDULE="%s"\n' "$(escape_conf_val "${CRON_SCHEDULE:-}")"
         printf '\n'
-        printf '# GeoIP 规则列表: "地区简码或6位代码(逗号分隔)|端口(空格分隔) 或 NPM自定义组名"\n'
+        printf '# GeoIP 规则列表: "地区简码或6位代码(逗号分隔)|端口/范围(空格分隔) 或 NPM自定义组名[|on/off]"\n'
         printf 'RULES=(\n'
         local r
         for r in ${RULES[@]+"${RULES[@]}"}; do
@@ -744,7 +744,7 @@ save_config() {
         done
         printf ')\n'
         printf '\n'
-        printf '# 端口转发列表: "监听端口|目标地址(IPv4或域名)|目标端口|协议(tcp/udp/both)|备注名"\n'
+        printf '# 端口转发列表: "监听端口/范围|目标地址(IPv4或域名)|目标端口或same|协议(tcp/udp/both)|备注名[|on/off]"\n'
         printf 'PF_RULES=(\n'
         for r in ${PF_RULES[@]+"${PF_RULES[@]}"}; do
             printf '    "%s"\n' "$(escape_conf_val "$r")"
