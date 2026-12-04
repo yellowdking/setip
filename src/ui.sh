@@ -29,7 +29,6 @@ _ui_save_config() {
         _BANNER_DIRTY_VALID=0
         return 0
     fi
-    log_err "保存配置失败: ${CONF_FILE}"
     set_last_notice err "保存配置失败: ${CONF_FILE}"
     return 1
 }
@@ -211,6 +210,57 @@ _is_valid_pf_label() {
     return 0
 }
 
+_is_valid_proxy_url() {
+    local val="${1:-}"
+    [ -n "$val" ] || return 0
+    if [[ "$val" == -* ]] || [[ "$val" =~ [[:space:][:cntrl:]] ]]; then
+        return 1
+    fi
+    local has_scheme=0 rest="$val"
+    if [[ "$val" == *://* ]]; then
+        local scheme="${val%%://*}"
+        rest="${val#*://}"
+        [[ "$scheme" =~ ^[A-Za-z][A-Za-z0-9+.-]*$ ]] || return 1
+        has_scheme=1
+    fi
+    rest="${rest%/}"
+    [ -n "$rest" ] || return 1
+    local hostport="$rest"
+    if [[ "$rest" == *@* ]]; then
+        local auth="${rest%@*}"
+        hostport="${rest##*@}"
+        [ -n "$auth" ] || return 1
+        [[ "$auth" == */* ]] && return 1
+    fi
+    [ -n "$hostport" ] || return 1
+    [[ "$hostport" == */* ]] && return 1
+    local host="" port=""
+    if [[ "$hostport" =~ ^\[([0-9A-Fa-f:.]+)\](:([0-9]+))?$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[3]}"
+        [ -n "$host" ] || return 1
+        if [ "$has_scheme" -eq 0 ] && [ -z "$port" ]; then
+            return 1
+        fi
+        if [ -n "$port" ]; then
+            is_valid_port "$port" || return 1
+        fi
+        return 0
+    fi
+    if [[ "$hostport" == *:* ]]; then
+        host="${hostport%:*}"
+        port="${hostport##*:}"
+        [ -n "$host" ] || return 1
+        [[ "$host" == *:* ]] && return 1
+        [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]] || return 1
+        is_valid_port "$port" || return 1
+        return 0
+    fi
+    [ "$has_scheme" -eq 1 ] || return 1
+    [[ "$hostport" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]] || return 1
+    return 0
+}
+
 _validate_pf_tport_for_lport() {
     local lport="$1"
     local tport="$2"
@@ -220,19 +270,23 @@ _validate_pf_tport_for_lport() {
         return 0
     fi
     if ! is_valid_port_or_range "$tport"; then
+        log_err "目标端口无效: ${tport}"
         return 1
     fi
     if [ "$l_start" -eq "$l_end" ]; then
         if ! is_valid_port "$tport"; then
-            log_err "单端口监听不支持范围目标端口: ${tport}"
-            return 1
+            _parse_port_spec_bounds "$tport" t_start t_end || { log_err "目标端口无效: ${tport}"; return 1; }
+            if [ "$t_start" -ne "$t_end" ]; then
+                log_err "单端口监听不支持范围目标端口: ${tport}"
+                return 1
+            fi
         fi
         return 0
     fi
     if is_valid_port "$tport"; then
         return 0
     fi
-    _parse_port_spec_bounds "$tport" t_start t_end || return 1
+    _parse_port_spec_bounds "$tport" t_start t_end || { log_err "目标端口无效: ${tport}"; return 1; }
     local l_width=$((l_end - l_start))
     local t_width=$((t_end - t_start))
     if [ "$l_width" -ne "$t_width" ]; then
@@ -503,13 +557,13 @@ print_status_banner() {
         fw_pause_rem="$(_get_pause_remaining_str fw 2>/dev/null || true)"
         fw_badge="${C_YELLOW}⏸ 已暂停${C_RESET}${fw_pause_rem:+ (${fw_pause_rem})}"
     elif [ "$ENABLE_FW" != "yes" ]; then
-        if [ "$fw_tbl_loaded" -eq 1 ]; then
+        if [ "$fw_tbl_loaded" -eq 1 ] || [ -f "$RULES_NFT" ]; then
             fw_badge="${C_YELLOW}◐ 待应用${C_RESET}"
         else
             fw_badge="${C_DIM}○ 关闭${C_RESET}"
         fi
     elif [ "$active_fw_cnt" -eq 0 ]; then
-        if [ "$fw_tbl_loaded" -eq 1 ]; then
+        if [ "$fw_tbl_loaded" -eq 1 ] || [ -f "$RULES_NFT" ]; then
             fw_badge="${C_YELLOW}◐ 待应用${C_RESET}"
         else
             fw_badge="${C_DIM}○ 无规则${C_RESET}"
@@ -526,13 +580,13 @@ print_status_banner() {
         pf_pause_rem="$(_get_pause_remaining_str pf 2>/dev/null || true)"
         pf_badge="${C_YELLOW}⏸ 已暂停${C_RESET}${pf_pause_rem:+ (${pf_pause_rem})}"
     elif [ "$ENABLE_PF" != "yes" ]; then
-        if [ "$pf_tbl_loaded" -eq 1 ]; then
+        if [ "$pf_tbl_loaded" -eq 1 ] || [ -f "$PF_NFT" ]; then
             pf_badge="${C_YELLOW}◐ 待应用${C_RESET}"
         else
             pf_badge="${C_DIM}○ 关闭${C_RESET}"
         fi
     elif [ "$active_pf_cnt" -eq 0 ]; then
-        if [ "$pf_tbl_loaded" -eq 1 ]; then
+        if [ "$pf_tbl_loaded" -eq 1 ] || [ -f "$PF_NFT" ]; then
             pf_badge="${C_YELLOW}◐ 待应用${C_RESET}"
         else
             pf_badge="${C_DIM}○ 无规则${C_RESET}"
@@ -994,7 +1048,9 @@ menu_manage_fw() {
                 local sel_str=""
                 rc=0
                 sel_str="$(prompt_select_indices "删除规则编号 [1-${#fw_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#fw_indices[@]}")" || rc=$?
-                if [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
                     set_last_notice info "已取消"
                     continue
                 fi
@@ -1017,6 +1073,8 @@ menu_manage_fw() {
                     CONFIG_DIRTY=1
                     log_ok "已删除 ${#real_del_indices[@]} 条规则"
                     prompt_apply_modules fw || true
+                else
+                    pause_if_tty
                 fi
                 ;;
             4)
@@ -1045,7 +1103,9 @@ menu_manage_fw() {
                 local sel_str=""
                 rc=0
                 sel_str="$(prompt_select_indices "启停规则编号 [1-${#fw_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#fw_indices[@]}")" || rc=$?
-                if [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
                     set_last_notice info "已取消"
                     continue
                 fi
@@ -1192,10 +1252,6 @@ menu_manage_pf() {
                         log_err "监听端口无效（支持 1-65535 或 START-END）"
                         continue
                     fi
-                    if _is_ssh_port "$in_lport"; then
-                        log_err "禁止转发当前 SSH 端口 (${in_lport})"
-                        continue
-                    fi
                     if pf_port_proto_exists "$in_lport" "tcp" && pf_port_proto_exists "$in_lport" "udp"; then
                         log_err "端口冲突: ${in_lport} 的 TCP 与 UDP 均已占用"
                         continue
@@ -1252,7 +1308,6 @@ menu_manage_pf() {
                         break
                     fi
                     if ! _validate_pf_tport_for_lport "$in_lport" "$in_tport"; then
-                        log_err "目标端口无效"
                         continue
                     fi
                     [ "${in_tport,,}" = "same" ] && in_tport="same"
@@ -1281,6 +1336,10 @@ menu_manage_pf() {
                             continue
                             ;;
                     esac
+                    if [ "${SETIP_FORCE:-0}" != "1" ] && { [ "$in_proto" = "tcp" ] || [ "$in_proto" = "both" ]; } && _is_ssh_port "$in_lport"; then
+                        log_err "禁止转发当前 SSH 端口: ${in_lport}/${in_proto}"
+                        continue
+                    fi
                     if pf_port_proto_exists "$in_lport" "$in_proto"; then
                         log_err "协议冲突: ${in_lport}/${in_proto}"
                         continue
@@ -1390,10 +1449,6 @@ menu_manage_pf() {
                         log_err "监听端口无效（支持 1-65535 或 START-END）"
                         continue
                     fi
-                    if _is_ssh_port "$new_lport"; then
-                        log_err "禁止转发当前 SSH 端口 (${new_lport})"
-                        continue
-                    fi
                     if [ "$state" = "on" ] && pf_port_proto_exists "$new_lport" "tcp" "$real_idx" && pf_port_proto_exists "$new_lport" "udp" "$real_idx"; then
                         log_err "端口冲突: ${new_lport} 已被占用"
                         continue
@@ -1462,7 +1517,6 @@ menu_manage_pf() {
                         break
                     fi
                     if ! _validate_pf_tport_for_lport "$new_lport" "$new_tport"; then
-                        log_err "目标端口无效"
                         continue
                     fi
                     [ "${new_tport,,}" = "same" ] && new_tport="same"
@@ -1491,6 +1545,10 @@ menu_manage_pf() {
                             continue
                             ;;
                     esac
+                    if [ "${SETIP_FORCE:-0}" != "1" ] && { [ "$new_proto" = "tcp" ] || [ "$new_proto" = "both" ]; } && _is_ssh_port "$new_lport"; then
+                        log_err "禁止转发当前 SSH 端口: ${new_lport}/${new_proto}"
+                        continue
+                    fi
                     if [ "$state" = "on" ] && pf_port_proto_exists "$new_lport" "$new_proto" "$real_idx"; then
                         log_err "协议冲突: ${new_lport}/${new_proto}"
                         continue
@@ -1584,7 +1642,9 @@ menu_manage_pf() {
                 local sel_str=""
                 rc=0
                 sel_str="$(prompt_select_indices "删除规则编号 [1-${#pf_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#pf_indices[@]}")" || rc=$?
-                if [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
                     set_last_notice info "已取消"
                     continue
                 fi
@@ -1779,7 +1839,9 @@ menu_manage_pf() {
                 local sel_str=""
                 rc=0
                 sel_str="$(prompt_select_indices "启停规则编号 [1-${#pf_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#pf_indices[@]}")" || rc=$?
-                if [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
                     set_last_notice info "已取消"
                     continue
                 fi
@@ -2227,6 +2289,10 @@ menu_manage_npm() {
                     rc=0
                     prompt_read gname "自定义组名（回车默认 ${suggested}，q 取消）: " "$suggested" 1 || rc=$?
                     if [ "$rc" -eq 2 ]; then
+                        NPM_RUNTIME="$prev_rt_4"
+                        NPM_CONTAINER="$prev_ct_4"
+                        NPM_OUT_DIR="$prev_dir_4"
+                        NPM_INCLUDE_PREFIX="$prev_pre_4"
                         return 0
                     elif [ "$rc" -eq 1 ]; then
                         cancelled=1
@@ -2290,7 +2356,9 @@ menu_manage_npm() {
                 local sel_str=""
                 rc=0
                 sel_str="$(prompt_select_indices "删除自定义组编号 [1-${#npm_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#npm_indices[@]}")" || rc=$?
-                if [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
                     set_last_notice info "已取消"
                     continue
                 fi
@@ -2363,7 +2431,9 @@ menu_manage_npm() {
                 local sel_str=""
                 rc=0
                 sel_str="$(prompt_select_indices "启停自定义组编号 [1-${#npm_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#npm_indices[@]}")" || rc=$?
-                if [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
                     set_last_notice info "已取消"
                     continue
                 fi
@@ -2518,7 +2588,7 @@ menu_sync_apply() {
         _flush_last_notice
         local dirty_mods="" cache_hint=""
         dirty_mods="$(get_dirty_modules 2>/dev/null || true)"
-        if [ -f "${CACHE_DIR}/china.txt" ]; then
+        if [ -s "${CACHE_DIR}/china.txt" ]; then
             cache_hint="${C_GREEN}可用${C_RESET}"
         else
             cache_hint="${C_YELLOW}未拉取${C_RESET}"
@@ -2573,10 +2643,17 @@ _interactive_cleanup_legacy() {
         printf '\n检测到旧版残留:\n'
         printf '%s\n' "$legacy_out" | sed 's/^/  - /'
         if prompt_confirm "清理以上旧版残留？ [y/N]: " n; then
-            cleanup_legacy || true
+            local clean_ok=0
+            if cleanup_legacy; then
+                clean_ok=1
+            fi
             invalidate_session_caches
             _BANNER_DIRTY_VALID=0
-            set_last_notice ok "旧版残留清理完成"
+            if [ "$clean_ok" -eq 1 ]; then
+                set_last_notice ok "旧版残留清理完成"
+            else
+                set_last_notice err "旧版残留清理失败，请查看错误输出"
+            fi
         else
             set_last_notice info "已取消"
         fi
@@ -2614,10 +2691,11 @@ _interactive_pause_menu() {
                 set_last_notice info "已取消"
                 return 0
             fi
-            if ! [[ "$mins" =~ ^[0-9]+$ ]]; then
-                set_last_notice err "分钟数须为非负整数"
+            if ! [[ "$mins" =~ ^[0-9]+$ ]] || [ "${#mins}" -gt 6 ]; then
+                set_last_notice err "分钟数须为不超过 6 位的非负整数"
                 return 0
             fi
+            mins=$((10#$mins))
             if pause_modules "$target" "$mins"; then
                 _BANNER_DIRTY_VALID=0
                 set_last_notice ok "已暂停: ${target}"
@@ -2719,7 +2797,7 @@ menu_global_settings() {
                 fi
                 ;;
             2)
-                local new_proxy="" proxy_prompt="" proxy_def=""
+                local new_proxy="" proxy_prompt="" proxy_def="" cancelled=0
                 if [ -n "$PROXY" ]; then
                     proxy_def="$PROXY"
                     proxy_prompt="下载代理（回车保留 \"${PROXY}\"，- 清空，q 取消）: "
@@ -2727,18 +2805,28 @@ menu_global_settings() {
                     proxy_def=""
                     proxy_prompt="下载代理（如 http://127.0.0.1:7890，回车直连，q 取消）: "
                 fi
-                rc=0
-                prompt_read new_proxy "$proxy_prompt" "$proxy_def" 1 || rc=$?
-                if [ "$rc" -eq 2 ]; then
-                    return 0
-                elif [ "$rc" -eq 1 ]; then
+                while true; do
+                    rc=0
+                    prompt_read new_proxy "$proxy_prompt" "$proxy_def" 1 || rc=$?
+                    if [ "$rc" -eq 2 ]; then
+                        return 0
+                    elif [ "$rc" -eq 1 ]; then
+                        cancelled=1
+                        break
+                    fi
+                    _trim_var new_proxy
+                    case "${new_proxy,,}" in
+                        -|clear|none) new_proxy=""; break ;;
+                    esac
+                    if [ -z "$new_proxy" ] || _is_valid_proxy_url "$new_proxy"; then
+                        break
+                    fi
+                    log_err "代理格式无效（需为 scheme://host[:port] 或 host:port，且不能包含空白或控制字符）"
+                done
+                if [ "$cancelled" -eq 1 ]; then
                     set_last_notice info "已取消"
                     continue
                 fi
-                _trim_var new_proxy
-                case "${new_proxy,,}" in
-                    -|clear|none) new_proxy="" ;;
-                esac
                 local prev_proxy="$PROXY"
                 PROXY="$new_proxy"
                 if ! _ui_save_config; then
