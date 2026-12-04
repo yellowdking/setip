@@ -2983,9 +2983,10 @@ main() {
             interactive_menu
             ;;
         apply|update)
-            local is_update=0
+            local is_update=0 SETIP_NONBLOCK_LOCK=0
             if [ "$cmd" = "update" ]; then
                 is_update=1
+                SETIP_NONBLOCK_LOCK=1
             fi
             shift
             local do_fw=0 do_pf=0 do_npm=0
@@ -3021,7 +3022,14 @@ main() {
                 if [ "$mod_count" -gt 1 ]; then
                     require_root || return 1
                     ensure_dependencies || return 1
-                    _acquire_setip_lock || return 1
+                    local lock_rc=0
+                    _acquire_setip_lock "$SETIP_NONBLOCK_LOCK" || lock_rc=$?
+                    if [ "$SETIP_NONBLOCK_LOCK" = "1" ] && [ "$lock_rc" -eq 2 ]; then
+                        log_info "另一 setip 进程正在运行，已跳过本次操作"
+                        return 0
+                    elif [ "$lock_rc" -ne 0 ]; then
+                        return 1
+                    fi
                     local comb_rc=0
                     if [ "$do_fw" -eq 1 ]; then
                         apply_fw_only "$eff_cache" || comb_rc=$?
