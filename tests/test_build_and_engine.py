@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/build.py and src/engine.py (v1.4.1)."""
+"""Unit tests for scripts/build.py and src/engine.py (v2.0.0)."""
 
 from __future__ import annotations
 
@@ -135,7 +135,7 @@ class TestBuildScript(unittest.TestCase):
         self.assertFalse(built.startswith(b"\xef\xbb\xbf"))
         self.assertNotIn(build.EMBED_MARKER.encode("utf-8"), built)
         self.assertTrue(built.startswith(b"#!/bin/bash\n"))
-        self.assertIn(b'SETIP_VERSION="', built)
+        self.assertIn(b'SETIP_VERSION="2.0.0"\n', built)
 
         total_lines = built.count(b"\n")
         self.assertGreater(total_lines, 1000)
@@ -255,7 +255,7 @@ class TestBuildScript(unittest.TestCase):
 
 
 class TestEngineV140(unittest.TestCase):
-    """Tests for src/engine.py v1.4.0 capabilities."""
+    """Tests for src/engine.py v2.0.0 capabilities."""
 
     def setUp(self) -> None:
         engine._FILE_NETS_CACHE.clear()
