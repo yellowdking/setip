@@ -5,9 +5,11 @@
 # =====================================================================
 set -Eeuo pipefail
 
-export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
+    export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+fi
 
-SETIP_VERSION="2.1.1"
+SETIP_VERSION="2.1.2"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -8594,7 +8596,7 @@ _handle_ssh_lockout_preflight() {
             log_err "非交互模式下检测到 SSH 锁死风险，已中止应用！（如确认无误可加 --force 参数）"
             return 1
         fi
-    elif [ "$ENABLE_FW" = "yes" ] && [ "$META_FW_RULE_COUNT" -gt 0 ] \
+    elif [ -t 0 ] && [ "$ENABLE_FW" = "yes" ] && [ "$META_FW_RULE_COUNT" -gt 0 ] \
         && { [ "$META_SSH_CLIENT_UNKNOWN" = "True" ] || [ "$META_SSH_CLIENT_UNKNOWN" = "true" ]; } \
         && { [ -z "$META_SSH_RISK" ] || [ "$META_SSH_RISK" = "none" ]; }; then
         log_warn "当前防火墙规则覆盖 SSH 端口，但未能检测到客户端 IP（可能被 sudo/su/tmux 清除），无法预检当前连接是否命中白名单！"
@@ -15972,6 +15974,8 @@ self_update() {
             sha_urls+=(
                 "https://github.com/${SETIP_REPO}/releases/latest/download/setip.sh.sha256"
                 "https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh.sha256"
+                "https://cdn.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh.sha256"
+                "https://fastly.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh.sha256"
             )
         else
             sha_urls=("${SETIP_UPDATE_URL}.sha256")
