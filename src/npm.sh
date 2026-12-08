@@ -303,38 +303,29 @@ _is_managed_geoip_conf() {
         ' "$f" 2>/dev/null
         return $?
     fi
-    if [[ "$base" =~ ^([0-9]{6}|allow)\.conf$ ]]; then
+    local stem="${base%.conf}"
+    if [[ "$base" =~ ^([0-9]{6}|allow|china|cn)\.conf$ ]] \
+        || { [[ "${stem,,}" =~ ^[a-z]{2}$ ]] && [ -n "${PROV_SHORT_TO_CODE[${stem,,}]:-}" ]; }; then
         if awk '
+            BEGIN { has_acl = 0 }
             {
                 line = $0
                 sub(/\r$/, "", line)
                 sub(/^[ \t]+/, "", line)
                 if (line == "" || substr(line, 1, 1) == "#") next
-                if (line ~ /^(allow|deny)[ \t]+[^;{}]+[ \t]*;[ \t]*(#.*)?$/) next
+                if (line ~ /^(allow|deny)[ \t]+[^;{}]+[ \t]*;[ \t]*(#.*)?$/) {
+                    has_acl = 1
+                    next
+                }
                 exit 1
             }
+            END { exit(has_acl ? 0 : 1) }
         ' "$f" 2>/dev/null; then
             return 0
         fi
         return 1
     fi
-    # 兼容仅含注释 + allow ...; + deny ...;（至少含一条 ACL 指令且不含 server/location 等站点配置）的纯 ACL 片段
-    awk '
-        BEGIN { has_acl = 0; bad = 0 }
-        {
-            line = $0
-            sub(/\r$/, "", line)
-            sub(/^[ \t]+/, "", line)
-            if (line == "" || substr(line, 1, 1) == "#") next
-            if (line ~ /^(allow|deny)[ \t]+[^;{}]+[ \t]*;[ \t]*(#.*)?$/) {
-                has_acl = 1
-                next
-            }
-            bad = 1
-            exit 1
-        }
-        END { exit((!bad && has_acl) ? 0 : 1) }
-    ' "$f" 2>/dev/null
+    return 1
 }
 
 _cleanup_stale_npm_backups() {
@@ -536,8 +527,16 @@ deploy_npm_confs() {
         return 1
     fi
 
+    local target_dir_created=0
+    if [ ! -d "$target_out_dir" ]; then
+        target_dir_created=1
+    fi
     mkdir -p "$backup_dir" "$target_out_dir" || return 1
-    chmod 0755 "$target_out_dir" 2>/dev/null || true
+    if [ "$target_dir_created" -eq 1 ]; then
+        chmod 0755 "$target_out_dir" 2>/dev/null || true
+    fi
+    # shellcheck disable=SC2034
+    NPM_LAST_DEPLOY_RELOADED=1
 
     # 收集当前已有文件与待部署文件（调用其他函数前先恢复 nullglob 状态）
     local ng_was_set=0
@@ -587,6 +586,12 @@ deploy_npm_confs() {
             fi
         done
         if [ "$all_unchanged" -eq 1 ]; then
+            if [ "$runtime" = "docker" ] || [ "$runtime" = "podman" ]; then
+                if ! { [ -n "$container" ] && validate_npm_container "$container" "$runtime" && command -v "$runtime" >/dev/null 2>&1 && _run_no_lock_fd "$runtime" inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -qx true; }; then
+                    # shellcheck disable=SC2034
+                    NPM_LAST_DEPLOY_RELOADED=0
+                fi
+            fi
             if [ "$auto_detected_cfg_changed" -eq 1 ]; then
                 [ -n "$detected_new_out_dir" ] && NPM_OUT_DIR="$detected_new_out_dir"
                 [ -n "$detected_new_include_prefix" ] && NPM_INCLUDE_PREFIX="$detected_new_include_prefix"
@@ -717,7 +722,9 @@ deploy_npm_confs() {
                 check_ok=0
             fi
         else
-            log_info "未检测到运行中的 ${runtime} 容器 '${container}'，.conf 文件已写入 ${target_out_dir}"
+            # shellcheck disable=SC2034
+            NPM_LAST_DEPLOY_RELOADED=0
+            log_warn "未检测到运行中的 ${runtime} 容器 '${container}'，.conf 文件已写入 ${target_out_dir} 但尚未重载（状态保持待应用）"
         fi
     elif [ "$runtime" = "native" ]; then
         local nginx_bin=""
@@ -773,6 +780,22 @@ deploy_npm_confs() {
 
     _cleanup_stale_npm_backups
     return 0
+}
+
+# 清理目标目录中未被任何 NPM 站点引用的受管 .conf 文件并按需重载 Nginx（供 npm toggle off --apply / uninstall --purge-npm 调用）
+cleanup_unreferenced_npm_confs() {
+    local work_bak=""
+    work_bak="$(mktemp -d "${TMPDIR:-/tmp}/setip-npm-clean.XXXXXX")" || return 1
+    CLEANUP_DIRS+=("$work_bak")
+    local empty_gen="${work_bak}/empty_gen"
+    mkdir -p "$empty_gen" "${work_bak}/bak" || {
+        rm -rf -- "$work_bak" 2>/dev/null || true
+        return 1
+    }
+    local rc=0
+    deploy_npm_confs "$empty_gen" "${work_bak}/bak" || rc=$?
+    rm -rf -- "$work_bak" 2>/dev/null || true
+    return "$rc"
 }
 
 # ==================== NPM 引用清单 ====================
