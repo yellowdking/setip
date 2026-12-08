@@ -24,12 +24,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
-      - name: Verify pre-built setip.sh and version match on release tags
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Verify pre-built setip.sh and sha256 on PRs, tags, and manual runs (fail on stale artifact)
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
         run: |
           python3 scripts/build.py --check
           VERSION="$(grep -m1 '^SETIP_VERSION="' setip.sh | cut -d'"' -f2)"
@@ -37,20 +37,32 @@ jobs:
             echo "Failed to extract SETIP_VERSION from setip.sh" >&2
             exit 1
           fi
-          EXPECTED_TAG="v${VERSION}"
-          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match SETIP_VERSION (${EXPECTED_TAG})" >&2
-            exit 1
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_TAG="v${VERSION}"
+            if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match SETIP_VERSION (${EXPECTED_TAG})" >&2
+              exit 1
+            fi
           fi
           if [ -f setip.sh.sha256 ]; then
             sha256sum -c setip.sh.sha256
+          else
+            echo "Missing setip.sh.sha256" >&2
+            exit 1
           fi
 
-      - name: Build single-file setip.sh & verify check mode
-        if: "!startsWith(github.ref, 'refs/tags/v')"
+      - name: Verify or prepare single-file setip.sh on main push before release sync
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          python3 scripts/build.py
-          python3 scripts/build.py --check
+          if python3 scripts/build.py --check >/dev/null 2>&1; then
+            sha256sum -c setip.sh.sha256
+          else
+            echo "src/* changed on main push; building fresh setip.sh for test & release sync..."
+            python3 scripts/build.py
+            python3 scripts/build.py --check
+            printf '%s  setip.sh\n' "$(sha256sum setip.sh | awk '{print $1}')" > setip.sh.sha256
+            sha256sum -c setip.sh.sha256
+          fi
 
       - name: Verify LF line endings and no UTF-8 BOM
         run: |
@@ -112,7 +124,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
 
@@ -120,6 +132,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          ensure_verified_release() {
+            local tag="$1"
+            local expected_line
+            expected_line="$(cat setip.sh.sha256)"
+            if gh release view "${tag}" >/dev/null 2>&1; then
+              rm -rf /tmp/rel-verify && mkdir -p /tmp/rel-verify
+              if gh release download "${tag}" -p "setip.sh" -p "setip.sh.sha256" -D /tmp/rel-verify 2>/dev/null \
+                 && [ "$(cat /tmp/rel-verify/setip.sh.sha256)" = "${expected_line}" ] \
+                 && (cd /tmp/rel-verify && sha256sum -c setip.sh.sha256); then
+                echo "Existing release ${tag} assets verified against sha256."
+              else
+                echo "Updating release ${tag} assets to match verified sha256..."
+                gh release upload "${tag}" setip.sh setip.sh.sha256 --clobber
+              fi
+              rm -rf /tmp/rel-verify
+            else
+              gh release create "${tag}" setip.sh setip.sh.sha256 \
+                --title "${tag}" \
+                --generate-notes
+            fi
+          }
+
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             python3 scripts/build.py --check
             VERSION="$(grep -m1 '^SETIP_VERSION="' setip.sh | cut -d'"' -f2)"
@@ -128,10 +162,8 @@ jobs:
               echo "Tag ${GITHUB_REF_NAME} does not match SETIP_VERSION (${TAG})" >&2
               exit 1
             fi
-            printf '%s  setip.sh\n' "$(sha256sum setip.sh | awk '{print $1}')" > setip.sh.sha256
-            gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" setip.sh setip.sh.sha256 \
-              --title "${TAG}" \
-              --generate-notes
+            sha256sum -c setip.sh.sha256
+            ensure_verified_release "${TAG}"
             exit 0
           fi
 
@@ -170,6 +202,4 @@ jobs:
             echo "Tag ${TAG} already exists on origin."
           fi
 
-          gh release view "${TAG}" >/dev/null 2>&1 || gh release create "${TAG}" setip.sh setip.sh.sha256 \
-            --title "${TAG}" \
-            --generate-notes
+          ensure_verified_release "${TAG}"
