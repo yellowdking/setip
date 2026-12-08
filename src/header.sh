@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="2.1.0"
+SETIP_VERSION="2.1.1"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -950,10 +950,12 @@ prompt_select_index() {
     done
 }
 
-# 多选 1..max 序号（支持 1, 1,3, 1-4, all, q）；合法时将排序去重 1-based 编号空格分隔输出到 stdout 返回 0，q 取消返回 1，EOF 返回 2
+# 多选 1..max 序号（支持 1, 1,3, 1-4, all, q）；合法时将排序去重 1-based 编号空格分隔写入 $var_name 返回 0，q 取消返回 1，EOF 返回 2
 prompt_select_indices() {
-    local _psi_prompt="${1:-}"
-    local _psi_max="${2:-0}"
+    local _psi_var="$1"
+    local _psi_prompt="${2:-}"
+    local _psi_max="${3:-0}"
+    [[ "$_psi_var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
     [[ "$_psi_max" =~ ^[1-9][0-9]*$ ]] || return 1
 
     local _psi_raw="" _psi_rc=0 _psi_norm="" _psi_tok=""
@@ -962,7 +964,7 @@ prompt_select_indices() {
     local -A _psi_seen=()
     while true; do
         _psi_rc=0
-        prompt_read _psi_raw "$_psi_prompt" "" 1 >&2 || _psi_rc=$?
+        prompt_read _psi_raw "$_psi_prompt" "" 1 || _psi_rc=$?
         if [ "$_psi_rc" -eq 2 ]; then
             return 2
         elif [ "$_psi_rc" -eq 1 ]; then
@@ -1027,7 +1029,7 @@ prompt_select_indices() {
                     _psi_out+=("$_psi_k")
                 fi
             done
-            printf '%s\n' "${_psi_out[*]}"
+            printf -v "$_psi_var" '%s' "${_psi_out[*]}"
             return 0
         fi
         log_err "编号无效 [1-${_psi_max}]"
