@@ -306,6 +306,45 @@ class TestSyncIpData(unittest.TestCase):
                     f"Overlap detected between {c1} and {c2}",
                 )
 
+    def test_download_security_bounds_and_ip2region_bad_line_budget(self) -> None:
+        import io as _io
+        import urllib.error as _urlerr
+        import urllib.request as _urlreq
+
+        # 1) Reject plain http:// URLs directly
+        with self.assertRaises(ValueError):
+            sync_ip_data.fetch_text("http://insecure.example.com/CN.txt")
+
+        # 2) Reject https -> http downgrade redirect
+        handler = sync_ip_data.HTTPSOnlyRedirectHandler()
+        req = _urlreq.Request("https://secure.example.com/CN.txt")
+        with self.assertRaises(_urlerr.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://downgrade.example.com/CN.txt")
+
+        # 3) Reject oversized response exceeding max_bytes cap
+        fake_stream = _io.BytesIO(b"1.1.1.0/24\n" * 200)
+        with self.assertRaises(ValueError):
+            sync_ip_data._read_bounded(fake_stream, max_bytes=512, label="mock://oversized")
+
+        # 4) ip2region tolerates minor corrupt lines within budget, but fails when budget exceeded
+        ok_lines = [
+            "116.10.0.0|116.10.3.255|中国|广西壮族自治区|南宁市|电信|CN",
+            "corrupt_single_bad_line",
+            "999.1.1.1|1.1.1.1|中国|广东省|深圳市|电信|CN",
+        ]
+        prov_spans, _ = sync_ip_data.parse_ip2region_v4_to_spans(ok_lines, max_bad_lines=2)
+        self.assertEqual(sync_ip_data.spans_to_cidrs(prov_spans["450000"]), ["116.10.0.0/22"])
+
+        with self.assertRaises(ValueError):
+            sync_ip_data.parse_ip2region_v4_to_spans(ok_lines, max_bad_lines=1)
+
+        # 5) Strict freshness check fails closed when API errors
+        with mock.patch.object(sync_ip_data, "_open_https_url", side_effect=OSError("API down")):
+            ok_strict, _ = sync_ip_data.check_metowolf_freshness(30, strict=True)
+            ok_lenient, _ = sync_ip_data.check_metowolf_freshness(30, strict=False)
+        self.assertFalse(ok_strict)
+        self.assertTrue(ok_lenient)
+
 
 if __name__ == "__main__":
     unittest.main()
