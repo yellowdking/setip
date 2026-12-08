@@ -1592,6 +1592,17 @@ conf_after_override="$(< "${MOCK_SETIP_DIR}/geoip.conf")"
 assert_contains "$conf_after_override" 'BASE_URL="https://orig.example.com/iplist/data"' "save_config 保留 geoip.conf 原始 BASE_URL"
 assert_not_contains "$conf_after_override" "temp-override.example.com" "SETIP_BASE_URL 临时覆盖未污染 geoip.conf"
 
+sed -i 's|^BASE_URL=.*|BASE_URL="https://metowolf.github.io/iplist/data"|' "${MOCK_SETIP_DIR}/geoip.conf"
+migrated_base_url="$(
+    SETIP_BASE_URL="" bash -c '
+        SETIP_LIB_ONLY=1
+        source "$1"
+        load_config
+        printf "%s\n" "${BASE_URL:-}"
+    ' _ "$SETIP_SH"
+)"
+assert_eq "https://raw.githubusercontent.com/yellowdking/setip/ip-data" "$migrated_base_url" "旧版默认 metowolf BASE_URL 自动平滑迁移至自托管 ip-data 分支"
+
 # P0 回归：.fw_unconfirmed 阻止非交互 setip update 重载 FW（不破坏 PF/NPM），且 restore_fw_last_good 仅还原 FW 字段
 write_conf "yes" "yes" "yes" "1.2.3.4" '    "gx|55822"
     "gx,hb,gd|gx_hb_gd"' '    "8096|emby.example.com|8096|tcp|emby"'
