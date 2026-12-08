@@ -12,12 +12,23 @@ _run_no_lock_fd() {
     fi
 }
 
-# 并发操作 flock 锁（支持同进程重入计数与非阻塞模式 nonblock=1，无 flock 时安全降级跳过）
+_run_curl_no_lock() {
+    if [ -n "${PROXY:-}" ]; then
+        _run_no_lock_fd env \
+            http_proxy="$PROXY" \
+            https_proxy="$PROXY" \
+            ALL_PROXY="$PROXY" \
+            HTTP_PROXY="$PROXY" \
+            HTTPS_PROXY="$PROXY" \
+            curl "$@"
+    else
+        _run_no_lock_fd curl "$@"
+    fi
+}
+
+# 并发操作锁（优先 flock，无 flock 时自动启用原子 mkdir 目录锁 + 死锁 PID 回收兜底）
 _acquire_setip_lock() {
     local nonblock="${1:-0}"
-    if ! command -v flock >/dev/null 2>&1; then
-        return 0
-    fi
     if [ "${_SETIP_LOCK_DEPTH:-0}" -gt 0 ]; then
         _SETIP_LOCK_DEPTH=$((_SETIP_LOCK_DEPTH + 1))
         return 0
@@ -29,26 +40,61 @@ _acquire_setip_lock() {
         log_err "创建并发锁目录失败: ${lock_dir}"
         return 1
     }
-    local new_fd=""
-    if ! exec {new_fd}>"$lock_file"; then
-        log_err "无法打开并发锁文件: ${lock_file}"
-        return 1
-    fi
-    if [ "$nonblock" = "1" ]; then
-        if ! flock -n "$new_fd"; then
-            exec {new_fd}>&- 2>/dev/null || true
-            return 2
-        fi
-    else
-        if ! flock -w 30 "$new_fd"; then
-            exec {new_fd}>&- 2>/dev/null || true
-            log_err "等待 setip 并发锁超时 (30s): ${lock_file}（可能有其他 setip 进程正在运行）"
+
+    if command -v flock >/dev/null 2>&1; then
+        local new_fd=""
+        if ! exec {new_fd}>"$lock_file"; then
+            log_err "无法打开并发锁文件: ${lock_file}"
             return 1
         fi
+        if [ "$nonblock" = "1" ]; then
+            if ! flock -n "$new_fd"; then
+                exec {new_fd}>&- 2>/dev/null || true
+                return 2
+            fi
+        else
+            if ! flock -w 30 "$new_fd"; then
+                exec {new_fd}>&- 2>/dev/null || true
+                log_err "等待 setip 并发锁超时 (30s): ${lock_file}（可能有其他 setip 进程正在运行）"
+                return 1
+            fi
+        fi
+        _SETIP_LOCK_FD="$new_fd"
+        _SETIP_LOCK_MKDIR=""
+        _SETIP_LOCK_DEPTH=1
+        return 0
     fi
-    _SETIP_LOCK_FD="$new_fd"
-    _SETIP_LOCK_DEPTH=1
-    return 0
+
+    # 无 flock 环境原子 mkdir 目录锁兜底
+    local mlock="${lock_file}.mkdirlock"
+    local waited=0 holder_pid=""
+    while true; do
+        if mkdir "$mlock" 2>/dev/null; then
+            printf '%s\n' "$$" > "${mlock}/pid" 2>/dev/null || true
+            _SETIP_LOCK_FD=""
+            _SETIP_LOCK_MKDIR="$mlock"
+            _SETIP_LOCK_DEPTH=1
+            return 0
+        fi
+        holder_pid=""
+        if [ -r "${mlock}/pid" ]; then
+            IFS= read -r holder_pid < "${mlock}/pid" 2>/dev/null || true
+            _trim_var holder_pid
+            if [[ "$holder_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$holder_pid" 2>/dev/null; then
+                rm -rf -- "$mlock" 2>/dev/null || true
+                continue
+            fi
+        fi
+        if [ "$nonblock" = "1" ]; then
+            return 2
+        fi
+        if [ "$waited" -ge 300 ]; then
+            log_err "等待 setip 目录锁超时 (30s): ${mlock}"
+            return 1
+        fi
+        sleep 0.1 2>/dev/null || { sleep 1; waited=$((waited + 9)); }
+        waited=$((waited + 1))
+    done
 }
 
 _release_setip_lock() {
@@ -62,6 +108,10 @@ _release_setip_lock() {
             flock -u "$_SETIP_LOCK_FD" 2>/dev/null || true
             exec {_SETIP_LOCK_FD}>&- 2>/dev/null || true
             _SETIP_LOCK_FD=""
+        fi
+        if [ -n "${_SETIP_LOCK_MKDIR:-}" ]; then
+            rm -rf -- "$_SETIP_LOCK_MKDIR" 2>/dev/null || true
+            _SETIP_LOCK_MKDIR=""
         fi
     fi
     return 0
@@ -173,14 +223,18 @@ _truncate_log_file() {
 }
 
 clear_firewall_table() {
-    local rc=0
-    if _nft_table_exists inet "$NFT_TABLE"; then
+    local rc=0 q_rc=0
+    _nft_query_table_state inet "$NFT_TABLE" || q_rc=$?
+    if [ "$q_rc" -eq 0 ]; then
         if _run_no_lock_fd nft delete table inet "$NFT_TABLE"; then
             log_ok "已清空 nftables 表: table inet ${NFT_TABLE}"
         else
             log_err "清空 nftables 表失败: table inet ${NFT_TABLE}"
             rc=1
         fi
+    elif [ "$q_rc" -eq 2 ] && command -v nft >/dev/null 2>&1; then
+        log_err "查询 nftables 表状态失败（权限不足或内核不支持），无法确认清空 table inet ${NFT_TABLE}"
+        rc=1
     fi
     if [ -f "$RULES_NFT" ]; then
         if rm -f -- "$RULES_NFT"; then
@@ -419,31 +473,53 @@ _apply_pf_nft_payload() {
         log_err "端口转发 nftables 规则语法预检失败，已中止应用"
         return 1
     }
+    local prev_pf_existed=0 prev_pf_bak="${work_dir}/prev_pf.nft"
+    if _nft_table_exists ip "$PF_NFT_TABLE" && [ -s "$PF_NFT" ]; then
+        cp -a "$PF_NFT" "$prev_pf_bak" 2>/dev/null && prev_pf_existed=1 || true
+    fi
     _run_no_lock_fd nft -f "$final_pf_nft" || {
         log_err "加载端口转发 nftables 规则失败"
         return 1
     }
-    install -m 0644 "$final_pf_nft" "$PF_NFT" || return 1
-    if [ -f "$out_pf_dns_state" ]; then
-        install -m 0644 "$out_pf_dns_state" "$PF_DNS_STATE" || return 1
+    local post_err=0
+    install -m 0644 "$final_pf_nft" "$PF_NFT" || post_err=1
+    if [ "$post_err" -eq 0 ] && [ -f "$out_pf_dns_state" ]; then
+        install -m 0644 "$out_pf_dns_state" "$PF_DNS_STATE" || post_err=1
     fi
-    sync_forward_sysctl 1 || return 1
-    sync_pf_forward_compat 1 || return 1
-    if [ "$sync_systemd_flag" = "1" ]; then
-        sync_systemd || return 1
+    if [ "$post_err" -eq 0 ]; then
+        sync_forward_sysctl 1 || post_err=1
+    fi
+    if [ "$post_err" -eq 0 ]; then
+        sync_pf_forward_compat 1 || post_err=1
+    fi
+    if [ "$post_err" -eq 0 ] && [ "$sync_systemd_flag" = "1" ]; then
+        sync_systemd || post_err=1
+    fi
+    if [ "$post_err" -ne 0 ]; then
+        log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE}"
+        if [ "$prev_pf_existed" -eq 1 ] && [ -s "$prev_pf_bak" ]; then
+            _run_no_lock_fd nft -f "$prev_pf_bak" >/dev/null 2>&1 || true
+        else
+            _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE" >/dev/null 2>&1 || true
+        fi
+        return 1
     fi
     return 0
 }
 
 clear_forward_table() {
-    local rc=0
-    if _nft_table_exists ip "$PF_NFT_TABLE"; then
+    local rc=0 q_rc=0
+    _nft_query_table_state ip "$PF_NFT_TABLE" || q_rc=$?
+    if [ "$q_rc" -eq 0 ]; then
         if _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE"; then
             log_ok "已清空 nftables 端口转发表: table ip ${PF_NFT_TABLE}"
         else
             log_err "清空 nftables 端口转发表失败: table ip ${PF_NFT_TABLE}"
             rc=1
         fi
+    elif [ "$q_rc" -eq 2 ] && command -v nft >/dev/null 2>&1; then
+        log_err "查询 nftables 表状态失败（权限不足或内核不支持），无法确认清空 table ip ${PF_NFT_TABLE}"
+        rc=1
     fi
     if [ -f "$PF_NFT" ]; then
         if rm -f -- "$PF_NFT"; then
@@ -455,8 +531,12 @@ clear_forward_table() {
     if [ -f "$PF_DNS_STATE" ]; then
         rm -f -- "$PF_DNS_STATE" || rc=1
     fi
-    sync_pf_forward_compat 0 || true
-    sync_forward_sysctl 0 || true
+    if ! sync_pf_forward_compat 0; then
+        log_warn "清理 iptables/firewalld 转发兼容规则时出现异常"
+    fi
+    if ! sync_forward_sysctl 0; then
+        log_warn "清理转发 sysctl 持久化文件时出现异常"
+    fi
     return "$rc"
 }
 
@@ -471,6 +551,19 @@ _write_pause_file() {
     if ! printf 'until=%s\n' "$until_val" > "$tmp_p" || ! chmod 0600 "$tmp_p" || ! mv -f -- "$tmp_p" "$pause_file"; then
         rm -f -- "$tmp_p" 2>/dev/null || true
         return 1
+    fi
+    return 0
+}
+
+_is_setip_resume_watcher_pid() {
+    local pid="${1:-}"
+    [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] && [ "$pid" -ne "$$" ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -d /proc ]; then
+        [ -r "/proc/${pid}/cmdline" ] || return 1
+        local cmdline=""
+        cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+        [[ "$cmdline" == *"resume"* && "$cmdline" == *"--if-expired"* ]] || return 1
     fi
     return 0
 }
@@ -499,11 +592,11 @@ _cancel_pause_resume_timers() {
             fi
         fi
         pid_file="${SETIP_DIR}/.pause_resume_${u_sfx}.pid"
-        if [ -f "$pid_file" ]; then
+        if [ -f "$pid_file" ] && [ ! -L "$pid_file" ]; then
             rpid=""
             IFS= read -r rpid < "$pid_file" || true
             _trim_var rpid
-            if [[ "$rpid" =~ ^[0-9]+$ ]] && [ "$rpid" -ne "$$" ]; then
+            if _is_setip_resume_watcher_pid "$rpid"; then
                 kill "$rpid" 2>/dev/null || true
             fi
             rm -f -- "$pid_file" 2>/dev/null || true
@@ -539,9 +632,16 @@ _pause_modules_locked() {
     local until_val="$3"
 
     if [ "$target" = "fw" ] || [ "$target" = "all" ]; then
+        local fw_q=0
+        _nft_query_table_state inet "$NFT_TABLE" || fw_q=$?
+        if [ "$fw_q" -eq 2 ] && command -v nft >/dev/null 2>&1; then
+            log_err "暂停防火墙失败：无法查询 nftables 状态"
+            return 1
+        fi
         _write_pause_file "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" "$until_val" || return 1
-        if _nft_table_exists inet "$NFT_TABLE"; then
+        if [ "$fw_q" -eq 0 ]; then
             _run_no_lock_fd nft delete table inet "$NFT_TABLE" || {
+                rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
                 log_err "暂停防火墙失败：无法清空 table inet ${NFT_TABLE}"
                 return 1
             }
@@ -549,9 +649,16 @@ _pause_modules_locked() {
     fi
 
     if [ "$target" = "pf" ] || [ "$target" = "all" ]; then
+        local pf_q=0
+        _nft_query_table_state ip "$PF_NFT_TABLE" || pf_q=$?
+        if [ "$pf_q" -eq 2 ] && command -v nft >/dev/null 2>&1; then
+            log_err "暂停端口转发失败：无法查询 nftables 状态"
+            return 1
+        fi
         _write_pause_file "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" "$until_val" || return 1
-        if _nft_table_exists ip "$PF_NFT_TABLE"; then
+        if [ "$pf_q" -eq 0 ]; then
             _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE" || {
+                rm -f -- "${PAUSE_PF_FILE:-${SETIP_DIR}/.pause_pf}" 2>/dev/null || true
                 log_err "暂停端口转发失败：无法清空 table ip ${PF_NFT_TABLE}"
                 return 1
             }
@@ -1740,7 +1847,7 @@ _build_legacy_cron_re() {
         escaped_dir="$(escape_ere "$dir_clean")"
         parts+=("${escaped_dir}/update\.sh([[:space:]]|\$)")
     fi
-    parts+=("geoip-region" "geoip-all")
+    parts+=('(^|[[:space:];&|"'\''/])(geoip-region|geoip-all)([[:space:];&|"'\''. ]|$)')
     local IFS='|'
     printf '(%s)' "${parts[*]}"
 }
@@ -2156,10 +2263,7 @@ _probe_base_url_mirror() {
         if [[ "$probe_url" == https://* ]]; then
             p_args+=(--proto '=https' --tlsv1.2)
         fi
-        if [ -n "$PROXY" ]; then
-            p_args+=(-x "$PROXY")
-        fi
-        if _run_no_lock_fd curl "${p_args[@]}" "$probe_url" -o "$probe_file" 2>/dev/null && _is_valid_ip_list_file "$probe_file"; then
+        if _run_curl_no_lock "${p_args[@]}" "$probe_url" -o "$probe_file" 2>/dev/null && _is_valid_ip_list_file "$probe_file"; then
             rm -f -- "$probe_file" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
                 log_info "主数据源不可用，已切换镜像源: ${cand}" >&2
@@ -2204,8 +2308,7 @@ _sync_cf_ip_lists() {
         tmp_v4="$(mktemp "${CACHE_DIR}/cf-ips-v4.txt.tmp.XXXXXX")" || return 1
         local -a c4_args=(-fsSL --retry 2 --connect-timeout 10 --max-time 30)
         [[ "$v4_url" == https://* ]] && c4_args+=(--proto '=https' --tlsv1.2)
-        [ -n "$PROXY" ] && c4_args+=(-x "$PROXY")
-        if _run_no_lock_fd curl "${c4_args[@]}" "$v4_url" -o "$tmp_v4" && _is_valid_ip_list_file "$tmp_v4"; then
+        if _run_curl_no_lock "${c4_args[@]}" "$v4_url" -o "$tmp_v4" && _is_valid_ip_list_file "$tmp_v4"; then
             mv -f -- "$tmp_v4" "$v4_cache" || { rm -f -- "$tmp_v4"; dl_ok=0; }
         else
             rm -f -- "$tmp_v4" 2>/dev/null || true
@@ -2217,8 +2320,7 @@ _sync_cf_ip_lists() {
         tmp_v6="$(mktemp "${CACHE_DIR}/cf-ips-v6.txt.tmp.XXXXXX")" || return 1
         local -a c6_args=(-fsSL --retry 2 --connect-timeout 10 --max-time 30)
         [[ "$v6_url" == https://* ]] && c6_args+=(--proto '=https' --tlsv1.2)
-        [ -n "$PROXY" ] && c6_args+=(-x "$PROXY")
-        if _run_no_lock_fd curl "${c6_args[@]}" "$v6_url" -o "$tmp_v6" && _is_valid_cf_v6_file "$tmp_v6"; then
+        if _run_curl_no_lock "${c6_args[@]}" "$v6_url" -o "$tmp_v6" && _is_valid_cf_v6_file "$tmp_v6"; then
             mv -f -- "$tmp_v6" "$v6_cache" || { rm -f -- "$tmp_v6"; dl_ok=0; }
         else
             rm -f -- "$tmp_v6" 2>/dev/null || true
@@ -2342,12 +2444,11 @@ sync_ip_lists() {
     fi
 
     local dl_ok=1 url=""
+    # shellcheck disable=SC2034
+    SETIP_USED_STALE_CACHE_FALLBACK=0
     local -a seq_curl_args=(-fsSL --retry 2 --connect-timeout 10 --max-time 60)
     if [[ "$eff_base_url" == https://* ]]; then
         seq_curl_args+=(--proto '=https' --tlsv1.2)
-    fi
-    if [ -n "$PROXY" ]; then
-        seq_curl_args+=(-x "$PROXY")
     fi
 
     if [ "${#download_files[@]}" -gt 1 ] && _curl_supports_parallel; then
@@ -2355,16 +2456,13 @@ sync_ip_lists() {
         if [[ "$eff_base_url" == https://* ]]; then
             par_curl_args+=(--proto '=https' --tlsv1.2)
         fi
-        if [ -n "$PROXY" ]; then
-            par_curl_args+=(-x "$PROXY")
-        fi
         local -a dl_args=()
         for rf in "${download_files[@]}"; do
             url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
             dl_args+=("$url" -o "${dl_dir}/${rf}")
         done
         local par_rc=0
-        _run_no_lock_fd curl "${par_curl_args[@]}" "${dl_args[@]}" || par_rc=$?
+        _run_curl_no_lock "${par_curl_args[@]}" "${dl_args[@]}" || par_rc=$?
 
         local -a retry_files=()
         if [ "$par_rc" -ne 0 ]; then
@@ -2386,7 +2484,7 @@ sync_ip_lists() {
             for rf in "${retry_files[@]}"; do
                 rm -f -- "${dl_dir}/${rf}" 2>/dev/null || true
                 url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
-                if ! _run_no_lock_fd curl "${seq_curl_args[@]}" "$url" -o "${dl_dir}/${rf}" || ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
+                if ! _run_curl_no_lock "${seq_curl_args[@]}" "$url" -o "${dl_dir}/${rf}" || ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
                     dl_ok=0
                     break
                 fi
@@ -2395,7 +2493,7 @@ sync_ip_lists() {
     else
         for rf in "${download_files[@]}"; do
             url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
-            if ! _run_no_lock_fd curl "${seq_curl_args[@]}" "$url" -o "${dl_dir}/${rf}" || ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
+            if ! _run_curl_no_lock "${seq_curl_args[@]}" "$url" -o "${dl_dir}/${rf}" || ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
                 dl_ok=0
                 break
             fi
@@ -2456,6 +2554,10 @@ sync_ip_lists() {
     rm -f -- "${src_dir}"/*.txt
     log_warn "IP 名单下载不完整或校验未过，已保护现有缓存并尝试回退复用本地缓存: ${CACHE_DIR}"
 
+    if [ "$mode" = "force_refresh" ] && [ "${SETIP_STRICT_REFRESH:-0}" = "1" ]; then
+        log_err "严格刷新模式 (--strict-refresh) 下禁止回退使用过期缓存，已中止"
+        return 1
+    fi
     local -a fallback_missing=()
     for rf in "${req_files[@]}"; do
         if ! _is_valid_ip_list_file "${CACHE_DIR}/${rf}"; then
@@ -2472,8 +2574,10 @@ sync_ip_lists() {
             return 1
         }
     done
+    # shellcheck disable=SC2034
+    SETIP_USED_STALE_CACHE_FALLBACK=1
     _warn_if_cache_stale "${req_files[@]}"
-    log_warn "已完整回退使用本地缓存中的 ${#req_files[@]} 个 IP 名单文件"
+    log_warn "已降级回退使用本地缓存中的 ${#req_files[@]} 个 IP 名单文件（本次未成功拉取最新远端数据）"
     if [ "${ENABLE_NPM:-no}" = "yes" ] && [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
         _sync_cf_ip_lists "$src_dir" "$mode" || return 1
     fi
@@ -3590,9 +3694,10 @@ _apply_fw_only_locked() {
 
     sync_systemd || return 1
     sync_cron || return 1
-    local fw_hash=""
+    local fw_hash="" fw_cache_fp=""
     fw_hash="$(compute_module_hash fw)" || return 1
-    write_applied_state_field "APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" || return 1
+    fw_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
+    write_applied_state_field "APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp" || return 1
     save_fw_last_good || return 1
     invalidate_session_caches || true
     if [ -z "$(get_dirty_modules)" ]; then
@@ -3685,9 +3790,14 @@ _apply_npm_only_locked() {
     _run_npm_only_generator "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" 0 "$out_meta_tsv" || return 1
     deploy_npm_confs "$gen_npm" "${work}/npm_bak" || return 1
 
-    local npm_hash=""
-    npm_hash="$(compute_module_hash npm)" || return 1
-    write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" || return 1
+    local npm_hash="" npm_cache_fp=""
+    if [ "${NPM_LAST_DEPLOY_RELOADED:-1}" -eq 1 ]; then
+        npm_hash="$(compute_module_hash npm)" || return 1
+        npm_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
+        write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp" || return 1
+    else
+        write_applied_state_field "APPLIED_NPM_HASH" "" "APPLIED_NPM_CACHE_HASH" "" || return 1
+    fi
     invalidate_session_caches || true
     if [ -z "$(get_dirty_modules)" ]; then
         CONFIG_DIRTY=0
@@ -3807,9 +3917,10 @@ _apply_all_locked_impl() {
             fi
         fi
 
-        local fw_hash=""
+        local fw_hash="" fw_cache_fp=""
         fw_hash="$(compute_module_hash fw)" || return 1
-        write_applied_state_field "APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" || return 1
+        fw_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
+        write_applied_state_field "APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp" || return 1
         save_fw_last_good || return 1
     fi
 
@@ -3918,10 +4029,15 @@ _apply_all_locked_impl() {
     fi
 
     if [ "$npm_failed" -eq 0 ]; then
-        local npm_hash=""
-        npm_hash="$(compute_module_hash npm)" || npm_failed=1
-        if [ "$npm_failed" -eq 0 ]; then
-            write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" || npm_failed=1
+        local npm_hash="" npm_cache_fp=""
+        if [ "$ENABLE_NPM" != "yes" ] || [ "${NPM_LAST_DEPLOY_RELOADED:-1}" -eq 1 ]; then
+            npm_hash="$(compute_module_hash npm)" || npm_failed=1
+            npm_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
+            if [ "$npm_failed" -eq 0 ]; then
+                write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp" || npm_failed=1
+            fi
+        else
+            write_applied_state_field "APPLIED_NPM_HASH" "" "APPLIED_NPM_CACHE_HASH" "" || npm_failed=1
         fi
     fi
 
