@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-SETIP_VERSION="2.0.0"
+SETIP_VERSION="2.1.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -63,7 +63,9 @@ PF_CRON_TAG="# setip-pf-dns-refresh"
 
 # 运行时配置默认值（加载 geoip.conf 前初始化，避免 set -u 与 ShellCheck 告警）
 PROXY=""
-BASE_URL="https://metowolf.github.io/iplist/data"
+DEFAULT_IP_BASE_URL="https://raw.githubusercontent.com/${SETIP_REPO}/ip-data"
+LEGACY_METOWOLF_BASE_URL="https://metowolf.github.io/iplist/data"
+BASE_URL="$DEFAULT_IP_BASE_URL"
 RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
 ENABLE_NPM="no"
 NPM_RUNTIME="auto"
@@ -525,7 +527,7 @@ escape_conf_val() {
 
 _reset_config_defaults() {
     PROXY=""
-    BASE_URL="https://metowolf.github.io/iplist/data"
+    BASE_URL="$DEFAULT_IP_BASE_URL"
     ENABLE_NPM="no"
     NPM_RUNTIME="auto"
     NPM_CONTAINER="npm"
@@ -679,7 +681,9 @@ _source_conf_file_safe() {
     fi
 
     PROXY="${PROXY-}"
-    [ -n "${BASE_URL:-}" ] || BASE_URL="https://metowolf.github.io/iplist/data"
+    if [ -z "${BASE_URL:-}" ] || [ "${BASE_URL%/}" = "$LEGACY_METOWOLF_BASE_URL" ]; then
+        BASE_URL="$DEFAULT_IP_BASE_URL"
+    fi
     ENABLE_NPM="${ENABLE_NPM-no}"
     NPM_RUNTIME="${NPM_RUNTIME-auto}"
     NPM_CONTAINER="${NPM_CONTAINER-npm}"
@@ -4838,9 +4842,18 @@ _probe_base_url_mirror() {
         return 0
     fi
 
-    local -a candidates=("$eff_base_url")
+    local -a candidates=()
     local -A seen_urls=()
-    seen_urls[$eff_base_url]=1
+    if [ -n "${SETIP_GH_MIRROR:-}" ] && [ "$eff_base_url" = "${DEFAULT_IP_BASE_URL%/}" ]; then
+        local gh_m="${SETIP_GH_MIRROR%/}"
+        local gh_cand="${gh_m}/${DEFAULT_IP_BASE_URL%/}"
+        candidates+=("$gh_cand")
+        seen_urls[$gh_cand]=1
+    fi
+    if [ -z "${seen_urls[$eff_base_url]:-}" ]; then
+        candidates+=("$eff_base_url")
+        seen_urls[$eff_base_url]=1
+    fi
 
     local m_raw=""
     local -a raw_list=()
@@ -4849,6 +4862,10 @@ _probe_base_url_mirror() {
         IFS=' ' read -ra raw_list <<< "$m_raw" || true
     else
         raw_list=(
+            "${DEFAULT_IP_BASE_URL%/}"
+            "https://cdn.jsdelivr.net/gh/${SETIP_REPO}@ip-data"
+            "https://fastly.jsdelivr.net/gh/${SETIP_REPO}@ip-data"
+            "https://metowolf.github.io/iplist/data"
             "https://cdn.jsdelivr.net/gh/metowolf/iplist@master/data"
             "https://fastly.jsdelivr.net/gh/metowolf/iplist@master/data"
             "https://raw.githubusercontent.com/metowolf/iplist/master/data"
