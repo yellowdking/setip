@@ -1047,7 +1047,7 @@ menu_manage_fw() {
                 fi
                 local sel_str=""
                 rc=0
-                sel_str="$(prompt_select_indices "删除规则编号 [1-${#fw_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#fw_indices[@]}")" || rc=$?
+                prompt_select_indices sel_str "删除规则编号 [1-${#fw_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#fw_indices[@]}" || rc=$?
                 if [ "$rc" -eq 2 ]; then
                     return 0
                 elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
@@ -1102,7 +1102,7 @@ menu_manage_fw() {
                 fi
                 local sel_str=""
                 rc=0
-                sel_str="$(prompt_select_indices "启停规则编号 [1-${#fw_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#fw_indices[@]}")" || rc=$?
+                prompt_select_indices sel_str "启停规则编号 [1-${#fw_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#fw_indices[@]}" || rc=$?
                 if [ "$rc" -eq 2 ]; then
                     return 0
                 elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
@@ -1641,7 +1641,7 @@ menu_manage_pf() {
                 fi
                 local sel_str=""
                 rc=0
-                sel_str="$(prompt_select_indices "删除规则编号 [1-${#pf_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#pf_indices[@]}")" || rc=$?
+                prompt_select_indices sel_str "删除规则编号 [1-${#pf_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#pf_indices[@]}" || rc=$?
                 if [ "$rc" -eq 2 ]; then
                     return 0
                 elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
@@ -1838,7 +1838,7 @@ menu_manage_pf() {
                 fi
                 local sel_str=""
                 rc=0
-                sel_str="$(prompt_select_indices "启停规则编号 [1-${#pf_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#pf_indices[@]}")" || rc=$?
+                prompt_select_indices sel_str "启停规则编号 [1-${#pf_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#pf_indices[@]}" || rc=$?
                 if [ "$rc" -eq 2 ]; then
                     return 0
                 elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
@@ -2355,7 +2355,7 @@ menu_manage_npm() {
                 fi
                 local sel_str=""
                 rc=0
-                sel_str="$(prompt_select_indices "删除自定义组编号 [1-${#npm_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#npm_indices[@]}")" || rc=$?
+                prompt_select_indices sel_str "删除自定义组编号 [1-${#npm_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#npm_indices[@]}" || rc=$?
                 if [ "$rc" -eq 2 ]; then
                     return 0
                 elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
@@ -2393,8 +2393,19 @@ menu_manage_npm() {
                 if setip_npm_del_indices_locked "${real_del_indices[*]}" 0; then
                     log_ok "已删除 ${#real_del_indices[@]} 个自定义组"
                     if [ "$ENABLE_NPM" = "yes" ]; then
-                        CONFIG_DIRTY=1
-                        prompt_apply_modules npm || true
+                        if apply_npm_only prefer_cache; then
+                            _BANNER_DIRTY_VALID=0
+                            if [ -z "$(get_dirty_modules 2>/dev/null || true)" ]; then
+                                CONFIG_DIRTY=0
+                            else
+                                CONFIG_DIRTY=1
+                            fi
+                            set_last_notice ok "已删除并同步 NPM"
+                        else
+                            CONFIG_DIRTY=1
+                            _BANNER_DIRTY_VALID=0
+                            set_last_notice warn "已删除自定义组，但应用至 NPM 失败，请在主菜单选 5 重试"
+                        fi
                     else
                         set_last_notice ok "已删除自定义组（NPM 未开启）"
                     fi
@@ -2430,7 +2441,7 @@ menu_manage_npm() {
                 fi
                 local sel_str=""
                 rc=0
-                sel_str="$(prompt_select_indices "启停自定义组编号 [1-${#npm_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#npm_indices[@]}")" || rc=$?
+                prompt_select_indices sel_str "启停自定义组编号 [1-${#npm_indices[@]}] (支持 1,3 / 1-4 / all，q 取消): " "${#npm_indices[@]}" || rc=$?
                 if [ "$rc" -eq 2 ]; then
                     return 0
                 elif [ "$rc" -ne 0 ] || [ -z "$sel_str" ]; then
@@ -2445,8 +2456,19 @@ menu_manage_npm() {
                 done
                 if setip_npm_toggle_indices_locked "${real_tog_indices[*]}" "" 0; then
                     if [ "$ENABLE_NPM" = "yes" ]; then
-                        CONFIG_DIRTY=1
-                        prompt_apply_modules npm || true
+                        if apply_npm_only prefer_cache; then
+                            _BANNER_DIRTY_VALID=0
+                            if [ -z "$(get_dirty_modules 2>/dev/null || true)" ]; then
+                                CONFIG_DIRTY=0
+                            else
+                                CONFIG_DIRTY=1
+                            fi
+                            set_last_notice ok "已同步 NPM"
+                        else
+                            CONFIG_DIRTY=1
+                            _BANNER_DIRTY_VALID=0
+                            set_last_notice warn "状态已保存，但应用至 NPM 失败，请在主菜单选 5 重试"
+                        fi
                     fi
                 else
                     pause_if_tty
