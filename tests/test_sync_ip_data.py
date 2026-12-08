@@ -253,6 +253,59 @@ class TestSyncIpData(unittest.TestCase):
             self.assertEqual(deg_info["source"], "metowolf")
             self.assertIn("ip2region mirror timeout", deg_info["degraded_reason"])
 
+    def test_fuse_datasets_eliminates_cross_province_overlap_and_hk_leak(self) -> None:
+        mw_ds = _make_synthetic_dataset()
+        i2_ds = _make_synthetic_dataset()
+
+        # 1) Conflict A: Tencent HK block 43.142.0.0/16 mis-tagged to Shanghai(310000) in metowolf,
+        #    accurately tagged to Hong Kong(810000) in ip2region -> must be ONLY in 810000 & CN.txt, NEVER in 310000 or china.txt!
+        hk_net = ipaddress.IPv4Network("43.142.0.0/16")
+        hk_span = (int(hk_net.network_address), int(hk_net.broadcast_address))
+        mw_ds["cncity/310000.txt"] = sync_ip_data.sanitize_public_v4_spans(mw_ds["cncity/310000.txt"] + [hk_span])
+        mw_ds["special/china.txt"] = sync_ip_data.sanitize_public_v4_spans(mw_ds["special/china.txt"] + [hk_span])
+        i2_ds["cncity/810000.txt"] = sync_ip_data.sanitize_public_v4_spans(i2_ds["cncity/810000.txt"] + [hk_span])
+
+        # 2) Conflict B: Guangdong Telecom 14.197.0.0/17 mis-tagged to Beijing(110000) in metowolf,
+        #    accurately tagged to Guangdong(440000) in ip2region -> must be ONLY in 440000, NOT 110000!
+        gd_net = ipaddress.IPv4Network("14.197.0.0/17")
+        gd_span = (int(gd_net.network_address), int(gd_net.broadcast_address))
+        mw_ds["cncity/110000.txt"] = sync_ip_data.sanitize_public_v4_spans(mw_ds["cncity/110000.txt"] + [gd_span])
+        i2_ds["cncity/440000.txt"] = sync_ip_data.sanitize_public_v4_spans(i2_ds["cncity/440000.txt"] + [gd_span])
+
+        # 3) Gap-fill C: Guangxi block 171.36.0.0/16 present in metowolf(450000) but unattributed in ip2region -> must gap-fill into 450000!
+        gx_net = ipaddress.IPv4Network("171.36.0.0/16")
+        gx_span = (int(gx_net.network_address), int(gx_net.broadcast_address))
+        mw_ds["cncity/450000.txt"] = sync_ip_data.sanitize_public_v4_spans(mw_ds["cncity/450000.txt"] + [gx_span])
+
+        fused = sync_ip_data.fuse_datasets(mw_ds, i2_ds)
+
+        def has_ip(spans: list[tuple[int, int]], ip_s: str) -> bool:
+            v = int(ipaddress.IPv4Address(ip_s))
+            return any(a <= v <= b for a, b in spans)
+
+        self.assertTrue(has_ip(fused["cncity/810000.txt"], "43.142.1.1"))
+        self.assertFalse(has_ip(fused["cncity/310000.txt"], "43.142.1.1"))
+        self.assertFalse(has_ip(fused["special/china.txt"], "43.142.1.1"))
+        self.assertTrue(has_ip(fused["country/CN.txt"], "43.142.1.1"))
+
+        self.assertTrue(has_ip(fused["cncity/440000.txt"], "14.197.1.1"))
+        self.assertFalse(has_ip(fused["cncity/110000.txt"], "14.197.1.1"))
+
+        self.assertTrue(has_ip(fused["cncity/450000.txt"], "171.36.7.190"))
+
+        # Assert strictly zero cross-province overlap across all 34 provinces
+        codes = [c for c, _, _ in sync_ip_data.PROVINCES]
+        for idx, c1 in enumerate(codes):
+            s1 = fused[f"cncity/{c1}.txt"]
+            for c2 in codes[idx + 1 :]:
+                s2 = fused[f"cncity/{c2}.txt"]
+                # If disjoint, subtracting s2 from s1 leaves IP count unchanged
+                self.assertEqual(
+                    sync_ip_data.count_span_ips(sync_ip_data.subtract_spans(s1, s2)),
+                    sync_ip_data.count_span_ips(s1),
+                    f"Overlap detected between {c1} and {c2}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
