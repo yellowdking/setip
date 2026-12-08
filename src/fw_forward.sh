@@ -2099,9 +2099,18 @@ _probe_base_url_mirror() {
         return 0
     fi
 
-    local -a candidates=("$eff_base_url")
+    local -a candidates=()
     local -A seen_urls=()
-    seen_urls[$eff_base_url]=1
+    if [ -n "${SETIP_GH_MIRROR:-}" ] && [ "$eff_base_url" = "${DEFAULT_IP_BASE_URL%/}" ]; then
+        local gh_m="${SETIP_GH_MIRROR%/}"
+        local gh_cand="${gh_m}/${DEFAULT_IP_BASE_URL%/}"
+        candidates+=("$gh_cand")
+        seen_urls[$gh_cand]=1
+    fi
+    if [ -z "${seen_urls[$eff_base_url]:-}" ]; then
+        candidates+=("$eff_base_url")
+        seen_urls[$eff_base_url]=1
+    fi
 
     local m_raw=""
     local -a raw_list=()
@@ -2110,6 +2119,10 @@ _probe_base_url_mirror() {
         IFS=' ' read -ra raw_list <<< "$m_raw" || true
     else
         raw_list=(
+            "${DEFAULT_IP_BASE_URL%/}"
+            "https://cdn.jsdelivr.net/gh/${SETIP_REPO}@ip-data"
+            "https://fastly.jsdelivr.net/gh/${SETIP_REPO}@ip-data"
+            "https://metowolf.github.io/iplist/data"
             "https://cdn.jsdelivr.net/gh/metowolf/iplist@master/data"
             "https://fastly.jsdelivr.net/gh/metowolf/iplist@master/data"
             "https://raw.githubusercontent.com/metowolf/iplist/master/data"
