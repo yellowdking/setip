@@ -112,6 +112,26 @@ LOCAL_V4_NETS = [
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
 ]
+DOC_AND_BENCH_V4_NETS = [
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("192.88.99.0/24"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+]
+FOREIGN_CANARY_V4_NETS = [
+    ipaddress.ip_network("1.0.0.0/24"),
+    ipaddress.ip_network("1.1.1.0/24"),
+    ipaddress.ip_network("8.8.4.0/24"),
+    ipaddress.ip_network("8.8.8.0/24"),
+    ipaddress.ip_network("9.9.9.0/24"),
+    ipaddress.ip_network("149.112.112.0/24"),
+    ipaddress.ip_network("208.67.220.0/24"),
+    ipaddress.ip_network("208.67.222.0/24"),
+]
+GEOIP_BOGON_V4_NETS = LOCAL_V4_NETS + DOC_AND_BENCH_V4_NETS
+HKMOTW_CODES = {"710000", "810000", "820000"}
 LOCAL_V6_NETS = [
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fe80::/10"),
@@ -195,12 +215,33 @@ LOCAL_V4_INTERVALS = _build_v4_intervals(LOCAL_V4_NETS)
 def _is_prohibited_acl_v4_net(net) -> str:
     if net.prefixlen == 0:
         return "禁止使用 /0 全网放行网段"
+    if net.prefixlen < 8:
+        return "禁止使用掩码小于 /8 的超大网段"
     start_int = int(net.network_address)
     end_int = int(net.broadcast_address)
     if start_int < V4_MIN_VALID_NET_INT:
         return "不允许使用未指定/本网络保留段 0.0.0.0/8"
     if end_int >= V4_MULTICAST_START_INT:
         return "不允许使用多播/广播/保留地址段 (224.0.0.0/4, 240.0.0.0/4)"
+    return ""
+
+
+def _is_prohibited_geoip_v4_net(net, check_foreign_canary: bool = True) -> str:
+    base_err = _is_prohibited_acl_v4_net(net)
+    if base_err:
+        return base_err
+    if (
+        net.is_private
+        or net.is_loopback
+        or net.is_link_local
+        or net.is_multicast
+        or net.is_reserved
+        or net.is_unspecified
+        or any(net.overlaps(b) for b in GEOIP_BOGON_V4_NETS)
+    ):
+        return "GeoIP 名单禁止包含私网/回环/CGNAT/文档保留网段"
+    if check_foreign_canary and any(net.overlaps(c) for c in FOREIGN_CANARY_V4_NETS):
+        return "检测到境外公共 DNS 保留网段投毒"
     return ""
 
 
@@ -336,6 +377,52 @@ def normalize_region(tok: str) -> str:
     raise SystemExit(f"未知的地区代码: {tok}")
 
 
+def _intervals_is_subset(sub_iv, sup_iv) -> bool:
+    sub_starts, sub_ends = sub_iv
+    sup_starts, sup_ends = sup_iv
+    if not sub_starts:
+        return True
+    if not sup_starts:
+        return False
+    for s, e in zip(sub_starts, sub_ends):
+        idx = bisect.bisect_right(sup_starts, s) - 1
+        if idx < 0 or e > sup_ends[idx]:
+            return False
+    return True
+
+
+def _validate_src_geoip_invariants(src: Path) -> None:
+    if not src.is_dir():
+        return
+    p_china = src / "china.txt"
+    p_cn = src / "cn.txt"
+    china_iv = None
+    cn_iv = None
+    if p_china.is_file():
+        _, china_iv = _load_file_cached(p_china, warn_invalid=False)
+    if p_cn.is_file():
+        _, cn_iv = _load_file_cached(p_cn, warn_invalid=False)
+    if china_iv is not None and cn_iv is not None:
+        if not _intervals_is_subset(china_iv, cn_iv):
+            raise SystemExit(
+                "GeoIP 名单不变量校验失败：china.txt 存在超出 cn.txt 的异常网段（疑似名单损坏或投毒）"
+            )
+    for code, name, short in PROVINCES:
+        p_prov = src / f"{code}.txt"
+        if not p_prov.is_file():
+            continue
+        _, prov_iv = _load_file_cached(p_prov, warn_invalid=False)
+        if cn_iv is not None and not _intervals_is_subset(prov_iv, cn_iv):
+            raise SystemExit(
+                f"GeoIP 名单不变量校验失败：{code}.txt ({name}/{short}) 存在超出 cn.txt 的异常网段（疑似名单投毒）"
+            )
+        if code not in HKMOTW_CODES and china_iv is not None:
+            if not _intervals_is_subset(prov_iv, china_iv):
+                raise SystemExit(
+                    f"GeoIP 名单不变量校验失败：{code}.txt ({name}/{short}) 存在超出 china.txt 的异常网段（疑似名单投毒）"
+                )
+
+
 def _load_file_cached(p: Path, warn_invalid: bool = True):
     stat_res = p.stat()
     cache_key = (str(p.resolve()), stat_res.st_mtime_ns, stat_res.st_size)
@@ -350,36 +437,46 @@ def _load_file_cached(p: Path, warn_invalid: bool = True):
 
     region_nets = []
     warnings = []
+    is_cn_geoip = (
+        p.name in ("china.txt", "cn.txt", "CN.txt")
+        or (len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt"))
+    )
     with open(p, encoding="utf-8-sig", errors="replace") as f:
         for lineno, line in enumerate(f, start=1):
-            v = line.split("#", 1)[0].strip()
+            cleaned_line = line.lstrip("\ufffd").strip()
+            if not cleaned_line or cleaned_line.startswith("#"):
+                continue
+            v = cleaned_line.split("#", 1)[0].strip()
             if not v:
                 continue
             try:
                 n = ipaddress.ip_network(v, strict=False)
             except ValueError:
-                warnings.append(
-                    f"[WARN] 名单文件 {p.name} 第 {lineno} 行存在无效网段，已跳过: {v}"
+                raise SystemExit(
+                    f"名单文件 {p.name} 第 {lineno} 行存在无效 CIDR 网段: {v}"
                 )
-                continue
-            if n.version == 4:
-                bad_reason = _is_prohibited_acl_v4_net(n)
-                if bad_reason:
-                    warnings.append(
-                        f"[WARN] 名单文件 {p.name} 第 {lineno} 行存在异常网段（{bad_reason}），已跳过: {v}"
-                    )
-                    continue
-                region_nets.append(n)
+            if n.version != 4:
+                raise SystemExit(
+                    f"名单文件 {p.name} 第 {lineno} 行仅允许公网 IPv4 网段: {v}"
+                )
+            bad_reason = _is_prohibited_geoip_v4_net(
+                n, check_foreign_canary=is_cn_geoip
+            )
+            if bad_reason:
+                raise SystemExit(
+                    f"名单文件 {p.name} 第 {lineno} 行包含非法网段（{bad_reason}）: {v}"
+                )
+            region_nets.append(n)
 
+    if len(region_nets) < 5:
+        raise SystemExit(
+            f"名单文件 {p.name} 有效公网 IPv4 网段数异常（仅 {len(region_nets)} 条，小于安全阈值 5）"
+        )
     nets_tuple = tuple(region_nets)
     warnings_tuple = tuple(warnings)
     intervals = _build_v4_intervals(nets_tuple)
     _FILE_NETS_CACHE[cache_key] = (nets_tuple, warnings_tuple)
     _FILE_INTERVALS_CACHE[cache_key] = intervals
-    if warn_invalid and warnings_tuple:
-        _FILE_WARNED_KEYS.add(cache_key)
-        for w in warnings_tuple:
-            print(w, file=sys.stderr)
     return nets_tuple, intervals
 
 
@@ -1549,6 +1646,7 @@ def run_lookup_ip_province_mode():
     src = Path(src_str)
     if not src.is_dir():
         return
+    _validate_src_geoip_invariants(src)
 
     scanned_prov_codes = set()
     for code, name, short in PROVINCES:
@@ -1638,6 +1736,7 @@ def run_test_ip_mode():
     short_status_map = {}
 
     if addr.version == 4 and src.is_dir():
+        _validate_src_geoip_invariants(src)
         for code, name, short in PROVINCES:
             p = src / f"{code}.txt"
             if not p.is_file():
@@ -1937,6 +2036,8 @@ def _probe_tcp_endpoint(ip_str: str, port: int, timeout: float, mock_tcp_map):
             return "timeout", "-"
         if val == "refused":
             return "refused", "-"
+        if val == "reserved":
+            return "reserved", "-"
         if val == "ok":
             return "ok", "1"
         cleaned = val[:-2].strip() if val.endswith("ms") else val
@@ -1945,6 +2046,16 @@ def _probe_tcp_endpoint(ip_str: str, port: int, timeout: float, mock_tcp_map):
             return "ok", str(ms_val)
         except ValueError:
             return "timeout", "-"
+
+    try:
+        probe_addr = ipaddress.ip_address(ip_str)
+        if probe_addr.version == 4 and (
+            probe_addr.is_reserved
+            or any(probe_addr in dn for dn in DOC_AND_BENCH_V4_NETS)
+        ):
+            return "reserved", "-"
+    except ValueError:
+        return "invalid", "-"
 
     t0 = time.monotonic()
     try:
@@ -2105,6 +2216,8 @@ def run_generate_mode():
     # 1. GeoIP Firewall + NPM Generation (skipped in PF_ONLY mode; optional syntax check)
     if not pf_only:
         src = Path(os.environ.get("SRC_DIR", ""))
+        if (fw_enabled or npm_enabled) and src.is_dir():
+            _validate_src_geoip_invariants(src)
         gen_npm_str = os.environ.get("GEN_NPM", "").strip()
         if npm_enabled and not gen_npm_str:
             raise SystemExit("ENABLE_NPM=yes 时必须提供 GEN_NPM 输出目录")
