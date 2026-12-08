@@ -466,10 +466,51 @@ for item in sys.argv[1:]:
     k, _, v = item.partition("=")
     if v in ("true", "false"):
         out[k] = (v == "true")
+    elif v.startswith("int:"):
+        out[k] = int(v[4:])
+    elif v.startswith("bool:"):
+        out[k] = v[5:].lower() in ("1", "true", "yes", "on")
     else:
         out[k] = v
 print(json.dumps(out, ensure_ascii=False))
 PY
+}
+
+_print_help_maybe_json() {
+    local is_json="${1:-0}"
+    if [ "$is_json" -eq 1 ]; then
+        HELP_TEXT="$(print_help)" python3 - <<'PY'
+import json, os
+print(json.dumps({"ok": True, "help": os.environ.get("HELP_TEXT", "")}, ensure_ascii=False))
+PY
+    else
+        print_help
+    fi
+}
+
+# 严格预扫描 --json（跳过带值选项的参数并在 -- 处停止，防止将 --label --json 误判为 JSON 模式）
+_detect_json_flag_strict() {
+    local val_opts_pat="${1:-}"
+    shift || true
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --) return 1 ;;
+            --json) return 0 ;;
+            --with-geoip)
+                if [ "$#" -ge 2 ] && [[ "${2:-}" != -* ]]; then
+                    shift
+                fi
+                ;;
+            --*=*) ;;
+            --*)
+                if [ -n "$val_opts_pat" ] && [[ ",${val_opts_pat}," == *,"${1}",* ]]; then
+                    [ "$#" -ge 2 ] && shift
+                fi
+                ;;
+        esac
+        shift
+    done
+    return 1
 }
 
 _cli_log_ok() {
@@ -764,35 +805,60 @@ _resolve_fw_rule_target_idx() {
     local query="$1"
     local -a fw_indices=()
     local i r codes target state norm_q
-    norm_q="$(normalize_list_input "$query")"
     for ((i = 0; i < ${#RULES[@]}; i++)); do
         r="${RULES[$i]}"
         [ -z "${r//[[:space:]]/}" ] && continue
         _parse_fw_rule "$r" codes target state || continue
         if is_port_target "$target"; then
             fw_indices+=("$i")
-            if [ "$(normalize_list_input "$target")" = "$norm_q" ]; then
-                printf '%d' "$i"
-                return 0
-            fi
         fi
     done
 
-    local pt=""
+    # 显式 #N 仅按 1-based 序号解析，消除与端口号的歧义
+    if [[ "$query" =~ ^#([1-9][0-9]{0,8})$ ]]; then
+        local explicit_n="${BASH_REMATCH[1]}"
+        if [ "$((10#$explicit_n))" -le "${#fw_indices[@]}" ]; then
+            printf '%d' "${fw_indices[$((10#$explicit_n - 1))]}"
+            return 0
+        fi
+        return 1
+    fi
+
+    local port_match_idx="" idx_match_idx="" pt=""
+    norm_q="$(normalize_list_input "$query")"
     for i in ${fw_indices[@]+"${fw_indices[@]}"}; do
         _parse_fw_rule "${RULES[$i]}" codes target state || continue
-        for pt in $(normalize_list_input "$target"); do
-            if [ "$pt" = "$query" ]; then
-                printf '%d' "$i"
-                return 0
-            fi
-        done
+        if [ "$(normalize_list_input "$target")" = "$norm_q" ]; then
+            port_match_idx="$i"
+            break
+        fi
     done
+    if [ -z "$port_match_idx" ]; then
+        for i in ${fw_indices[@]+"${fw_indices[@]}"}; do
+            _parse_fw_rule "${RULES[$i]}" codes target state || continue
+            for pt in $(normalize_list_input "$target"); do
+                if [ "$pt" = "$query" ]; then
+                    port_match_idx="$i"
+                    break 2
+                fi
+            done
+        done
+    fi
 
-    local idx_cand="$query"
-    [[ "$idx_cand" == \#* ]] && idx_cand="${idx_cand#\#}"
-    if [[ "$idx_cand" =~ ^[1-9][0-9]*$ ]] && [ "${#idx_cand}" -le 9 ] && [ "$((10#$idx_cand))" -le "${#fw_indices[@]}" ]; then
-        printf '%d' "${fw_indices[$((10#$idx_cand - 1))]}"
+    if [[ "$query" =~ ^[1-9][0-9]{0,8}$ ]] && [ "$((10#$query))" -le "${#fw_indices[@]}" ]; then
+        idx_match_idx="${fw_indices[$((10#$query - 1))]}"
+    fi
+
+    if [ -n "$port_match_idx" ] && [ -n "$idx_match_idx" ] && [ "$port_match_idx" != "$idx_match_idx" ]; then
+        log_err "目标 '${query}' 存在歧义（同时匹配端口 ${query} 与序号 #${query}），请使用 '#${query}' 指定序号"
+        return 2
+    fi
+    if [ -n "$port_match_idx" ]; then
+        printf '%d' "$port_match_idx"
+        return 0
+    fi
+    if [ -n "$idx_match_idx" ]; then
+        printf '%d' "$idx_match_idx"
         return 0
     fi
     return 1
@@ -801,16 +867,15 @@ _resolve_fw_rule_target_idx() {
 _cli_fw() {
     local sub="${1:-list}"
     [ "$#" -gt 0 ] && shift
+    local do_replace=0 do_apply=0 json_out=0
+    if _detect_json_flag_strict "" "$sub" "$@"; then
+        json_out=1
+    fi
     if [ "$sub" = "-h" ] || [ "$sub" = "--help" ]; then
-        print_help
+        _print_help_maybe_json "$json_out"
         return 0
     fi
 
-    local do_replace=0 do_apply=0 json_out=0 _arg=""
-    for _arg in "$@"; do
-        [ "$_arg" = "--" ] && break
-        [ "$_arg" = "--json" ] && json_out=1
-    done
     local -a pos=()
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -826,7 +891,7 @@ _cli_fw() {
             --apply) do_apply=1 ;;
             --force|-f) SETIP_FORCE="1" ;;
             --json) json_out=1 ;;
-            -h|--help) print_help; return 0 ;;
+            -h|--help) _print_help_maybe_json "$json_out"; return 0 ;;
             -*)
                 _cli_fail "$json_out" "未知参数: $1"
                 return 1
@@ -874,10 +939,13 @@ for i in range(0, len(args), 4):
         "index": int(idx),
         "ports": ports,
         "regions": regions,
+        "enabled": (state == "on"),
         "state": state,
     })
 print(json.dumps({
-    "enable_fw": os.environ["FW_ENABLE"],
+    "ok": True,
+    "enabled": os.environ["FW_ENABLE"] == "yes",
+    "enable_fw": os.environ["FW_ENABLE"] == "yes",
     "paused": os.environ["FW_PAUSED"] == "true",
     "rules": rules,
 }, ensure_ascii=False))
@@ -1068,9 +1136,14 @@ PY
                 [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
                 return 1
             fi
-            local match_idx=""
-            if ! match_idx="$(_resolve_fw_rule_target_idx "$target_arg")"; then
-                _cli_fail "$json_out" "未找到匹配的防火墙规则: ${target_arg}"
+            local match_idx="" res_rc=0
+            match_idx="$(_resolve_fw_rule_target_idx "$target_arg")" || res_rc=$?
+            if [ "$res_rc" -ne 0 ]; then
+                if [ "$res_rc" -eq 2 ]; then
+                    [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=目标存在序号与端口歧义: ${target_arg}"
+                else
+                    _cli_fail "$json_out" "未找到匹配的防火墙规则: ${target_arg}"
+                fi
                 _release_setip_lock
                 return 1
             fi
@@ -1165,7 +1238,7 @@ PY
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "enable_fw=${ENABLE_FW}"
+                            _json_print_kv "ok=true" "action=toggle" "enable_fw=bool:${ENABLE_FW}"
                         else
                             _json_print_kv "ok=false" "error=应用防火墙规则失败"
                         fi
@@ -1184,9 +1257,14 @@ PY
                                 ;;
                         esac
                     fi
-                    local match_idx=""
-                    if ! match_idx="$(_resolve_fw_rule_target_idx "$target_arg")"; then
-                        _cli_fail "$json_out" "未找到匹配的防火墙规则: ${target_arg}"
+                    local match_idx="" res_rc=0
+                    match_idx="$(_resolve_fw_rule_target_idx "$target_arg")" || res_rc=$?
+                    if [ "$res_rc" -ne 0 ]; then
+                        if [ "$res_rc" -eq 2 ]; then
+                            [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=目标存在序号与端口歧义: ${target_arg}"
+                        else
+                            _cli_fail "$json_out" "未找到匹配的防火墙规则: ${target_arg}"
+                        fi
                         _release_setip_lock
                         return 1
                     fi
@@ -1214,6 +1292,24 @@ PY
 _resolve_pf_rule_target_idx() {
     local query="$1"
     local filter_proto="${2:-}"
+    local -a pf_indices=()
+    local i pfr lport thost tport proto label state
+    for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
+        pfr="${PF_RULES[$i]}"
+        [ -z "${pfr//[[:space:]]/}" ] && continue
+        _parse_pf_rule "$pfr" lport thost tport proto label state || continue
+        pf_indices+=("$i")
+    done
+
+    if [[ "$query" =~ ^#([1-9][0-9]{0,8})$ ]]; then
+        local explicit_n="${BASH_REMATCH[1]}"
+        if [ "$((10#$explicit_n))" -le "${#pf_indices[@]}" ]; then
+            printf '%d' "${pf_indices[$((10#$explicit_n - 1))]}"
+            return 0
+        fi
+        return 1
+    fi
+
     local q_port="$query" q_proto="$filter_proto"
     if [[ "$query" == */* ]]; then
         q_port="${query%%/*}"
@@ -1226,11 +1322,8 @@ _resolve_pf_rule_target_idx() {
     fi
 
     local -a matches=()
-    local i pfr lport thost tport proto label state
-    for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
-        pfr="${PF_RULES[$i]}"
-        [ -z "${pfr//[[:space:]]/}" ] && continue
-        _parse_pf_rule "$pfr" lport thost tport proto label state || continue
+    for i in ${pf_indices[@]+"${pf_indices[@]}"}; do
+        _parse_pf_rule "${PF_RULES[$i]}" lport thost tport proto label state || continue
         if [ "$lport" = "$q_port" ]; then
             if [ -z "$q_proto" ] || [ "$proto" = "$q_proto" ]; then
                 matches+=("$i")
@@ -1238,7 +1331,16 @@ _resolve_pf_rule_target_idx() {
         fi
     done
 
+    local idx_match=""
+    if [[ "$query" != */* ]] && [[ "$query" =~ ^[1-9][0-9]{0,8}$ ]] && [ "$((10#$query))" -le "${#pf_indices[@]}" ]; then
+        idx_match="${pf_indices[$((10#$query - 1))]}"
+    fi
+
     if [ "${#matches[@]}" -eq 1 ]; then
+        if [ -n "$idx_match" ] && [ "${matches[0]}" != "$idx_match" ]; then
+            log_err "目标 '${query}' 存在歧义（同时匹配监听端口 ${query} 与序号 #${query}），请使用 '#${query}' 指定序号或 '${query}/协议' 指定端口"
+            return 2
+        fi
         printf '%d' "${matches[0]}"
         return 0
     elif [ "${#matches[@]}" -gt 1 ]; then
@@ -1251,20 +1353,9 @@ _resolve_pf_rule_target_idx() {
         return 2
     fi
 
-    if [[ "$query" != */* ]]; then
-        local idx_cand="$query"
-        [[ "$idx_cand" == \#* ]] && idx_cand="${idx_cand#\#}"
-        if [[ "$idx_cand" =~ ^[1-9][0-9]*$ ]] && [ "${#idx_cand}" -le 9 ] && [ "$((10#$idx_cand))" -le "${#PF_RULES[@]}" ]; then
-            local -a pf_indices=()
-            for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
-                [ -z "${PF_RULES[$i]//[[:space:]]/}" ] && continue
-                pf_indices+=("$i")
-            done
-            if [ "$((10#$idx_cand))" -le "${#pf_indices[@]}" ]; then
-                printf '%d' "${pf_indices[$((10#$idx_cand - 1))]}"
-                return 0
-            fi
-        fi
+    if [ -n "$idx_match" ]; then
+        printf '%d' "$idx_match"
+        return 0
     fi
     return 1
 }
@@ -1272,16 +1363,15 @@ _resolve_pf_rule_target_idx() {
 _cli_pf() {
     local sub="${1:-list}"
     [ "$#" -gt 0 ] && shift
+    local proto="tcp" proto_set=0 label="" geoip="" no_probe=0 do_apply=0 json_out=0 explicit_tport=""
+    if _detect_json_flag_strict "--proto,--label,--tport,--geoip" "$sub" "$@"; then
+        json_out=1
+    fi
     if [ "$sub" = "-h" ] || [ "$sub" = "--help" ]; then
-        print_help
+        _print_help_maybe_json "$json_out"
         return 0
     fi
 
-    local proto="tcp" proto_set=0 label="" geoip="" no_probe=0 do_apply=0 json_out=0 explicit_tport="" _arg=""
-    for _arg in "$@"; do
-        [ "$_arg" = "--" ] && break
-        [ "$_arg" = "--json" ] && json_out=1
-    done
     local -a pos=()
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -1320,7 +1410,7 @@ _cli_pf() {
             --apply) do_apply=1 ;;
             --force|-f) SETIP_FORCE="1" ;;
             --json) json_out=1 ;;
-            -h|--help) print_help; return 0 ;;
+            -h|--help) _print_help_maybe_json "$json_out"; return 0 ;;
             -*)
                 _cli_fail "$json_out" "未知参数: $1"
                 return 1
@@ -1392,10 +1482,13 @@ for i in range(0, len(args), 8):
         "tport": tport,
         "proto": proto,
         "label": label,
+        "enabled": (state == "on"),
         "state": state,
     })
 print(json.dumps({
-    "enable_pf": os.environ["PF_ENABLE"],
+    "ok": True,
+    "enabled": os.environ["PF_ENABLE"] == "yes",
+    "enable_pf": os.environ["PF_ENABLE"] == "yes",
     "paused": os.environ["PF_PAUSED"] == "true",
     "rules": rules,
 }, ensure_ascii=False))
@@ -1470,12 +1563,12 @@ PY
                 return 1
             fi
 
-            if ! is_ipv4_addr "$in_host" && [ "$no_probe" -eq 0 ] && [ "${SETIP_FORCE:-0}" != "1" ]; then
+            if ! is_ipv4_addr "$in_host" && [ "$no_probe" -eq 0 ]; then
                 local probe_out="" probe_rc=0 p_status="" p_val=""
                 probe_out="$(probe_pf_host_dns "$in_host" 2>/dev/null)" || probe_rc=$?
                 IFS='|' read -r p_status p_val _ <<< "$probe_out"
                 if [ "$probe_rc" -ne 0 ] || [ "$p_status" != "OK" ]; then
-                    _cli_fail "$json_out" "域名 ${in_host} DNS 试解析失败: ${p_val:-${probe_out}}（可加 --no-probe 跳过）"
+                    _cli_fail "$json_out" "域名 ${in_host} DNS 试解析失败: ${p_val:-${probe_out}}（如需离线写入请显式加 --no-probe）"
                     return 1
                 fi
             fi
@@ -1730,16 +1823,15 @@ _resolve_npm_rule_target_idx() {
 _cli_npm() {
     local sub="${1:-list}"
     [ "$#" -gt 0 ] && shift
+    local do_apply=0 do_replace=0 do_enable=0 json_out=0
+    if _detect_json_flag_strict "" "$sub" "$@"; then
+        json_out=1
+    fi
     if [ "$sub" = "-h" ] || [ "$sub" = "--help" ]; then
-        print_help
+        _print_help_maybe_json "$json_out"
         return 0
     fi
 
-    local do_apply=0 json_out=0 _arg=""
-    for _arg in "$@"; do
-        [ "$_arg" = "--" ] && break
-        [ "$_arg" = "--json" ] && json_out=1
-    done
     local -a pos=()
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -1751,10 +1843,12 @@ _cli_npm() {
                 done
                 break
                 ;;
+            --replace) do_replace=1 ;;
+            --enable) do_enable=1 ;;
             --apply) do_apply=1 ;;
             --force|-f) SETIP_FORCE="1" ;;
             --json) json_out=1 ;;
-            -h|--help) print_help; return 0 ;;
+            -h|--help) _print_help_maybe_json "$json_out"; return 0 ;;
             -*)
                 _cli_fail "$json_out" "未知参数: $1"
                 return 1
@@ -1790,7 +1884,7 @@ _cli_npm() {
                         npm_json_args+=("$idx_disp" "$target" "$codes" "$state")
                     fi
                 done
-                NPM_ENABLE="$ENABLE_NPM" NPM_CF="${NPM_CF_REALIP:-no}" python3 - "${npm_json_args[@]+"${npm_json_args[@]}"}" <<'PY'
+                NPM_ENABLE="$ENABLE_NPM" NPM_ALL_P="${NPM_ALL_PROVINCES:-yes}" NPM_CF="${NPM_CF_REALIP:-no}" python3 - "${npm_json_args[@]+"${npm_json_args[@]}"}" <<'PY'
 import json, os, sys
 groups = []
 args = sys.argv[1:]
@@ -1800,11 +1894,15 @@ for i in range(0, len(args), 4):
         "index": int(idx),
         "name": name,
         "regions": regions,
+        "enabled": (state == "on"),
         "state": state,
     })
 print(json.dumps({
-    "enable_npm": os.environ["NPM_ENABLE"],
-    "cf_realip": os.environ["NPM_CF"],
+    "ok": True,
+    "enabled": os.environ["NPM_ENABLE"] == "yes",
+    "enable_npm": os.environ["NPM_ENABLE"] == "yes",
+    "all_provinces": os.environ["NPM_ALL_P"] == "yes",
+    "cf_realip": os.environ["NPM_CF"] == "yes",
     "groups": groups,
 }, ensure_ascii=False))
 PY
@@ -1875,14 +1973,26 @@ PY
                     fi
                 fi
             done
-            if [ "$active_idx" -ge 0 ]; then
-                RULES[$active_idx]="$(_format_fw_rule "$parsed_regions" "$gname" "on")"
-            elif [ "$off_idx" -ge 0 ]; then
-                RULES[$off_idx]="$(_format_fw_rule "$parsed_regions" "$gname" "on")"
+            if [ "$active_idx" -ge 0 ] || [ "$off_idx" -ge 0 ]; then
+                local exist_idx="$active_idx"
+                [ "$exist_idx" -lt 0 ] && exist_idx="$off_idx"
+                # shellcheck disable=SC2034
+                local ex_codes="" ex_unused_target="" ex_state=""
+                _parse_fw_rule "${RULES[$exist_idx]}" ex_codes ex_unused_target ex_state || true
+                if [ "$ex_codes" = "$parsed_regions" ] && [ "$ex_state" = "on" ]; then
+                    : # 幂等同配置重复调用直接放行
+                elif [ "$do_replace" -ne 1 ]; then
+                    _release_setip_lock
+                    _cli_fail "$json_out" "NPM 自定义组 '${gname}' 已存在 (${ex_codes}|${ex_state})，如需覆盖请加 --replace"
+                    return 1
+                fi
+                RULES[$exist_idx]="$(_format_fw_rule "$parsed_regions" "$gname" "on")"
             else
                 RULES+=("$(_format_fw_rule "$parsed_regions" "$gname" "on")")
             fi
-            ENABLE_NPM="yes"
+            if [ "$do_enable" -eq 1 ]; then
+                ENABLE_NPM="yes"
+            fi
             if ! save_config; then
                 _release_setip_lock
                 _cli_fail "$json_out" "保存配置失败"
@@ -1890,7 +2000,15 @@ PY
             fi
             _cli_log_ok "$json_out" "已保存 NPM 自定义组: ${gname}.conf -> $(format_regions_display "$parsed_regions")"
             local apply_rc=0
-            [ "$do_apply" -eq 1 ] && { _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?; }
+            if [ "$do_apply" -eq 1 ]; then
+                if [ "$ENABLE_NPM" = "yes" ]; then
+                    _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?
+                else
+                    _cli_fail "$json_out" "当前 ENABLE_NPM=no，配置已保存但无法应用（请加 --enable 或先执行 setip npm toggle on）"
+                    _release_setip_lock
+                    return 1
+                fi
+            fi
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
@@ -1994,11 +2112,22 @@ PY
                     fi
                     _cli_log_ok "$json_out" "NPM 开关: ${ENABLE_NPM}"
                     local apply_rc=0
-                    [ "$do_apply" -eq 1 ] && [ "$ENABLE_NPM" = "yes" ] && { _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?; }
+                    if [ "$do_apply" -eq 1 ]; then
+                        if [ "$ENABLE_NPM" = "yes" ]; then
+                            _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?
+                        else
+                            _cli_run_apply "$json_out" cleanup_unreferenced_npm_confs || apply_rc=$?
+                            if [ "$apply_rc" -eq 0 ]; then
+                                local npm_off_h=""
+                                npm_off_h="$(compute_module_hash npm 2>/dev/null || true)"
+                                write_applied_state_field "APPLIED_NPM_HASH" "$npm_off_h" "APPLIED_NPM_CACHE_HASH" "" || true
+                            fi
+                        fi
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "enable_npm=${ENABLE_NPM}"
+                            _json_print_kv "ok=true" "action=toggle" "enable_npm=bool:${ENABLE_NPM}"
                         else
                             _json_print_kv "ok=false" "error=应用 NPM 规则失败"
                         fi
@@ -2454,6 +2583,7 @@ for line in os.environ.get("DOC_PROBES", "").splitlines():
     if not line:
         continue
     lp, pr, th, rip, tp, lb, drift, st, lat = line.split("\t", 8)
+    lat_val = int(lat) if lat.isdigit() else None
     probes.append({
         "lport": lp,
         "proto": pr,
@@ -2463,12 +2593,14 @@ for line in os.environ.get("DOC_PROBES", "").splitlines():
         "label": lb,
         "dns_drift": drift,
         "status": st,
-        "latency_ms": lat,
+        "latency_ms": lat_val,
     })
 
+crit_n = int(os.environ["DOC_CRIT"])
 print(json.dumps({
+    "ok": crit_n == 0,
     "status": os.environ["DOC_STATUS"],
-    "critical_count": int(os.environ["DOC_CRIT"]),
+    "critical_count": crit_n,
     "warn_count": int(os.environ["DOC_WARN"]),
     "checks": checks,
     "probes": probes,
@@ -2512,11 +2644,12 @@ PY
 
 _cli_doctor() {
     local json_out=0
+    _detect_json_flag_strict "" "$@" && json_out=1 || true
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --json) json_out=1 ;;
-            -h|--help) print_help; return 0 ;;
-            *) log_err "未知参数: $1"; return 1 ;;
+            -h|--help) _print_help_maybe_json "$json_out"; return 0 ;;
+            *) _cli_fail "$json_out" "未知参数: $1"; return 1 ;;
         esac
         shift
     done
@@ -2626,9 +2759,6 @@ self_update() {
     tmp_sha="${work}/setip.sh.sha256"
 
     local -a curl_args=(-fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
-    if [ -n "$PROXY" ]; then
-        curl_args+=(-x "$PROXY")
-    fi
 
     local -a update_urls=()
     if [ -n "${_SETIP_CUSTOM_UPDATE_URL:-}" ]; then
@@ -2653,7 +2783,7 @@ self_update() {
     for cand_url in "${update_urls[@]}"; do
         log_info "正在获取 setip: ${cand_url}"
         rm -f -- "$tmp_script"
-        if curl "${curl_args[@]}" "$cand_url" -o "$tmp_script" 9>&-; then
+        if _run_curl_no_lock "${curl_args[@]}" "$cand_url" -o "$tmp_script"; then
             dl_ok=1
             used_url="$cand_url"
             break
@@ -2695,7 +2825,7 @@ self_update() {
         local sha_dl_ok=0 s_url="" expected_sha=""
         for s_url in "${sha_urls[@]}"; do
             rm -f -- "$tmp_sha"
-            if curl "${curl_args[@]}" "$s_url" -o "$tmp_sha" 9>&- && expected_sha="$(_extract_sha256_from_file "$tmp_sha")"; then
+            if _run_curl_no_lock "${curl_args[@]}" "$s_url" -o "$tmp_sha" && expected_sha="$(_extract_sha256_from_file "$tmp_sha")"; then
                 sha_dl_ok=1
                 break
             fi
@@ -2798,6 +2928,8 @@ uninstall_setip() {
     require_root
     local auto_yes="${1:-0}"
     local force_uninstall="${2:-0}"
+    local purge_npm="${3:-0}"
+    local uninst_err=0
     [ "$force_uninstall" = "1" ] && SETIP_FORCE="1"
 
     if [ "$auto_yes" != "1" ]; then
@@ -2882,12 +3014,17 @@ uninstall_setip() {
         log_ok "已移除 systemd 服务: ${SYSTEMD_UNIT}"
     fi
 
-    # 4) 清空防火墙表与端口转发表
+    # 4) 清空防火墙表、端口转发表及可选清理未引用 NPM 规则
     if ! clear_firewall_table; then
         log_warn "清空 GeoIP 防火墙表失败，继续卸载"
+        uninst_err=1
     fi
     if ! clear_forward_table; then
         log_warn "清空端口转发表失败，继续卸载"
+        uninst_err=1
+    fi
+    if [ "$purge_npm" = "1" ] && [ -d "$npm_out_dir_hint" ]; then
+        NPM_OUT_DIR="$npm_out_dir_hint" cleanup_unreferenced_npm_confs || uninst_err=1
     fi
 
     # 5) 释放锁并切出配置目录
@@ -2899,19 +3036,21 @@ uninstall_setip() {
     # 6) 移除配置目录与可执行文件
     if [ -d "$orig_setip_dir" ]; then
         if validate_safe_path "$orig_setip_dir"; then
-            rm -rf -- "$orig_setip_dir"
+            rm -rf -- "$orig_setip_dir" || uninst_err=1
             log_ok "已删除配置目录: ${orig_setip_dir}"
         else
             log_err "拒绝删除不安全路径: ${orig_setip_dir}"
+            uninst_err=1
         fi
     fi
 
     if [ -f "$orig_bin_path" ]; then
         if validate_safe_path "$orig_bin_path"; then
-            rm -f -- "$orig_bin_path"
+            rm -f -- "$orig_bin_path" || uninst_err=1
             log_ok "已删除命令文件: ${orig_bin_path}"
         else
             log_err "拒绝删除不安全路径: ${orig_bin_path}"
+            uninst_err=1
         fi
     fi
 
@@ -2924,7 +3063,16 @@ uninstall_setip() {
         done
     fi
 
-    log_ok "setip 已完全卸载（保留 ${npm_out_dir_hint} 中的 .conf）"
+    if [ "$uninst_err" -ne 0 ] && [ "$force_uninstall" != "1" ]; then
+        log_warn "setip 卸载已完成，但部分清理步骤发生异常（请核查上方告警）"
+        return 1
+    fi
+    if [ "$purge_npm" = "1" ]; then
+        log_ok "setip 已完全卸载（未被引用的受管 NPM .conf 已一并清理）"
+    else
+        log_ok "setip 已完全卸载（为防 Nginx 引用报错，${npm_out_dir_hint} 中的 .conf 已保留；如需一并清理未引用文件可加 --purge-npm）"
+    fi
+    return 0
 }
 
 # ==================== 帮助与入口 ====================
@@ -3000,6 +3148,7 @@ main() {
                     --pf) do_pf=1 ;;
                     --npm) do_npm=1 ;;
                     --refresh) cache_mode="force_refresh" ;;
+                    --strict-refresh) cache_mode="force_refresh"; SETIP_STRICT_REFRESH="1" ;;
                     --cache) cache_mode="prefer_cache" ;;
                     -h|--help) print_help; return 0 ;;
                     *) log_err "未知参数: $1"; return 1 ;;
@@ -3138,17 +3287,18 @@ main() {
             ;;
         uninstall)
             shift
-            local auto_yes="0" force_uninst="0"
+            local auto_yes="0" force_uninst="0" purge_npm="0"
             while [ "$#" -gt 0 ]; do
                 case "$1" in
                     --yes|-y) auto_yes="1" ;;
                     --force|-f) force_uninst="1" ;;
+                    --purge-npm) purge_npm="1" ;;
                     -h|--help) print_help; return 0 ;;
                     *) log_err "未知参数: $1"; return 1 ;;
                 esac
                 shift
             done
-            uninstall_setip "$auto_yes" "$force_uninst"
+            uninstall_setip "$auto_yes" "$force_uninst" "$purge_npm"
             ;;
         --version|-v|version)
             shift
