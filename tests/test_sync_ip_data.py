@@ -253,6 +253,29 @@ class TestSyncIpData(unittest.TestCase):
             self.assertEqual(deg_info["source"], "metowolf")
             self.assertIn("ip2region mirror timeout", deg_info["degraded_reason"])
 
+            # Once a fused hybrid baseline exists, degrading to metowolf-only must fail closed unless allow_shrink=True
+            with (
+                mock.patch.object(
+                    sync_ip_data,
+                    "build_from_metowolf",
+                    return_value=(mw_ds, {"source": "metowolf", "primary_url": "mock://mw", "freshness": "fresh"}),
+                ),
+                mock.patch.object(
+                    sync_ip_data,
+                    "build_from_ip2region",
+                    side_effect=RuntimeError("ip2region mirror timeout"),
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    sync_ip_data.sync_ip_data(out_dir=Path(tmp) / "deg_blocked", source="auto", prev_dir=out_dir)
+                allowed_info, _, _ = sync_ip_data.sync_ip_data(
+                    out_dir=Path(tmp) / "deg_allowed",
+                    source="auto",
+                    prev_dir=out_dir,
+                    allow_shrink=True,
+                )
+                self.assertEqual(allowed_info["source"], "metowolf")
+
     def test_fuse_datasets_eliminates_cross_province_overlap_and_hk_leak(self) -> None:
         mw_ds = _make_synthetic_dataset()
         i2_ds = _make_synthetic_dataset()
