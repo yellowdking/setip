@@ -2451,14 +2451,26 @@ rm -f "${MOCK_STATE}/iptables_backend.log"
 SETIP_MOCK_LOG_IPT_BACKEND=1 "$SETIP_SH" apply --pf </dev/null >/dev/null
 assert_contains "$(< "${MOCK_STATE}/iptables_backend.log")" "iptables" "iptables 后端兼容调用正常记录"
 
-pod_det_out="$(PATH="${MOCK_BIN_PODMAN}:${ORIG_SYS_PATH}" SETIP_MOCK_NO_DOCKER=1 SETIP_MOCK_PODMAN=1 "$SETIP_SH" detect-npm 2>&1)"
+SYS_BIN_NODOCKER="${TEST_ROOT}/sys_bin_nodocker"
+mkdir -p "$SYS_BIN_NODOCKER"
+IFS=':' read -ra _sys_dirs <<< "$ORIG_SYS_PATH"
+for _sd in "${_sys_dirs[@]}"; do
+    [ -d "$_sd" ] || continue
+    for _sb in "$_sd"/*; do
+        [ -x "$_sb" ] || continue
+        _sbn="$(basename "$_sb")"
+        [ "$_sbn" = "docker" ] && continue
+        [ -e "${SYS_BIN_NODOCKER}/${_sbn}" ] || ln -sf "$_sb" "${SYS_BIN_NODOCKER}/${_sbn}" 2>/dev/null || true
+    done
+done
+pod_det_out="$(PATH="${MOCK_BIN_PODMAN}:${SYS_BIN_NODOCKER}" SETIP_PRESERVE_PATH=1 SETIP_MOCK_NO_DOCKER=1 SETIP_MOCK_PODMAN=1 "$SETIP_SH" detect-npm 2>&1)"
 assert_contains "$pod_det_out" "podman" "无 docker 仅有 podman 时 detect-npm 识别 podman"
 assert_contains "$pod_det_out" "npm-pod" "podman detect-npm 识别容器 npm-pod"
 write_conf "yes" "no" "no" "" '    "gx|55822"' ""
 sed -i 's/^NPM_RUNTIME=.*/NPM_RUNTIME="podman"/' "${MOCK_SETIP_DIR}/geoip.conf"
 sed -i 's/^NPM_CONTAINER=.*/NPM_CONTAINER="npm-pod"/' "${MOCK_SETIP_DIR}/geoip.conf"
 rm -f "${MOCK_STATE}/podman_nginx_reloaded" "${MOCK_NPM_DATA}/geoip/china.conf"
-PATH="${MOCK_BIN_PODMAN}:${ORIG_SYS_PATH}" SETIP_MOCK_PODMAN=1 "$SETIP_SH" apply --npm </dev/null >/dev/null
+PATH="${MOCK_BIN_PODMAN}:${SYS_BIN_NODOCKER}" SETIP_PRESERVE_PATH=1 SETIP_MOCK_PODMAN=1 "$SETIP_SH" apply --npm </dev/null >/dev/null
 assert_file_exists "${MOCK_STATE}/podman_nginx_reloaded" "podman 运行时成功触发 podman exec nginx -s reload"
 
 rm -f "${MOCK_SYSTEMD_DIR}/setip-update.service" "${MOCK_SYSTEMD_DIR}/setip-update.timer" \
