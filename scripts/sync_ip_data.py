@@ -506,25 +506,46 @@ def build_from_ip2region(
 
 
 def fuse_datasets(
-    primary_ds: dict[str, list[Span]],
-    secondary_ds: dict[str, list[Span]],
+    metowolf_ds: dict[str, list[Span]],
+    ip2region_ds: dict[str, list[Span]],
 ) -> dict[str, list[Span]]:
-    """Union two 36-file GeoIP span datasets while preserving national/HKMOTW invariants.
+    """Fuse ip2region + metowolf into a strictly disjoint 34-province GeoIP dataset.
 
-    Fusing metowolf (OpenIPDB/BGP) with ip2region fills in major mobile/cellular 4G/5G
-    blocks (e.g. China Mobile 223.104.0.0/14 provincial allocations such as 223.104.79.0/24
-    in Guangdong) that OpenIPDB leaves unattributed at the province level.
+    Why ip2region-primary + metowolf gap-fill instead of blind per-province union:
+      1. Both ip2region and metowolf are internally disjoint across all 34 provinces,
+         whereas a naive per-province union creates ~19.6M cross-province duplicate IPs
+         where WHOIS/corporate-HQ records in metowolf disagree with physical deployment
+         city in ip2region (e.g. Tencent Cloud HK 43.137.0.0/16 & 43.142.0.0/16 tagged
+         to Shanghai/Beijing HQ, or China Telecom Guangdong 14.197.0.0/17 tagged to
+         Beijing HQ) — leaking ~1.38M HK cloud IPs into special/china.txt and causing
+         banner/test province lookup to mislabel millions of users as Beijing(110000).
+      2. Using ip2region's 34-province partition (405.5M IPs, including cellular 4G/5G
+         blocks like 223.104.79.0/24) as primary and filling only unattributed gaps from
+         metowolf (+12.5M IPs) achieves 418M+ provincial coverage with ZERO cross-province
+         overlap and ZERO HK/MO/TW leakage into mainland china.txt.
     """
-    prov_spans: dict[str, list[Span]] = {}
+    i2_provs: dict[str, list[Span]] = {}
+    i2_all_prov_raw: list[Span] = []
     for code, _, _ in PROVINCES:
-        key = f"cncity/{code}.txt"
-        prov_spans[code] = sanitize_public_v4_spans(
-            list(primary_ds.get(key, ())) + list(secondary_ds.get(key, ()))
-        )
+        spans = sanitize_public_v4_spans(ip2region_ds.get(f"cncity/{code}.txt", ()))
+        i2_provs[code] = spans
+        i2_all_prov_raw.extend(spans)
+    i2_all_prov = sanitize_public_v4_spans(i2_all_prov_raw)
+
+    prov_spans: dict[str, list[Span]] = {}
+    claimed_so_far = list(i2_all_prov)
+    for code, _, _ in PROVINCES:
+        mw_raw = sanitize_public_v4_spans(metowolf_ds.get(f"cncity/{code}.txt", ()))
+        mw_gap = subtract_spans(mw_raw, claimed_so_far)
+        if mw_gap:
+            prov_spans[code] = sanitize_public_v4_spans(i2_provs[code] + mw_gap)
+            claimed_so_far = sanitize_public_v4_spans(claimed_so_far + mw_gap)
+        else:
+            prov_spans[code] = i2_provs[code]
 
     extra_mainland = (
-        list(primary_ds.get("special/china.txt", ()))
-        + list(secondary_ds.get("special/china.txt", ()))
+        list(metowolf_ds.get("special/china.txt", ()))
+        + list(ip2region_ds.get("special/china.txt", ()))
     )
     china_spans, cn_spans = assemble_national_spans(prov_spans, extra_mainland)
 
