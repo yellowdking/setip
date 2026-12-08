@@ -368,6 +368,34 @@ class TestSyncIpData(unittest.TestCase):
         self.assertFalse(ok_strict)
         self.assertTrue(ok_lenient)
 
+    def test_validate_dataset_rejects_bogon_canary_and_subset_violations(self) -> None:
+        # 1) Foreign DNS canary 8.8.8.0/24 injected into Guangxi must fail validate_dataset
+        ds_canary = _make_synthetic_dataset()
+        c_net = ipaddress.IPv4Network("8.8.8.0/24")
+        ds_canary["cncity/450000.txt"] = ds_canary["cncity/450000.txt"] + [
+            (int(c_net.network_address), int(c_net.broadcast_address))
+        ]
+        with self.assertRaises(ValueError):
+            sync_ip_data.validate_dataset(ds_canary)
+
+        # 2) Private / TEST-NET bogon injected into dataset must fail validate_dataset
+        ds_bogon = _make_synthetic_dataset()
+        b_net = ipaddress.IPv4Network("198.51.100.0/24")
+        ds_bogon["cncity/440000.txt"] = ds_bogon["cncity/440000.txt"] + [
+            (int(b_net.network_address), int(b_net.broadcast_address))
+        ]
+        with self.assertRaises(ValueError):
+            sync_ip_data.validate_dataset(ds_bogon)
+
+        # 3) Mainland province containing span outside special/china.txt must fail validate_dataset
+        ds_subset = _make_synthetic_dataset()
+        rogue_net = ipaddress.IPv4Network("91.198.174.0/24")
+        rogue_span = (int(rogue_net.network_address), int(rogue_net.broadcast_address))
+        ds_subset["cncity/450000.txt"] = ds_subset["cncity/450000.txt"] + [rogue_span]
+        ds_subset["country/CN.txt"] = sync_ip_data.merge_spans(ds_subset["country/CN.txt"] + [rogue_span])
+        with self.assertRaises(ValueError):
+            sync_ip_data.validate_dataset(ds_subset)
+
 
 if __name__ == "__main__":
     unittest.main()
