@@ -58,7 +58,7 @@
 
 ```bash
 setip                                    # 打开交互菜单
-setip status [-v|--verbose]              # 查看状态、规则计数与转发解析 IP
+setip status [-v|--verbose] [--json]     # 查看状态、规则计数与转发解析 IP
 setip test <IP> [端口]                   # 离线测试 IP 归属省份与放行判定
 setip doctor [--json]                    # 系统与转发链路健康体检
 
@@ -76,10 +76,11 @@ setip pf toggle [端口/范围[/proto]|序号] [on|off] [--proto tcp|udp|both] [
 
 # NPM 规则管理
 setip npm list [--json]
-setip npm add <地区> [组名] [--apply] [--force] [--json]
-setip npm del <组名|序号> [--apply] [--json]
-setip npm toggle [组名|序号] [on|off] [--apply] [--force] [--json]
-setip npm cf-realip [on|off|toggle] [--apply] [--json]
+setip npm add <地区> [组名] [--replace] [--no-enable] [--apply] [--force] [--json]
+setip npm del <组名|序号> [--clean-includes] [--apply] [--json]
+setip npm toggle [组名|序号] [on|off] [--clean-includes] [--apply] [--json]
+setip npm cf-realip [on|off|toggle] [--clean-includes] [--apply] [--json]
+setip npm clean-includes [组名|文件名.conf|--all] [--apply] [--json]
 setip npm-list                           # 打印 NPM 引用清单
 setip detect-npm                         # 自动检测 NPM 环境与挂载目录
 
@@ -91,7 +92,7 @@ setip pf-refresh                         # 刷新域名转发 DNS 解析
 setip update [--fw] [--pf] [--npm] [--cache] [--force]  # 更新 IP 库并应用规则
 setip cleanup-legacy                     # 清理旧版残留
 setip self-update [--rollback] [--allow-downgrade] [--skip-verify]
-setip uninstall [--yes] [--force]        # 完全卸载
+setip uninstall [--yes] [--purge-npm] [--clean-includes] [--force]  # 完全卸载
 setip --version
 setip --help
 ```
