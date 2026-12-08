@@ -266,8 +266,48 @@ def normalize_province_code(raw_prov: str, raw_country: str = "") -> str | None:
     return NAME_TO_CODE.get(cand)
 
 
+MAX_LIST_DOWNLOAD_BYTES = 8 * 1024 * 1024        # 8 MiB max for CIDR text / GitHub API JSON
+MAX_IP2REGION_DOWNLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB max for full ip2region_v4 source
+MAX_IP2REGION_BAD_LINES = 25
+
+
+class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject any HTTP redirect that downgrades away from https://."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not str(newurl).lower().startswith("https://"):
+            raise urllib.error.URLError(
+                f"Refusing insecure non-HTTPS redirect target: {newurl!r}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_https_url(req: urllib.request.Request, timeout: float):
+    if not req.full_url.lower().startswith("https://"):
+        raise ValueError(f"Only https:// URLs are permitted, got {req.full_url!r}")
+    opener = urllib.request.build_opener(HTTPSOnlyRedirectHandler)
+    return opener.open(req, timeout=timeout)
+
+
+def _read_bounded(resp, max_bytes: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(min(65536, max_bytes - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(
+                f"Response from {label} exceeded size limit ({max_bytes} bytes)"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def parse_ip2region_v4_to_spans(
     lines_iter,
+    max_bad_lines: int = MAX_IP2REGION_BAD_LINES,
 ) -> tuple[dict[str, list[Span]], list[Span]]:
     """Compile ip2region ipv4_source.txt lines into (per_province_spans, unattributed_cn_spans).
 
@@ -278,6 +318,8 @@ def parse_ip2region_v4_to_spans(
     """
     prov_spans: dict[str, list[Span]] = {code: [] for code, _, _ in PROVINCES}
     cn_other_spans: list[Span] = []
+    bad_lines = 0
+    first_bad_msg = ""
 
     for lineno, raw in enumerate(lines_iter, start=1):
         if isinstance(raw, bytes):
@@ -288,6 +330,13 @@ def parse_ip2region_v4_to_spans(
             continue
         parts = line.split("|")
         if len(parts) < 5:
+            bad_lines += 1
+            if not first_bad_msg:
+                first_bad_msg = f"too few columns at line {lineno}: {line!r}"
+            if bad_lines > max_bad_lines:
+                raise ValueError(
+                    f"ip2region malformed line count exceeded budget ({bad_lines} > {max_bad_lines}; first: {first_bad_msg})"
+                )
             continue
 
         country = parts[2].strip()
@@ -300,17 +349,27 @@ def parse_ip2region_v4_to_spans(
         else:
             prov_field = parts[3].strip()
 
+        try:
+            start_int = parse_ipv4_int(parts[0].strip())
+            end_int = parse_ipv4_int(parts[1].strip())
+            if start_int > end_int:
+                raise ValueError(f"inverted range {parts[0]}..{parts[1]}")
+        except ValueError as exc:
+            bad_lines += 1
+            if not first_bad_msg:
+                first_bad_msg = f"line {lineno}: {exc}"
+            if bad_lines > max_bad_lines:
+                raise ValueError(
+                    f"ip2region malformed line count exceeded budget ({bad_lines} > {max_bad_lines}; first: {first_bad_msg})"
+                ) from exc
+            continue
+
         is_china_family = (
             country in ("中国", "香港", "澳门", "台湾", "中国香港", "中国澳门", "中国台湾")
             or cc in ("CN", "HK", "MO", "TW")
         )
         if not is_china_family:
             continue
-
-        start_int = parse_ipv4_int(parts[0].strip())
-        end_int = parse_ipv4_int(parts[1].strip())
-        if start_int > end_int:
-            raise ValueError(f"Inverted IP range at ip2region line {lineno}: {line!r}")
 
         code = normalize_province_code(prov_field, country)
         if code is None:
@@ -326,36 +385,49 @@ def parse_ip2region_v4_to_spans(
         else:
             cn_other_spans.append((start_int, end_int))
 
+    if bad_lines > 0:
+        print(
+            f"[WARN] Skipped {bad_lines} malformed ip2region line(s) (<= {max_bad_lines}): {first_bad_msg}",
+            file=sys.stderr,
+        )
     for code in prov_spans:
         prov_spans[code] = sanitize_public_v4_spans(prov_spans[code])
     return prov_spans, sanitize_public_v4_spans(cn_other_spans)
 
 
-def fetch_text(url: str, timeout: float = 30.0) -> str:
-    """Download UTF-8 text over HTTPS with explicit User-Agent and timeout."""
+def fetch_text(
+    url: str,
+    timeout: float = 30.0,
+    max_bytes: int = MAX_LIST_DOWNLOAD_BYTES,
+) -> str:
+    """Download bounded UTF-8 text strictly over HTTPS (blocking HTTP downgrade redirects)."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
+    with _open_https_url(req, timeout=timeout) as resp:
+        raw = _read_bounded(resp, max_bytes=max_bytes, label=url)
     return raw.decode("utf-8")
 
 
-def fetch_first_available(urls: tuple[str, ...] | list[str], timeout: float = 30.0) -> tuple[str, str]:
+def fetch_first_available(
+    urls: tuple[str, ...] | list[str],
+    timeout: float = 30.0,
+    max_bytes: int = MAX_LIST_DOWNLOAD_BYTES,
+) -> tuple[str, str]:
     """Try candidate URLs in order and return (winning_url, text)."""
     errors: list[str] = []
     for url in urls:
         try:
-            return url, fetch_text(url, timeout=timeout)
+            return url, fetch_text(url, timeout=timeout, max_bytes=max_bytes)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{url}: {exc}")
     raise RuntimeError("All candidate URLs failed:\n  " + "\n  ".join(errors))
 
 
-def check_metowolf_freshness(max_stale_days: int, timeout: float = 15.0) -> tuple[bool, str]:
-    """Check whether metowolf/iplist has committed within max_stale_days.
-
-    If GitHub API is rate-limited or unreachable, returns (True, reason) so transient
-    API limits do not falsely disqualify a healthy data mirror.
-    """
+def check_metowolf_freshness(
+    max_stale_days: int,
+    timeout: float = 15.0,
+    strict: bool = False,
+) -> tuple[bool, str]:
+    """Check whether metowolf/iplist has committed within max_stale_days."""
     if max_stale_days <= 0:
         return True, "freshness check disabled"
     req = urllib.request.Request(
@@ -366,10 +438,11 @@ def check_metowolf_freshness(max_stale_days: int, timeout: float = 15.0) -> tupl
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        with _open_https_url(req, timeout=timeout) as resp:
+            raw = _read_bounded(resp, max_bytes=MAX_LIST_DOWNLOAD_BYTES, label=METOWOLF_COMMITS_API)
+            payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, list) or not payload:
-            return True, "empty commits response"
+            return (False, "empty commits response") if strict else (True, "empty commits response")
         date_str = payload[0]["commit"]["committer"]["date"]
         commit_dt = dt.datetime.fromisoformat(date_str.replace("Z", "+00:00"))
         now_dt = dt.datetime.now(dt.timezone.utc)
@@ -378,6 +451,8 @@ def check_metowolf_freshness(max_stale_days: int, timeout: float = 15.0) -> tupl
             return False, f"stale ({age_days:.1f} days > {max_stale_days} days; last commit {date_str})"
         return True, f"fresh ({age_days:.1f} days old; last commit {date_str})"
     except Exception as exc:  # noqa: BLE001
+        if strict:
+            return False, f"commits API failed in strict mode ({exc})"
         return True, f"commits API skipped ({exc})"
 
 
@@ -472,7 +547,11 @@ def build_from_ip2region(
     timeout: float = 60.0,
 ) -> tuple[dict[str, list[Span]], dict[str, str]]:
     """Compile all 36 region span sets directly from open-source ip2region + mayaxcn APNIC."""
-    ip2_url, ip2_text = fetch_first_available(ip2region_urls, timeout=timeout)
+    ip2_url, ip2_text = fetch_first_available(
+        ip2region_urls,
+        timeout=timeout,
+        max_bytes=MAX_IP2REGION_DOWNLOAD_BYTES,
+    )
     prov_spans, cn_other_spans = parse_ip2region_v4_to_spans(ip2_text.splitlines())
 
     mayax_note = "not_used"
