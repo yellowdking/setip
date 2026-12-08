@@ -266,8 +266,8 @@ def normalize_province_code(raw_prov: str, raw_country: str = "") -> str | None:
     return NAME_TO_CODE.get(cand)
 
 
-MAX_LIST_DOWNLOAD_BYTES = 8 * 1024 * 1024        # 8 MiB max for CIDR text / GitHub API JSON
-MAX_IP2REGION_DOWNLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB max for full ip2region_v4 source
+MAX_LIST_DOWNLOAD_BYTES = 16 * 1024 * 1024       # 16 MiB max for CIDR text / GitHub API JSON
+MAX_IP2REGION_DOWNLOAD_BYTES = 96 * 1024 * 1024  # 96 MiB max for full ip2region ipv4_source.txt (~35 MiB)
 MAX_IP2REGION_BAD_LINES = 25
 
 
@@ -811,6 +811,20 @@ def sync_ip_data(
                 info["fallback_reason"] = str(mw_exc)
             stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
         elif mw_ds is not None:
+            if prev_dir is not None and not allow_shrink:
+                prev_manifest = prev_dir / "manifest.json"
+                if prev_manifest.is_file():
+                    try:
+                        prev_meta = json.loads(prev_manifest.read_text(encoding="utf-8"))
+                        prev_src = str(prev_meta.get("upstream", {}).get("source", ""))
+                    except (OSError, ValueError, TypeError):
+                        prev_src = ""
+                    if prev_src == "metowolf+ip2region+mayaxcn":
+                        raise RuntimeError(
+                            "Refusing to downgrade existing fused dataset "
+                            "(metowolf+ip2region+mayaxcn) to metowolf-only without --allow-shrink "
+                            f"(ip2region error: {i2_exc})"
+                        )
             dataset = mw_ds
             info = dict(mw_info)
             if i2_exc is not None:
