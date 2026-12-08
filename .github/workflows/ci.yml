@@ -92,7 +92,7 @@ jobs:
         run: |
           bash -n setip.sh tests/test_setip.sh
           shellcheck -S warning setip.sh tests/test_setip.sh
-          python3 -m py_compile scripts/build.py src/engine.py
+          python3 -m py_compile scripts/build.py scripts/sync_ip_data.py src/engine.py
 
       - name: Run Python unit tests
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
