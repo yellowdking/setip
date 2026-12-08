@@ -29,44 +29,26 @@ import engine  # noqa: E402
 def _write_sample_ip_cache(cache_dir: Path) -> None:
     """Populate a minimal IP cache and Cloudflare CIDR fixture directory."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / "110000.txt").write_text(
-        "\n".join(f"114.{i}.0.0/24" for i in range(1, 7)) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    (cache_dir / "440000.txt").write_text(
-        "\n".join(f"59.36.{i}.0/24" for i in range(1, 7)) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    (cache_dir / "450000.txt").write_text(
-        "\n".join(
-            [
-                "116.10.0.0/24",
-                "116.10.1.0/24",
-                "116.10.2.0/24",
-                "116.10.3.0/24",
-                "116.20.0.0/24",
-                "116.22.0.0/24",
-                "116.24.0.0/24",
-                "116.26.0.0/24",
-                "116.28.0.0/24",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    (cache_dir / "china.txt").write_text(
-        "\n".join(["116.10.0.0/22"] + [f"110.{i}.0.0/24" for i in range(1, 7)]) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    (cache_dir / "cn.txt").write_text(
-        "\n".join(["116.10.0.0/22"] + [f"111.{i}.0.0/24" for i in range(1, 7)]) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    bj_lines = [f"114.{i}.0.0/24" for i in range(1, 7)]
+    gd_lines = [f"59.36.{i}.0.0/24" if False else f"59.36.{i}.0/24" for i in range(1, 7)]
+    gx_lines = [
+        "116.10.0.0/24",
+        "116.10.1.0/24",
+        "116.10.2.0/24",
+        "116.10.3.0/24",
+        "116.20.0.0/24",
+        "116.22.0.0/24",
+        "116.24.0.0/24",
+        "116.26.0.0/24",
+        "116.28.0.0/24",
+    ]
+    (cache_dir / "110000.txt").write_text("\n".join(bj_lines) + "\n", encoding="utf-8", newline="\n")
+    (cache_dir / "440000.txt").write_text("\n".join(gd_lines) + "\n", encoding="utf-8", newline="\n")
+    (cache_dir / "450000.txt").write_text("\n".join(gx_lines) + "\n", encoding="utf-8", newline="\n")
+    china_lines = bj_lines + gd_lines + gx_lines + [f"110.{i}.0.0/24" for i in range(1, 7)]
+    cn_lines = china_lines + [f"111.{i}.0.0/24" for i in range(1, 7)]
+    (cache_dir / "china.txt").write_text("\n".join(china_lines) + "\n", encoding="utf-8", newline="\n")
+    (cache_dir / "cn.txt").write_text("\n".join(cn_lines) + "\n", encoding="utf-8", newline="\n")
     (cache_dir / "cf-ips-v4.txt").write_text(
         "\n".join(
             [
@@ -921,6 +903,76 @@ class TestEngineV140(unittest.TestCase):
                         }
                     )
                     self.assertEqual(out.strip(), expected)
+
+    def test_geoip_poisoning_private_supernet_subset_and_reserved_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+
+            # 1) Reject private, supernet (< /8), and foreign DNS canary (8.8.8.0/24) in GeoIP files
+            bad_payloads = [
+                # 6 lines including 8.8.8.0/24 foreign DNS poison
+                "8.8.8.0/24\n116.10.0.0/24\n116.10.1.0/24\n116.10.2.0/24\n116.10.3.0/24\n116.20.0.0/24\n",
+                # Private RFC1918
+                "10.0.0.0/8\n116.10.0.0/24\n116.10.1.0/24\n116.10.2.0/24\n116.10.3.0/24\n116.20.0.0/24\n",
+                # Oversized supernet /4
+                "112.0.0.0/4\n116.10.0.0/24\n116.10.1.0/24\n116.10.2.0/24\n116.10.3.0/24\n116.20.0.0/24\n",
+            ]
+            for payload in bad_payloads:
+                _write_sample_ip_cache(cache)
+                (cache / "450000.txt").write_text(payload, encoding="utf-8", newline="\n")
+                engine._FILE_NETS_CACHE.clear()
+                engine._FILE_INTERVALS_CACHE.clear()
+                engine._COLLAPSED_CACHE.clear()
+                with self.assertRaises(SystemExit):
+                    engine.load_and_collapse(cache, ["gx"])
+                with self.assertRaises(SystemExit):
+                    _run_engine_with_env(
+                        {
+                            "SETIP_ENGINE_MODE": "test_ip",
+                            "SRC_DIR": str(cache),
+                            "ENABLE_FW": "yes",
+                            "ENABLE_NPM": "no",
+                            "RULES_STR": "gx|55822",
+                            "TEST_IP": "8.8.8.8",
+                            "TEST_PORT": "55822",
+                        }
+                    )
+
+            # 2) Reject subset invariant violation (province contains public CIDR absent from china.txt / cn.txt)
+            _write_sample_ip_cache(cache)
+            (cache / "450000.txt").write_text(
+                "91.198.174.0/24\n116.10.0.0/24\n116.10.1.0/24\n116.10.2.0/24\n116.10.3.0/24\n116.20.0.0/24\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            engine._FILE_NETS_CACHE.clear()
+            engine._FILE_INTERVALS_CACHE.clear()
+            engine._COLLAPSED_CACHE.clear()
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "test_ip",
+                        "SRC_DIR": str(cache),
+                        "ENABLE_FW": "yes",
+                        "ENABLE_NPM": "no",
+                        "RULES_STR": "gx|55822",
+                        "TEST_IP": "91.198.174.192",
+                        "TEST_PORT": "55822",
+                    }
+                )
+
+            # 3) Unmocked RFC 5737 documentation target in doctor_probe returns 'reserved' without socket connect
+            with mock.patch("socket.create_connection", side_effect=AssertionError("must not connect to TEST-NET")):
+                stdout, _ = _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "doctor_probe",
+                        "PF_RULES_STR": "8096|198.51.100.10|8096|tcp|doc_target",
+                    }
+                )
+            cols = stdout.strip().split("\t")
+            self.assertEqual(cols[7], "reserved")
+            self.assertEqual(cols[8], "-")
 
 
 if __name__ == "__main__":
