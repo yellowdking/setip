@@ -177,6 +177,82 @@ class TestSyncIpData(unittest.TestCase):
             manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["total_files"], 36)
 
+    def test_auto_mode_fuses_metowolf_and_ip2region_cellular_blocks(self) -> None:
+        mw_ds = _make_synthetic_dataset()
+        i2_ds = _make_synthetic_dataset()
+        # Simulate China Mobile Guangdong 5G cellular block 223.104.79.0/24 missing in metowolf 440000.txt
+        # (present only in metowolf china.txt) while properly attributed to Guangdong in ip2region:
+        gd_cell_net = ipaddress.IPv4Network("223.104.79.0/24")
+        gd_cell_span = (int(gd_cell_net.network_address), int(gd_cell_net.broadcast_address))
+        i2_ds["cncity/440000.txt"] = sync_ip_data.sanitize_public_v4_spans(
+            i2_ds["cncity/440000.txt"] + [gd_cell_span]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "fused_out"
+            with (
+                mock.patch.object(
+                    sync_ip_data,
+                    "build_from_metowolf",
+                    return_value=(
+                        mw_ds,
+                        {"source": "metowolf", "primary_url": "mock://metowolf", "freshness": "fresh"},
+                    ),
+                ),
+                mock.patch.object(
+                    sync_ip_data,
+                    "build_from_ip2region",
+                    return_value=(
+                        i2_ds,
+                        {
+                            "source": "ip2region+mayaxcn",
+                            "primary_url": "mock://ip2region",
+                            "apnic_enrichment": "mock://mayaxcn",
+                        },
+                    ),
+                ),
+            ):
+                info, _, changed = sync_ip_data.sync_ip_data(out_dir=out_dir, source="auto")
+
+            self.assertTrue(changed)
+            self.assertEqual(info["source"], "metowolf+ip2region+mayaxcn")
+            gd_text = (out_dir / "cncity" / "440000.txt").read_text(encoding="utf-8")
+            self.assertIn("223.104.79.0/24", gd_text)
+
+            # Verify engine custom group gx_gd allows Guangdong 5G client 223.104.79.7
+            flat_cache = root / "flat_cache"
+            flat_cache.mkdir()
+            for code, _, _ in sync_ip_data.PROVINCES:
+                (flat_cache / f"{code}.txt").write_bytes((out_dir / "cncity" / f"{code}.txt").read_bytes())
+            (flat_cache / "china.txt").write_bytes((out_dir / "special" / "china.txt").read_bytes())
+            (flat_cache / "cn.txt").write_bytes((out_dir / "country" / "CN.txt").read_bytes())
+
+            gx_gd_nets = engine.load_and_collapse(flat_cache, ["gx", "gd"])
+            client_ip = ipaddress.IPv4Address("223.104.79.7")
+            self.assertTrue(any(client_ip in net for net in gx_gd_nets))
+
+            # Verify graceful degradation to metowolf when ip2region fails
+            deg_dir = root / "degraded_out"
+            with (
+                mock.patch.object(
+                    sync_ip_data,
+                    "build_from_metowolf",
+                    return_value=(
+                        mw_ds,
+                        {"source": "metowolf", "primary_url": "mock://metowolf", "freshness": "fresh"},
+                    ),
+                ),
+                mock.patch.object(
+                    sync_ip_data,
+                    "build_from_ip2region",
+                    side_effect=RuntimeError("ip2region mirror timeout"),
+                ),
+            ):
+                deg_info, _, _ = sync_ip_data.sync_ip_data(out_dir=deg_dir, source="auto")
+            self.assertEqual(deg_info["source"], "metowolf")
+            self.assertIn("ip2region mirror timeout", deg_info["degraded_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

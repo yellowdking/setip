@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Sync and compile setip GeoIP CIDR datasets with dual-upstream failover.
+"""Sync and compile setip GeoIP CIDR datasets with multi-upstream fusion & failover.
 
-Primary upstream (Upstream A):
-  - metowolf/iplist (OpenIPDB + IPinfo + BGP), checked for freshness and integrity.
+Default auto/hybrid pipeline fuses both independent upstreams on every sync:
+  - Upstream A: metowolf/iplist (OpenIPDB + IPinfo + BGP), checked for freshness & integrity.
+  - Upstream B: lionsoul2014/ip2region (ip2region_v4.txt, 34 provincial divisions including
+    mobile/cellular carrier allocations omitted by OpenIPDB) + mayaxcn/china-ip-list (APNIC).
 
-Fallback compiler (Upstream B):
-  - lionsoul2014/ip2region (data/ipv4_source.txt, 34 provincial divisions)
-  - mayaxcn/china-ip-list (chnroute.txt, APNIC mainland registry enrichment)
+If either upstream is temporarily unreachable or stale, seamlessly degrades/fails over to
+the healthy upstream while enforcing completeness, CIDR/IP thresholds, and anti-shrink guards.
 
 Outputs 36 pure-LF CIDR files matching setip's URL layout:
   - special/china.txt          (Mainland China, excluding HK/MO/TW)
@@ -504,6 +505,38 @@ def build_from_ip2region(
     return dataset, info
 
 
+def fuse_datasets(
+    primary_ds: dict[str, list[Span]],
+    secondary_ds: dict[str, list[Span]],
+) -> dict[str, list[Span]]:
+    """Union two 36-file GeoIP span datasets while preserving national/HKMOTW invariants.
+
+    Fusing metowolf (OpenIPDB/BGP) with ip2region fills in major mobile/cellular 4G/5G
+    blocks (e.g. China Mobile 223.104.0.0/14 provincial allocations such as 223.104.79.0/24
+    in Guangdong) that OpenIPDB leaves unattributed at the province level.
+    """
+    prov_spans: dict[str, list[Span]] = {}
+    for code, _, _ in PROVINCES:
+        key = f"cncity/{code}.txt"
+        prov_spans[code] = sanitize_public_v4_spans(
+            list(primary_ds.get(key, ())) + list(secondary_ds.get(key, ()))
+        )
+
+    extra_mainland = (
+        list(primary_ds.get("special/china.txt", ()))
+        + list(secondary_ds.get("special/china.txt", ()))
+    )
+    china_spans, cn_spans = assemble_national_spans(prov_spans, extra_mainland)
+
+    fused: dict[str, list[Span]] = {
+        "special/china.txt": china_spans,
+        "country/CN.txt": cn_spans,
+    }
+    for code, _, _ in PROVINCES:
+        fused[f"cncity/{code}.txt"] = prov_spans[code]
+    return fused
+
+
 def validate_dataset(
     dataset: dict[str, list[Span]],
     prev_dir: Path | None = None,
@@ -636,19 +669,57 @@ def sync_ip_data(
     elif source == "ip2region":
         dataset, info = build_from_ip2region(timeout=max(timeout, 60.0))
         stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
-    elif source == "auto":
+    elif source in ("auto", "hybrid"):
+        mw_ds: dict[str, list[Span]] | None = None
+        mw_info: dict[str, str] = {}
+        mw_exc: Exception | None = None
         try:
-            dataset, info = build_from_metowolf(max_stale_days=max_stale_days, timeout=timeout)
-            stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
-        except Exception as primary_exc:  # noqa: BLE001
+            mw_ds, mw_info = build_from_metowolf(max_stale_days=max_stale_days, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            mw_exc = exc
             print(
-                f"[WARN] Primary upstream (metowolf) failed or stale ({primary_exc}); "
-                "falling back to independent open-source compiler (ip2region + mayaxcn)...",
+                f"[WARN] Upstream A (metowolf) failed or stale ({exc}); continuing with Upstream B...",
                 file=sys.stderr,
             )
-            dataset, info = build_from_ip2region(timeout=max(timeout, 60.0))
-            info["fallback_reason"] = str(primary_exc)
+
+        i2_ds: dict[str, list[Span]] | None = None
+        i2_info: dict[str, str] = {}
+        i2_exc: Exception | None = None
+        try:
+            i2_ds, i2_info = build_from_ip2region(timeout=max(timeout, 60.0))
+        except Exception as exc:  # noqa: BLE001
+            i2_exc = exc
+            print(
+                f"[WARN] Upstream B (ip2region+mayaxcn) failed ({exc}); continuing with Upstream A...",
+                file=sys.stderr,
+            )
+
+        if mw_ds is not None and i2_ds is not None:
+            dataset = fuse_datasets(mw_ds, i2_ds)
+            info = {
+                "source": "metowolf+ip2region+mayaxcn",
+                "primary_url": mw_info.get("primary_url", ""),
+                "freshness": mw_info.get("freshness", ""),
+                "ip2region_url": i2_info.get("primary_url", ""),
+                "apnic_enrichment": i2_info.get("apnic_enrichment", ""),
+            }
             stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
+        elif i2_ds is not None:
+            dataset = i2_ds
+            info = dict(i2_info)
+            if mw_exc is not None:
+                info["fallback_reason"] = str(mw_exc)
+            stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
+        elif mw_ds is not None:
+            dataset = mw_ds
+            info = dict(mw_info)
+            if i2_exc is not None:
+                info["degraded_reason"] = str(i2_exc)
+            stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
+        else:
+            raise RuntimeError(
+                f"Both GeoIP upstreams failed: metowolf=({mw_exc}); ip2region=({i2_exc})"
+            )
     else:
         raise ValueError(f"Unsupported source mode: {source!r}")
 
@@ -673,9 +744,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--source",
-        choices=("auto", "metowolf", "ip2region"),
+        choices=("auto", "hybrid", "metowolf", "ip2region"),
         default="auto",
-        help="Upstream strategy (default: auto = metowolf primary -> ip2region+mayaxcn fallback).",
+        help="Upstream strategy (default: auto/hybrid = fuse metowolf + ip2region + mayaxcn with failover).",
     )
     parser.add_argument(
         "--max-stale-days",

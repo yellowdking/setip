@@ -12,12 +12,13 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: 'Upstream source (auto / metowolf / ip2region)'
+        description: 'Upstream source (auto / hybrid / metowolf / ip2region)'
         required: false
         default: 'auto'
         type: choice
         options:
           - auto
+          - hybrid
           - metowolf
           - ip2region
       force:
