@@ -660,22 +660,27 @@ class TestEngineV140(unittest.TestCase):
             root = Path(tmp)
             cache_json = root / "pf-dns.json"
             cache_json.write_text('{"emby.example.com": "203.0.113.10"}\n', encoding="utf-8")
-            stdout, _ = _run_engine_with_env(
-                {
-                    "SETIP_ENGINE_MODE": "doctor_probe",
-                    "PF_DNS_CACHE_FILE": str(cache_json),
-                    "PF_RULES_STR": "\n".join(
-                        [
-                            "8096|emby.example.com|8096|tcp|emby",
-                            "8443|198.51.100.20|8443|both|media",
-                            "9000|198.51.100.30|9000|udp|udp_only",
-                            "9001|missing.invalid|9001|tcp|bad_dns",
-                        ]
-                    ),
-                    "SETIP_MOCK_DNS_MAP": '{"emby.example.com":"203.0.113.20"}',
-                    "SETIP_MOCK_TCP_PROBE": "203.0.113.20:8096=28,198.51.100.20:8443=timeout",
-                }
-            )
+            with mock.patch.object(
+                engine,
+                "_getaddrinfo_ipv4_timeout",
+                side_effect=OSError("NXDOMAIN"),
+            ):
+                stdout, _ = _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "doctor_probe",
+                        "PF_DNS_CACHE_FILE": str(cache_json),
+                        "PF_RULES_STR": "\n".join(
+                            [
+                                "8096|emby.example.com|8096|tcp|emby",
+                                "8443|198.51.100.20|8443|both|media",
+                                "9000|198.51.100.30|9000|udp|udp_only",
+                                "9001|missing.invalid|9001|tcp|bad_dns",
+                            ]
+                        ),
+                        "SETIP_MOCK_DNS_MAP": '{"emby.example.com":"203.0.113.20"}',
+                        "SETIP_MOCK_TCP_PROBE": "203.0.113.20:8096=28,198.51.100.20:8443=timeout",
+                    }
+                )
             rows = [line.split("\t") for line in stdout.strip().splitlines() if line.strip()]
             self.assertEqual(len(rows), 4)
             for row in rows:
@@ -755,21 +760,26 @@ class TestEngineV140(unittest.TestCase):
             root = Path(tmp)
             cache_json = root / "pf-dns.json"
             cache_json.write_text('{"stale.invalid": "203.0.113.77"}\n', encoding="utf-8")
-            stdout, _ = _run_engine_with_env(
-                {
-                    "SETIP_ENGINE_MODE": "doctor_probe",
-                    "PF_DNS_CACHE_FILE": str(cache_json),
-                    "PF_RULES_STR": "\n".join(
-                        [
-                            "bad_row_missing_fields",
-                            "8096|198.51.100.10|8096|tcp|refused_srv",
-                            "8097|198.51.100.20|8097|tcp|off_srv|off",
-                            "9001|stale.invalid|9001|tcp|cached_fail",
-                        ]
-                    ),
-                    "SETIP_MOCK_TCP_PROBE": "198.51.100.10:8096=refused",
-                }
-            )
+            with mock.patch.object(
+                engine,
+                "_getaddrinfo_ipv4_timeout",
+                side_effect=OSError("NXDOMAIN"),
+            ):
+                stdout, _ = _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "doctor_probe",
+                        "PF_DNS_CACHE_FILE": str(cache_json),
+                        "PF_RULES_STR": "\n".join(
+                            [
+                                "bad_row_missing_fields",
+                                "8096|198.51.100.10|8096|tcp|refused_srv",
+                                "8097|198.51.100.20|8097|tcp|off_srv|off",
+                                "9001|stale.invalid|9001|tcp|cached_fail",
+                            ]
+                        ),
+                        "SETIP_MOCK_TCP_PROBE": "198.51.100.10:8096=refused",
+                    }
+                )
             rows = [line.split("\t") for line in stdout.strip().splitlines() if line.strip()]
             self.assertEqual(len(rows), 3)
             for row in rows:
