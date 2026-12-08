@@ -2330,6 +2330,17 @@ assert_contains "$("$SETIP_SH" npm-list </dev/null 2>&1)" "[停用]" "setip npm-
 "$SETIP_SH" npm del my_cli_grp --apply </dev/null >/dev/null
 assert_not_contains "$(< "${MOCK_SETIP_DIR}/geoip.conf")" "my_cli_grp" "setip npm del 成功移除自定义组"
 
+# 验证交互菜单 3->8 (启停自定义组) 与 3->5 (删除自定义组) 提示输出至 stdout（无 stderr 子 shell 阻塞）且即时同步磁盘 .conf
+"$SETIP_SH" npm add gx,gd menu_del_grp --apply </dev/null >/dev/null
+assert_file_exists "${MOCK_NPM_DATA}/geoip/menu_del_grp.conf" "预置 menu_del_grp.conf 成功生成"
+menu_npm_err_file="${TEST_ROOT}/menu_npm_del.err"
+menu_npm_stdout="$(printf '%s\n' 3 8 1 5 1 y 0 0 | "$SETIP_SH" 2>"$menu_npm_err_file")"
+assert_contains "$menu_npm_stdout" "启停自定义组编号" "菜单 3->8 多选提示直接输出至 stdout"
+assert_contains "$menu_npm_stdout" "删除自定义组编号" "菜单 3->5 多选提示直接输出至 stdout"
+assert_not_contains "$(< "$menu_npm_err_file")" "删除自定义组编号" "菜单 3->5 多选提示不再重定向至 stderr"
+assert_not_contains "$(< "${MOCK_SETIP_DIR}/geoip.conf")" "menu_del_grp" "菜单 3->5 确认后立即更新 geoip.conf 列表"
+assert_file_not_exists "${MOCK_NPM_DATA}/geoip/menu_del_grp.conf" "菜单 3->5 确认后立即同步清理磁盘 menu_del_grp.conf"
+
 # -------------------- 10.7 应急暂停/恢复、Systemd 守卫与 doctor 体检 --------------------
 printf '\n=== 10.7 应急暂停/恢复、Cron/Systemd 跳过与 setip doctor [--json] 测试 ===\n'
 write_conf "no" "yes" "yes" "" '    "gx|55822"' '    "8096|198.51.100.10|8096|tcp|emby"'
