@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.2.0"
+SETIP_VERSION="2.3.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -687,6 +687,17 @@ _parse_quoted_conf_token() {
     return 0
 }
 
+validate_https_url() {
+    local u="${1:-}"
+    [ -n "$u" ] || return 1
+    case "$u" in
+        *[[:cntrl:]]*|*[[:space:]]*|*$'\r'*|*$'\n'*|*'"'*|*"'"*)
+            return 1
+            ;;
+    esac
+    [[ "$u" =~ ^https://[A-Za-z0-9._-]+(:[0-9]{1,5})?(/.*)?$ ]]
+}
+
 # 纯数据配置文件解析器（零 source / 零 eval，彻底杜绝配置文件任意代码执行）
 _source_conf_file_safe() {
     local _scf_conf_path="${1:-}"
@@ -813,6 +824,9 @@ _source_conf_file_safe() {
     PROXY="${PROXY-}"
     if [ -z "${BASE_URL:-}" ] || [ "${BASE_URL%/}" = "$LEGACY_METOWOLF_BASE_URL" ]; then
         BASE_URL="$DEFAULT_IP_BASE_URL"
+    elif ! validate_https_url "$BASE_URL"; then
+        _reset_config_defaults
+        return 1
     fi
     ENABLE_NPM="${ENABLE_NPM-no}"
     NPM_RUNTIME="${NPM_RUNTIME-auto}"
@@ -935,24 +949,39 @@ load_config() {
     RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
 }
 
+CONFIG_LOAD_ERR=""
+
 load_config_readonly() {
+    CONFIG_LOAD_ERR=""
     if [ -L "$CONF_FILE" ]; then
         _reset_config_defaults
-        log_warn "配置文件 ${CONF_FILE} 为符号链接，已拒绝加载并降级展示默认配置"
-    elif [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ]; then
-        if ! _source_conf_file_safe "$CONF_FILE"; then
-            log_warn "配置文件 ${CONF_FILE} 存在语法或权限异常，当前降级展示默认配置"
-        else
-            LOADED_CONF_DIGEST="$(_file_sha256_or_empty "$CONF_FILE")"
+        CONFIG_LOAD_ERR="配置文件 ${CONF_FILE} 为符号链接，已拒绝加载"
+        RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
+        return 1
+    elif [ -e "$CONF_FILE" ]; then
+        if [ ! -f "$CONF_FILE" ] || [ ! -r "$CONF_FILE" ]; then
+            _reset_config_defaults
+            CONFIG_LOAD_ERR="配置文件 ${CONF_FILE} 不可读（可能需要 root 权限）"
+            RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
+            return 1
         fi
-    elif [ -f "$CONF_FILE" ] && [ ! -r "$CONF_FILE" ]; then
-        _reset_config_defaults
-        log_warn "配置文件 ${CONF_FILE} 不可读（可能需要 root 权限），当前展示默认配置"
+        if ! _source_conf_file_safe "$CONF_FILE"; then
+            _reset_config_defaults
+            CONFIG_LOAD_ERR="配置文件 ${CONF_FILE} 存在未知配置项、语法错误或权限异常"
+            RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
+            return 1
+        fi
+        LOADED_CONF_DIGEST="$(_file_sha256_or_empty "$CONF_FILE")"
     else
         _reset_config_defaults
     fi
 
     RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
+    if [ -n "$RUNTIME_BASE_URL" ] && ! validate_https_url "$RUNTIME_BASE_URL"; then
+        CONFIG_LOAD_ERR="SETIP_BASE_URL 必须使用 https:// 加密地址: ${RUNTIME_BASE_URL}"
+        return 1
+    fi
+    return 0
 }
 
 # ==================== 公共输入、提示与会话状态辅助 ====================
@@ -1729,6 +1758,10 @@ validate_extra_allow() {
             fi
             if ! [[ "$prefix_part" =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]; then
                 log_err "无效的 CIDR 掩码长度 (须为 1-32): ${tok}"
+                return 1
+            fi
+            if [ "$prefix_part" -lt 8 ]; then
+                log_err "EXTRA_ALLOW 禁止配置掩码小于 /8 的超大网段: ${tok}"
                 return 1
             fi
         else
@@ -2989,6 +3022,9 @@ module_is_dirty() {
         npm)
             if [ "$ENABLE_NPM" != "yes" ]; then
                 return 1
+            fi
+            if declare -F _has_live_npm_or_nginx_runtime >/dev/null 2>&1 && ! _has_live_npm_or_nginx_runtime; then
+                return 0
             fi
             local out_dir=""
             out_dir="$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
