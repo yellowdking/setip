@@ -25,10 +25,27 @@ _ui_warm_ssh_ports() {
 }
 
 _ui_save_config() {
+    if ! _acquire_setip_lock; then
+        set_last_notice err "获取配置锁超时，保存已取消"
+        return 1
+    fi
+    if [ -f "$CONF_FILE" ] && [ -n "${LOADED_CONF_DIGEST:-}" ]; then
+        local disk_digest=""
+        disk_digest="$(_file_sha256_or_empty "$CONF_FILE")"
+        if [ -n "$disk_digest" ] && [ "$disk_digest" != "$LOADED_CONF_DIGEST" ]; then
+            load_config || true
+            _release_setip_lock
+            _BANNER_DIRTY_VALID=0
+            set_last_notice warn "配置文件已被外部进程更新，已重新加载最新配置，请确认后重试刚才的操作"
+            return 1
+        fi
+    fi
     if save_config; then
+        _release_setip_lock
         _BANNER_DIRTY_VALID=0
         return 0
     fi
+    _release_setip_lock
     set_last_notice err "保存配置失败: ${CONF_FILE}"
     return 1
 }
