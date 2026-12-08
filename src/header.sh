@@ -6,10 +6,14 @@
 set -Eeuo pipefail
 
 if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
-    export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    if [ "${SETIP_NO_ROOT_CHECK:-0}" = "1" ]; then
+        export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    else
+        export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:${PATH}}"
+    fi
 fi
 
-SETIP_VERSION="2.1.2"
+SETIP_VERSION="2.2.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -427,7 +431,7 @@ ensure_dependencies() {
         return 0
     fi
     local -a missing_cmds=()
-    local -a required_cmds=(curl python3 nft)
+    local -a required_cmds=(curl python3 nft flock)
     if ! { [ "$SETIP_SKIP_SYSTEMD" != "1" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }; then
         required_cmds+=(crontab)
     fi
@@ -455,6 +459,7 @@ ensure_dependencies() {
     for cmd in "${missing_cmds[@]}"; do
         case "$cmd" in
             nft) need_pkgs+=(nftables) ;;
+            flock) need_pkgs+=(util-linux) ;;
             crontab)
                 if [ "$pkg_mgr" = "dnf" ] || [ "$pkg_mgr" = "yum" ]; then
                     need_pkgs+=(cronie)
@@ -469,6 +474,13 @@ ensure_dependencies() {
     if [ -z "$pkg_mgr" ]; then
         log_err "未找到支持的包管理器，请手动安装: ${need_pkgs[*]}"
         return 1
+    fi
+
+    if [ -t 0 ] && [ "${SETIP_AUTO_INSTALL_DEPS:-0}" != "1" ] && [ "${SETIP_FORCE:-0}" != "1" ]; then
+        if ! prompt_confirm "检测到缺失依赖 (${need_pkgs[*]})，是否立即通过 ${pkg_mgr} 安装？ [Y/n]: " y; then
+            log_err "已取消自动安装依赖，请手动安装: ${need_pkgs[*]}"
+            return 1
+        fi
     fi
 
     log_info "检测到缺失依赖，准备自动安装: ${need_pkgs[*]}"
@@ -551,135 +563,251 @@ _reset_config_defaults() {
     PF_RULES=()
 }
 
-_source_conf_file_safe() {
-    local _scf_conf_path="${1:-}"
-    local _scf_orig_setip_dir="$SETIP_DIR"
-    local _scf_orig_bin_path="$SETIP_BIN_PATH"
-    local _scf_orig_systemd_dir="$SETIP_SYSTEMD_DIR"
-    local _scf_orig_sysctl_dir="$SETIP_SYSCTL_DIR"
-    local _scf_orig_legacy_dir="$SETIP_LEGACY_ROOT_DIR"
-    local _scf_orig_conf="$CONF_FILE"
-    local _scf_orig_cache="$CACHE_DIR"
-    local _scf_orig_rules_nft="$RULES_NFT"
-    local _scf_orig_pf_nft="$PF_NFT"
-    local _scf_orig_pf_dns="$PF_DNS_STATE"
-    local _scf_orig_log="$LOG_FILE"
-    local _scf_orig_pf_log="$PF_LOG_FILE"
-    local _scf_orig_applied="$APPLIED_STATE_FILE"
-    local _scf_orig_unconf="$FW_UNCONFIRMED_FILE"
-    local _scf_orig_last_good="$FW_LAST_GOOD_FILE"
-    local _scf_orig_pause_fw="$PAUSE_FW_FILE"
-    local _scf_orig_pause_pf="$PAUSE_PF_FILE"
-    local _scf_orig_prev_bin="$PREV_BIN_FILE"
-    local _scf_orig_lock="$LOCK_FILE"
-    local _scf_orig_nft_tbl="$NFT_TABLE"
-    local _scf_orig_pf_tbl="$PF_NFT_TABLE"
-    local _scf_orig_sysctl_pf="$SYSCTL_PF_FILE"
-    local _scf_orig_legacy_sysctl_pf="$LEGACY_SYSCTL_PF_FILE"
-    local _scf_orig_systemd_unit="$SYSTEMD_UNIT"
-    local _scf_orig_systemd_upd_svc="$SYSTEMD_UPDATE_SERVICE"
-    local _scf_orig_systemd_upd_tmr="$SYSTEMD_UPDATE_TIMER"
-    local _scf_orig_systemd_pf_svc="$SYSTEMD_PF_SERVICE"
-    local _scf_orig_systemd_pf_tmr="$SYSTEMD_PF_TIMER"
+LOADED_CONF_DIGEST=""
 
-    _reset_config_defaults
+_file_sha256_or_empty() {
+    local f="${1:-}"
+    if [ -f "$f" ] && [ -r "$f" ] && [ ! -L "$f" ]; then
+        _hash_stdin_sha256 < "$f" 2>/dev/null || true
+    fi
+}
 
-    local _scf_src="$_scf_conf_path"
-    local _scf_tmp_clean=""
-    local _scf_raw_conf=""
-    _scf_raw_conf="$(< "$_scf_conf_path")" || return 1
-    if [[ "$_scf_raw_conf" == *$'\r'* ]]; then
-        _scf_tmp_clean="$(mktemp "${TMPDIR:-/tmp}/setip-conf.XXXXXX")" || return 1
-        CLEANUP_DIRS+=("$_scf_tmp_clean")
-        chmod 0600 "$_scf_tmp_clean" 2>/dev/null || true
-        if ! printf '%s\n' "${_scf_raw_conf//$'\r'/}" > "$_scf_tmp_clean"; then
-            rm -f -- "$_scf_tmp_clean" 2>/dev/null || true
-            if [ "${#CLEANUP_DIRS[@]}" -gt 0 ] && [ "${CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]:-}" = "$_scf_tmp_clean" ]; then
-                unset 'CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]'
-            fi
+_verify_secure_state_dir() {
+    local d="${1:-$SETIP_DIR}"
+    [ -n "$d" ] || return 1
+    if [ -L "$d" ]; then
+        log_err "安全校验失败：状态目录不能为符号链接: ${d}"
+        return 1
+    fi
+    if [ -d "$d" ] && [ "${SETIP_NO_ROOT_CHECK:-0}" != "1" ] && [ "$(id -u)" -eq 0 ]; then
+        if [ ! -O "$d" ]; then
+            log_err "安全校验失败：状态目录属主不是 root: ${d}"
             return 1
         fi
-        _scf_src="$_scf_tmp_clean"
-    fi
-
-    local _scf_preflight_ok=1
-    if ! bash -n "$_scf_src" 2>/dev/null; then
-        _scf_preflight_ok=0
-    else
-        # shellcheck source=/dev/null
-        if ! ( set -e -u; source "$_scf_src" >/dev/null 2>&1 ); then
-            _scf_preflight_ok=0
+        local dperm=""
+        dperm="$(stat -c '%a' "$d" 2>/dev/null || printf '700')"
+        if [[ "$dperm" =~ ^[0-7]{3,4}$ ]] && [ $(( 8#$dperm & 8#022 )) -ne 0 ]; then
+            log_err "安全校验失败：状态目录允许组或其他用户写入 (${dperm}): ${d}"
+            return 1
         fi
     fi
+    return 0
+}
 
-    local _scf_had_ifs=0 _scf_orig_ifs=""
-    if [ "${IFS+set}" = "set" ]; then
-        _scf_had_ifs=1
-        _scf_orig_ifs="$IFS"
+_verify_secure_conf_file() {
+    local f="${1:-$CONF_FILE}"
+    [ -n "$f" ] || return 1
+    if [ -L "$f" ]; then
+        log_err "安全校验失败：配置文件不能为符号链接: ${f}"
+        return 1
     fi
-
-    local _scf_src_rc=0
-    if [ "$_scf_preflight_ok" -eq 1 ]; then
-        # shellcheck source=/dev/null
-        source "$_scf_src" || _scf_src_rc=$?
-    else
-        _scf_src_rc=1
+    if [ -e "$f" ] && [ ! -f "$f" ]; then
+        log_err "安全校验失败：配置路径不是普通文件: ${f}"
+        return 1
     fi
-
-    if [ "$_scf_had_ifs" -eq 1 ]; then
-        IFS="$_scf_orig_ifs"
-    else
-        unset IFS
-    fi
-
-    if [ -n "$_scf_tmp_clean" ]; then
-        rm -f -- "$_scf_tmp_clean" 2>/dev/null || true
-        if [ "${#CLEANUP_DIRS[@]}" -gt 0 ] && [ "${CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]:-}" = "$_scf_tmp_clean" ]; then
-            unset 'CLEANUP_DIRS[${#CLEANUP_DIRS[@]}-1]'
+    if [ -f "$f" ] && [ "${SETIP_NO_ROOT_CHECK:-0}" != "1" ] && [ "$(id -u)" -eq 0 ]; then
+        if [ ! -O "$f" ]; then
+            log_err "安全校验失败：配置文件属主不是 root: ${f}"
+            return 1
+        fi
+        local fperm=""
+        fperm="$(stat -c '%a' "$f" 2>/dev/null || printf '600')"
+        if [[ "$fperm" =~ ^[0-7]{3,4}$ ]] && [ $(( 8#$fperm & 8#022 )) -ne 0 ]; then
+            log_err "安全校验失败：配置文件允许组或其他用户写入 (${fperm}): ${f}"
+            return 1
         fi
     fi
+    return 0
+}
 
-    SETIP_DIR="$_scf_orig_setip_dir"
-    SETIP_BIN_PATH="$_scf_orig_bin_path"
-    SETIP_SYSTEMD_DIR="$_scf_orig_systemd_dir"
-    SETIP_SYSCTL_DIR="$_scf_orig_sysctl_dir"
-    SETIP_LEGACY_ROOT_DIR="$_scf_orig_legacy_dir"
-    CONF_FILE="$_scf_orig_conf"
-    CACHE_DIR="$_scf_orig_cache"
-    RULES_NFT="$_scf_orig_rules_nft"
-    PF_NFT="$_scf_orig_pf_nft"
-    PF_DNS_STATE="$_scf_orig_pf_dns"
-    LOG_FILE="$_scf_orig_log"
-    PF_LOG_FILE="$_scf_orig_pf_log"
-    APPLIED_STATE_FILE="$_scf_orig_applied"
-    FW_UNCONFIRMED_FILE="$_scf_orig_unconf"
-    FW_LAST_GOOD_FILE="$_scf_orig_last_good"
-    PAUSE_FW_FILE="$_scf_orig_pause_fw"
-    PAUSE_PF_FILE="$_scf_orig_pause_pf"
-    PREV_BIN_FILE="$_scf_orig_prev_bin"
-    LOCK_FILE="$_scf_orig_lock"
-    NFT_TABLE="$_scf_orig_nft_tbl"
-    PF_NFT_TABLE="$_scf_orig_pf_tbl"
-    SYSCTL_PF_FILE="$_scf_orig_sysctl_pf"
-    LEGACY_SYSCTL_PF_FILE="$_scf_orig_legacy_sysctl_pf"
-    SYSTEMD_UNIT="$_scf_orig_systemd_unit"
-    SYSTEMD_UPDATE_SERVICE="$_scf_orig_systemd_upd_svc"
-    SYSTEMD_UPDATE_TIMER="$_scf_orig_systemd_upd_tmr"
-    SYSTEMD_PF_SERVICE="$_scf_orig_systemd_pf_svc"
-    SYSTEMD_PF_TIMER="$_scf_orig_systemd_pf_tmr"
+_is_allowed_conf_scalar_key() {
+    case "${1:-}" in
+        PROXY|BASE_URL|ENABLE_NPM|NPM_RUNTIME|NPM_CONTAINER|NPM_OUT_DIR|NPM_INCLUDE_PREFIX|\
+        NPM_ALL_PROVINCES|NPM_CF_REALIP|ENABLE_FW|LOCAL_ALLOW|IPV6_MODE|EXTRA_ALLOW|\
+        ENABLE_SSH_ROLLBACK|SSH_ROLLBACK_TIMEOUT|ENABLE_PF|PF_DNS_CRON|ENABLE_CRON|CRON_SCHEDULE)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
 
-    if [ "$_scf_src_rc" -ne 0 ]; then
+# 从字符串头部解析一个纯字面量 token（双引号/单引号，严禁任何命令替换/变量展开），成功写入 out_val 与剩余串 out_rem
+_parse_quoted_conf_token() {
+    local _pq_in="$1"
+    local _pq_val_var="$2"
+    local _pq_rem_var="$3"
+    local _pq_len="${#_pq_in}"
+    [ "$_pq_len" -ge 2 ] || return 1
+    local _pq_q="${_pq_in:0:1}"
+    local _pq_out="" _pq_i=1 _pq_ch="" _pq_next="" _pq_closed=0
+    local _pq_bt='`'
+
+    if [ "$_pq_q" = '"' ]; then
+        while [ "$_pq_i" -lt "$_pq_len" ]; do
+            _pq_ch="${_pq_in:_pq_i:1}"
+            if [ "$_pq_ch" = '\' ]; then
+                _pq_i=$((_pq_i + 1))
+                [ "$_pq_i" -lt "$_pq_len" ] || return 1
+                _pq_next="${_pq_in:_pq_i:1}"
+                case "$_pq_next" in
+                    \\|\"|\$|"$_pq_bt") _pq_out+="$_pq_next" ;;
+                    *) _pq_out+="\\${_pq_next}" ;;
+                esac
+            elif [ "$_pq_ch" = '"' ]; then
+                _pq_closed=1
+                _pq_i=$((_pq_i + 1))
+                break
+            else
+                _pq_out+="$_pq_ch"
+            fi
+            _pq_i=$((_pq_i + 1))
+        done
+        [ "$_pq_closed" -eq 1 ] || return 1
+    elif [ "$_pq_q" = "'" ]; then
+        while [ "$_pq_i" -lt "$_pq_len" ]; do
+            _pq_ch="${_pq_in:_pq_i:1}"
+            if [ "$_pq_ch" = "'" ]; then
+                _pq_closed=1
+                _pq_i=$((_pq_i + 1))
+                break
+            fi
+            _pq_out+="$_pq_ch"
+            _pq_i=$((_pq_i + 1))
+        done
+        [ "$_pq_closed" -eq 1 ] || return 1
+    else
+        return 1
+    fi
+
+    # 拒绝包含未转义命令替换特征 $( 或反引号（仅当未由 save_config 转义直接手工注入时，也不作为代码执行；此处作为纯字符串保留）
+    printf -v "$_pq_val_var" '%s' "$_pq_out"
+    printf -v "$_pq_rem_var" '%s' "${_pq_in:_pq_i}"
+    return 0
+}
+
+# 纯数据配置文件解析器（零 source / 零 eval，彻底杜绝配置文件任意代码执行）
+_source_conf_file_safe() {
+    local _scf_conf_path="${1:-}"
+    [ -n "$_scf_conf_path" ] || return 1
+    if ! _verify_secure_conf_file "$_scf_conf_path"; then
         _reset_config_defaults
         return 1
     fi
 
-    if [[ "$(declare -p RULES 2>/dev/null || true)" != "declare -a "* ]]; then
-        unset RULES 2>/dev/null || true
-        RULES=()
+    _reset_config_defaults
+
+    local _scf_raw=""
+    _scf_raw="$(< "$_scf_conf_path")" || {
+        _reset_config_defaults
+        return 1
+    }
+    _scf_raw="${_scf_raw#$'\xef\xbb\xbf'}"
+
+    local _scf_in_arr="" _scf_line="" _scf_s="" _scf_key="" _scf_rhs="" _scf_val="" _scf_rem=""
+    local -a _scf_rules=() _scf_pf_rules=()
+    local _scf_parse_err=0
+
+    while IFS= read -r _scf_line || [ -n "$_scf_line" ]; do
+        _scf_s="${_scf_line%$'\r'}"
+        _scf_s="${_scf_s#"${_scf_s%%[![:space:]]*}"}"
+        _scf_s="${_scf_s%"${_scf_s##*[![:space:]]}"}"
+        [ -z "$_scf_s" ] && continue
+        [[ "$_scf_s" == \#* ]] && continue
+
+        if [ -z "$_scf_in_arr" ]; then
+            if [[ "$_scf_s" =~ ^(RULES|PF_RULES)=\((.*)$ ]]; then
+                _scf_in_arr="${BASH_REMATCH[1]}"
+                _scf_rem="${BASH_REMATCH[2]}"
+            elif [[ "$_scf_s" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+                _scf_key="${BASH_REMATCH[1]}"
+                _scf_rhs="${BASH_REMATCH[2]}"
+                if ! _is_allowed_conf_scalar_key "$_scf_key"; then
+                    _scf_parse_err=1
+                    break
+                fi
+                if [ -z "$_scf_rhs" ] || [[ "$_scf_rhs" =~ ^#.*$ ]]; then
+                    _scf_val=""
+                elif [[ "$_scf_rhs" == \"* || "$_scf_rhs" == \'* ]]; then
+                    if ! _parse_quoted_conf_token "$_scf_rhs" _scf_val _scf_rem; then
+                        _scf_parse_err=1
+                        break
+                    fi
+                    _scf_rem="${_scf_rem#"${_scf_rem%%[![:space:]]*}"}"
+                    if [ -n "$_scf_rem" ] && [[ "$_scf_rem" != \#* ]]; then
+                        _scf_parse_err=1
+                        break
+                    fi
+                elif [[ "$_scf_rhs" =~ ^([A-Za-z0-9_./:@+,-]+)([[:space:]]+#.*)?$ ]]; then
+                    _scf_val="${BASH_REMATCH[1]}"
+                else
+                    _scf_parse_err=1
+                    break
+                fi
+                # 拦截恶意命令替换或控制字符字面量污染关键标量字段
+                if [[ "$_scf_val" == *'$('* || "$_scf_val" == *'`'* || "$_scf_val" == *[[:cntrl:]]* ]]; then
+                    _scf_parse_err=1
+                    break
+                fi
+                printf -v "$_scf_key" '%s' "$_scf_val"
+                continue
+            else
+                _scf_parse_err=1
+                break
+            fi
+        else
+            _scf_rem="$_scf_s"
+        fi
+
+        # 处理数组内容直到遇到闭合 ')'
+        while [ -n "$_scf_in_arr" ]; do
+            _scf_rem="${_scf_rem#"${_scf_rem%%[![:space:]]*}"}"
+            if [ -z "$_scf_rem" ] || [[ "$_scf_rem" == \#* ]]; then
+                break
+            fi
+            if [[ "$_scf_rem" == \)* ]]; then
+                _scf_rem="${_scf_rem#\)}"
+                _scf_rem="${_scf_rem#"${_scf_rem%%[![:space:]]*}"}"
+                if [ -n "$_scf_rem" ] && [[ "$_scf_rem" != \#* ]]; then
+                    _scf_parse_err=1
+                fi
+                _scf_in_arr=""
+                break
+            elif [[ "$_scf_rem" == \"* || "$_scf_rem" == \'* ]]; then
+                if ! _parse_quoted_conf_token "$_scf_rem" _scf_val _scf_rem; then
+                    _scf_parse_err=1
+                    break
+                fi
+                if [[ "$_scf_val" == *'$('* || "$_scf_val" == *'`'* || "$_scf_val" == *[[:cntrl:]]* ]]; then
+                    _scf_parse_err=1
+                    break
+                fi
+                if [ "$_scf_in_arr" = "RULES" ]; then
+                    _scf_rules+=("$_scf_val")
+                else
+                    _scf_pf_rules+=("$_scf_val")
+                fi
+            else
+                _scf_parse_err=1
+                break
+            fi
+        done
+        [ "$_scf_parse_err" -ne 0 ] && break
+    done <<< "$_scf_raw"
+
+    if [ "$_scf_parse_err" -ne 0 ] || [ -n "$_scf_in_arr" ]; then
+        _reset_config_defaults
+        return 1
     fi
-    if [[ "$(declare -p PF_RULES 2>/dev/null || true)" != "declare -a "* ]]; then
-        unset PF_RULES 2>/dev/null || true
-        PF_RULES=()
+
+    RULES=()
+    if [ "${#_scf_rules[@]}" -gt 0 ]; then
+        RULES=("${_scf_rules[@]}")
+    fi
+    PF_RULES=()
+    if [ "${#_scf_pf_rules[@]}" -gt 0 ]; then
+        PF_RULES=("${_scf_pf_rules[@]}")
     fi
 
     PROXY="${PROXY-}"
@@ -707,7 +835,12 @@ _source_conf_file_safe() {
 }
 
 save_config() {
-    mkdir -p "$SETIP_DIR" "$CACHE_DIR" || return 1
+    _verify_secure_state_dir "$SETIP_DIR" || return 1
+    _verify_secure_conf_file "$CONF_FILE" || return 1
+    if [ ! -d "$SETIP_DIR" ]; then
+        mkdir -p "$SETIP_DIR" && chmod 0700 "$SETIP_DIR" 2>/dev/null || return 1
+    fi
+    mkdir -p "$CACHE_DIR" || return 1
     local tmp_conf=""
     tmp_conf="$(mktemp "${CONF_FILE}.tmp.XXXXXX")" || return 1
     if ! {
@@ -764,16 +897,22 @@ save_config() {
         rm -f -- "$tmp_conf"
         return 1
     fi
+    LOADED_CONF_DIGEST="$(_file_sha256_or_empty "$CONF_FILE")"
 }
 
 load_config() {
-    mkdir -p "$SETIP_DIR" "$CACHE_DIR" || return 1
-    if [ -f "$CONF_FILE" ]; then
+    _verify_secure_state_dir "$SETIP_DIR" || return 1
+    if [ ! -d "$SETIP_DIR" ]; then
+        mkdir -p "$SETIP_DIR" && chmod 0700 "$SETIP_DIR" 2>/dev/null || return 1
+    fi
+    mkdir -p "$CACHE_DIR" || return 1
+    if [ -e "$CONF_FILE" ] || [ -L "$CONF_FILE" ]; then
         if ! _source_conf_file_safe "$CONF_FILE"; then
             RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
-            log_err "配置文件语法或内容异常，加载失败: ${CONF_FILE}"
+            log_err "配置文件语法或安全校验异常，加载失败: ${CONF_FILE}"
             return 1
         fi
+        LOADED_CONF_DIGEST="$(_file_sha256_or_empty "$CONF_FILE")"
     else
         _reset_config_defaults
         detect_npm
@@ -797,9 +936,14 @@ load_config() {
 }
 
 load_config_readonly() {
-    if [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ]; then
+    if [ -L "$CONF_FILE" ]; then
+        _reset_config_defaults
+        log_warn "配置文件 ${CONF_FILE} 为符号链接，已拒绝加载并降级展示默认配置"
+    elif [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ]; then
         if ! _source_conf_file_safe "$CONF_FILE"; then
-            log_warn "配置文件 ${CONF_FILE} 存在语法错误或损坏，当前降级展示默认配置"
+            log_warn "配置文件 ${CONF_FILE} 存在语法或权限异常，当前降级展示默认配置"
+        else
+            LOADED_CONF_DIGEST="$(_file_sha256_or_empty "$CONF_FILE")"
         fi
     elif [ -f "$CONF_FILE" ] && [ ! -r "$CONF_FILE" ]; then
         _reset_config_defaults
@@ -1113,15 +1257,70 @@ normalize_list_input() {
     printf '%s' "${toks[*]:-}"
 }
 
+_validate_cron_field() {
+    local field="${1:-}"
+    local min_v="$2"
+    local max_v="$3"
+    [ -n "$field" ] || return 1
+    [[ "$field" != ,* && "$field" != *, && "$field" != *,,* ]] || return 1
+
+    local -a parts=()
+    local part="" base="" step="" a="" b=""
+    IFS=',' read -ra parts <<< "$field"
+    [ "${#parts[@]}" -gt 0 ] || return 1
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || return 1
+        step=""
+        if [[ "$part" == */* ]]; then
+            base="${part%%/*}"
+            step="${part#*/}"
+            [[ "$step" != */* ]] || return 1
+            [[ "$step" =~ ^[1-9][0-9]{0,2}$ ]] || return 1
+            [ "$((10#$step))" -le "$max_v" ] || [ "$max_v" -eq 0 ] || return 1
+            [ -n "$base" ] || return 1
+        else
+            base="$part"
+        fi
+
+        if [ "$base" = "*" ]; then
+            continue
+        elif [[ "$base" =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]]; then
+            a=$((10#${BASH_REMATCH[1]}))
+            b=$((10#${BASH_REMATCH[2]}))
+            [ "$a" -ge "$min_v" ] && [ "$b" -le "$max_v" ] && [ "$a" -le "$b" ] || return 1
+        elif [[ "$base" =~ ^([0-9]{1,2})$ ]]; then
+            [ -z "$step" ] || {
+                # Vixie cron allows N/step meaning N..max/step
+                a=$((10#${BASH_REMATCH[1]}))
+                [ "$a" -ge "$min_v" ] && [ "$a" -le "$max_v" ] || return 1
+                continue
+            }
+            a=$((10#${BASH_REMATCH[1]}))
+            [ "$a" -ge "$min_v" ] && [ "$a" -le "$max_v" ] || return 1
+        else
+            return 1
+        fi
+    done
+    return 0
+}
+
 validate_cron_schedule() {
     local sched="${1:-}"
     case "$sched" in
-        *$'\n'*|*$'\r'*) return 1 ;;
+        *$'\n'*|*$'\r'*|*[[:cntrl:]]*) return 1 ;;
     esac
     sched="${sched#"${sched%%[![:space:]]*}"}"
     sched="${sched%"${sched##*[![:space:]]}"}"
     [ -n "$sched" ] || return 1
-    [[ "$sched" =~ ^([0-9*/,-]+[[:blank:]]+){4}[0-9*/,-]+$ ]]
+    local -a fields=()
+    read -ra fields <<< "$sched"
+    [ "${#fields[@]}" -eq 5 ] || return 1
+    _validate_cron_field "${fields[0]}" 0 59 || return 1
+    _validate_cron_field "${fields[1]}" 0 23 || return 1
+    _validate_cron_field "${fields[2]}" 1 31 || return 1
+    _validate_cron_field "${fields[3]}" 1 12 || return 1
+    _validate_cron_field "${fields[4]}" 0 7  || return 1
+    return 0
 }
 
 validate_npm_runtime() {
@@ -1152,6 +1351,44 @@ _normalize_check_path() {
     printf '%s' "$p"
 }
 
+_canonicalize_check_path() {
+    local norm="$1"
+    local resolved=""
+    if command -v realpath >/dev/null 2>&1; then
+        resolved="$(realpath -m -- "$norm" 2>/dev/null || true)"
+    fi
+    if [ -z "$resolved" ] && command -v readlink >/dev/null 2>&1; then
+        resolved="$(readlink -m -- "$norm" 2>/dev/null || true)"
+    fi
+    if [ -n "$resolved" ]; then
+        _normalize_check_path "$resolved"
+    else
+        printf '%s' "$norm"
+    fi
+}
+
+_is_forbidden_system_path() {
+    local p="$1"
+    case "$p" in
+        /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run|\
+        /usr/local|/usr/local/bin|/usr/local/sbin|/usr/local/lib*|/usr/local/share*|/usr/local/include*|\
+        /usr/bin|/usr/bin/*|/usr/sbin|/usr/sbin/*|/usr/lib*|/usr/share*|/usr/include*|\
+        /bin/*|/sbin/*|/lib/*|/lib64/*|/boot/*|/proc/*|/sys/*|/dev/*|\
+        /var/lib|/var/log|/var/log/*|/var/run|/var/run/*|/var/tmp|/var/spool|/var/spool/*|/run/*|\
+        /etc/systemd|/etc/systemd/*|/etc/sysctl.d|/etc/sysctl.d/*|/etc/sysctl.conf|\
+        /etc/ssh|/etc/ssh/*|/etc/pam.d|/etc/pam.d/*|/etc/pam.conf|\
+        /etc/cron*|/etc/sudoers*|/etc/security*|/etc/shadow*|/etc/passwd*|/etc/group*|/etc/gshadow*|\
+        /etc/init*|/etc/profile*|/etc/bash*|/etc/ld.so*)
+            return 0
+            ;;
+    esac
+    # 拦截 /root 下除默认旧版迁移目录 /root/geoip 之外的所有敏感子路径（如 /root/.ssh、/root/.bashrc 等）
+    if [[ "$p" == /root/* ]] && [ "$p" != "/root/geoip" ]; then
+        return 0
+    fi
+    return 1
+}
+
 validate_safe_path() {
     local raw="${1:-}"
     [ -n "$raw" ] || return 1
@@ -1159,41 +1396,41 @@ validate_safe_path() {
         *$'\n'*|*$'\r'*|*[[:cntrl:]]*) return 1 ;;
     esac
     [[ "$raw" == /* ]] || return 1
-    local p=""
+    local p="" real_p=""
     p="$(_normalize_check_path "$raw")"
     case "$p" in
         */..|*/../*|*/.|*/./*) return 1 ;;
     esac
     [[ "$p" =~ ^/.+ ]] || return 1
-    case "$p" in
-        /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run|\
-        /usr/local|/usr/local/bin|/usr/local/sbin|/usr/bin|/usr/sbin|/usr/lib|/usr/lib64|\
-        /var/lib|/var/log|/var/run|/var/tmp|\
-        /etc/systemd|/etc/systemd/system|/etc/sysctl.d|/etc/ssh)
-            return 1
-            ;;
-    esac
+    _is_forbidden_system_path "$p" && return 1
+    real_p="$(_canonicalize_check_path "$p")"
+    [[ "$real_p" =~ ^/.+ ]] || return 1
+    _is_forbidden_system_path "$real_p" && return 1
     return 0
 }
 
 validate_npm_out_dir() {
     local raw="${1:-}"
     validate_safe_path "$raw" || return 1
-    local p="" setip_clean="" cache_clean=""
+    local p="" real_p="" setip_clean="" cache_clean=""
     p="$(_normalize_check_path "$raw")"
-    setip_clean="$(_normalize_check_path "${SETIP_DIR:-/opt/geoip}")"
-    cache_clean="$(_normalize_check_path "${CACHE_DIR:-/opt/geoip/cache}")"
-    if [ "$p" = "$setip_clean" ] || [ "$p" = "$cache_clean" ]; then
-        return 1
-    fi
-    case "$p" in
-        /etc/nginx|/etc/nginx/conf.d|/etc/nginx/sites-enabled|/etc/nginx/sites-available|/etc/nginx/modules-enabled|\
-        */nginx/proxy_host|*/nginx/redirection_host|*/nginx/dead_host|*/nginx/stream|*/nginx/custom|\
-        */custom_nginx|*/openresty/conf/conf.d|*/nginx/conf/conf.d|\
-        /www/server/panel/vhost/nginx|/www/server/nginx/conf)
+    real_p="$(_canonicalize_check_path "$p")"
+    setip_clean="$(_canonicalize_check_path "$(_normalize_check_path "${SETIP_DIR:-/opt/geoip}")")"
+    cache_clean="$(_canonicalize_check_path "$(_normalize_check_path "${CACHE_DIR:-/opt/geoip/cache}")")"
+    local check_p=""
+    for check_p in "$p" "$real_p"; do
+        if [ "$check_p" = "$setip_clean" ] || [ "$check_p" = "$cache_clean" ]; then
             return 1
-            ;;
-    esac
+        fi
+        case "$check_p" in
+            /root/*|/usr/*|/etc/nginx|/etc/nginx/conf.d|/etc/nginx/sites-enabled|/etc/nginx/sites-available|/etc/nginx/modules-enabled|\
+            */nginx/proxy_host|*/nginx/proxy_host/*|*/nginx/redirection_host|*/nginx/dead_host|*/nginx/stream|*/nginx/custom|\
+            */custom_nginx|*/openresty/conf/conf.d|*/nginx/conf/conf.d|\
+            /www/server/panel/vhost/nginx|/www/server/nginx/conf)
+                return 1
+                ;;
+        esac
+    done
     return 0
 }
 
@@ -2132,22 +2369,40 @@ _hash_stdin_sha256() {
     fi
 }
 
-_nft_table_exists() {
+# 查询 nftables 表状态：返回 0=存在，1=确认不存在，2=nft 缺失或执行失败（如无权限/内核不支持）
+_nft_query_table_state() {
     local fam="${1:-}"
     local tbl="${2:-}"
     if [ -z "$fam" ] || [ -z "$tbl" ]; then
         return 1
     fi
     if [ "${_SETIP_NFT_SNAPSHOT_SET:-0}" = "1" ]; then
+        if [ "${_SETIP_NFT_SNAPSHOT_ERR:-0}" = "1" ]; then
+            return 2
+        fi
         [ -n "${_SETIP_NFT_TABLES_SNAPSHOT:-}" ] || return 1
-        grep -qxF -- "table ${fam} ${tbl}" <<< "$_SETIP_NFT_TABLES_SNAPSHOT"
-        return $?
+        if grep -qxF -- "table ${fam} ${tbl}" <<< "$_SETIP_NFT_TABLES_SNAPSHOT"; then
+            return 0
+        fi
+        return 1
     fi
-    command -v nft >/dev/null 2>&1 || return 1
-    local tables_out=""
-    tables_out="$(nft list tables 2>/dev/null || true)"
+    command -v nft >/dev/null 2>&1 || return 2
+    local tables_out="" nft_rc=0
+    tables_out="$(nft list tables 2>/dev/null)" || nft_rc=$?
+    if [ "$nft_rc" -ne 0 ]; then
+        return 2
+    fi
     [ -n "$tables_out" ] || return 1
-    grep -qxF -- "table ${fam} ${tbl}" <<< "$tables_out"
+    if grep -qxF -- "table ${fam} ${tbl}" <<< "$tables_out"; then
+        return 0
+    fi
+    return 1
+}
+
+_nft_table_exists() {
+    local rc=0
+    _nft_query_table_state "${1:-}" "${2:-}" || rc=$?
+    [ "$rc" -eq 0 ]
 }
 
 _header_nft_table_exists() {
@@ -2522,13 +2777,55 @@ compute_module_hash() {
     printf '%s\n' "$payload" | _hash_stdin_sha256
 }
 
+compute_cache_fingerprint() {
+    local eff_url="${RUNTIME_BASE_URL:-${BASE_URL:-}}"
+    eff_url="${eff_url%/}"
+    if [ ! -d "$CACHE_DIR" ]; then
+        printf 'empty|%s\n' "$eff_url" | _hash_stdin_sha256
+        return 0
+    fi
+    local ng_was_set=0
+    shopt -q nullglob && ng_was_set=1
+    shopt -s nullglob
+    local -a cfiles=("${CACHE_DIR%/}"/*.txt)
+    if [ "$ng_was_set" -eq 0 ]; then
+        shopt -u nullglob
+    fi
+    if [ "${#cfiles[@]}" -eq 0 ]; then
+        printf 'empty|%s\n' "$eff_url" | _hash_stdin_sha256
+        return 0
+    fi
+    {
+        printf 'url=%s\n' "$eff_url"
+        if command -v sha256sum >/dev/null 2>&1; then
+            LC_ALL=C sha256sum "${cfiles[@]}" 2>/dev/null | sed 's|  .*/|  |' | LC_ALL=C sort
+        else
+            python3 - "${cfiles[@]}" <<'PY'
+import hashlib, os, sys
+rows = []
+for p in sys.argv[1:]:
+    try:
+        with open(p, "rb") as f:
+            h = hashlib.sha256(f.read()).hexdigest()
+        rows.append(f"{h}  {os.path.basename(p)}")
+    except OSError:
+        pass
+for r in sorted(rows):
+    print(r)
+PY
+        fi
+    } | _hash_stdin_sha256
+}
+
 read_applied_state() {
     APPLIED_FW_HASH=""
     APPLIED_PF_HASH=""
     APPLIED_NPM_HASH=""
     APPLIED_SSH_POLICY_HASH=""
+    APPLIED_FW_CACHE_HASH=""
+    APPLIED_NPM_CACHE_HASH=""
     APPLIED_AT=""
-    if [ ! -f "$APPLIED_STATE_FILE" ] || [ ! -r "$APPLIED_STATE_FILE" ]; then
+    if [ ! -f "$APPLIED_STATE_FILE" ] || [ ! -r "$APPLIED_STATE_FILE" ] || [ -L "$APPLIED_STATE_FILE" ]; then
         return 0
     fi
     local line="" key="" val=""
@@ -2552,6 +2849,8 @@ read_applied_state() {
                     APPLIED_PF_HASH) APPLIED_PF_HASH="$val" ;;
                     APPLIED_NPM_HASH) APPLIED_NPM_HASH="$val" ;;
                     APPLIED_SSH_POLICY_HASH) APPLIED_SSH_POLICY_HASH="$val" ;;
+                    APPLIED_FW_CACHE_HASH) APPLIED_FW_CACHE_HASH="$val" ;;
+                    APPLIED_NPM_CACHE_HASH) APPLIED_NPM_CACHE_HASH="$val" ;;
                     APPLIED_AT) APPLIED_AT="$val" ;;
                 esac
                 ;;
@@ -2575,6 +2874,8 @@ write_applied_state_field() {
             APPLIED_PF_HASH|pf) APPLIED_PF_HASH="$val" ;;
             APPLIED_NPM_HASH|npm) APPLIED_NPM_HASH="$val" ;;
             APPLIED_SSH_POLICY_HASH|ssh_policy_hash) APPLIED_SSH_POLICY_HASH="$val" ;;
+            APPLIED_FW_CACHE_HASH|fw_cache) APPLIED_FW_CACHE_HASH="$val" ;;
+            APPLIED_NPM_CACHE_HASH|npm_cache) APPLIED_NPM_CACHE_HASH="$val" ;;
             APPLIED_AT|applied_at)
                 APPLIED_AT="$val"
                 explicit_at=1
@@ -2597,6 +2898,8 @@ write_applied_state_field() {
         printf 'APPLIED_PF_HASH="%s"\n' "$(escape_conf_val "$APPLIED_PF_HASH")"
         printf 'APPLIED_NPM_HASH="%s"\n' "$(escape_conf_val "$APPLIED_NPM_HASH")"
         printf 'APPLIED_SSH_POLICY_HASH="%s"\n' "$(escape_conf_val "$APPLIED_SSH_POLICY_HASH")"
+        printf 'APPLIED_FW_CACHE_HASH="%s"\n' "$(escape_conf_val "$APPLIED_FW_CACHE_HASH")"
+        printf 'APPLIED_NPM_CACHE_HASH="%s"\n' "$(escape_conf_val "$APPLIED_NPM_CACHE_HASH")"
         printf 'APPLIED_AT="%s"\n' "$(escape_conf_val "$APPLIED_AT")"
     } > "$tmp_state"; then
         rm -f -- "$tmp_state"
@@ -2648,6 +2951,11 @@ module_is_dirty() {
             fi
             cur_hash="$(compute_module_hash fw)" || return 0
             if [ -n "$APPLIED_FW_HASH" ] && [ "$cur_hash" = "$APPLIED_FW_HASH" ]; then
+                if [ -n "${APPLIED_FW_CACHE_HASH:-}" ]; then
+                    local cur_fw_cache="${_PRECOMPUTED_CACHE_FP:-}"
+                    [ -n "$cur_fw_cache" ] || cur_fw_cache="$(compute_cache_fingerprint 2>/dev/null || true)"
+                    [ "$cur_fw_cache" = "$APPLIED_FW_CACHE_HASH" ] || return 0
+                fi
                 return 1
             fi
             return 0
@@ -2706,6 +3014,11 @@ module_is_dirty() {
             done
             cur_hash="$(compute_module_hash npm)" || return 0
             if [ -n "$APPLIED_NPM_HASH" ] && [ "$cur_hash" = "$APPLIED_NPM_HASH" ]; then
+                if [ -n "${APPLIED_NPM_CACHE_HASH:-}" ]; then
+                    local cur_npm_cache="${_PRECOMPUTED_CACHE_FP:-}"
+                    [ -n "$cur_npm_cache" ] || cur_npm_cache="$(compute_cache_fingerprint 2>/dev/null || true)"
+                    [ "$cur_npm_cache" = "$APPLIED_NPM_CACHE_HASH" ] || return 0
+                fi
                 return 1
             fi
             return 0
@@ -2724,12 +3037,22 @@ get_dirty_modules() {
     local _SETIP_NFT_TABLES_SNAPSHOT=""
     # shellcheck disable=SC2034
     local _SETIP_NFT_SNAPSHOT_SET=0
+    # shellcheck disable=SC2034
+    local _SETIP_NFT_SNAPSHOT_ERR=0
     if command -v nft >/dev/null 2>&1; then
+        local _gdm_nft_rc=0
         # shellcheck disable=SC2034
-        _SETIP_NFT_TABLES_SNAPSHOT="$(nft list tables 2>/dev/null || true)"
+        _SETIP_NFT_TABLES_SNAPSHOT="$(nft list tables 2>/dev/null)" || _gdm_nft_rc=$?
+        if [ "$_gdm_nft_rc" -ne 0 ]; then
+            # shellcheck disable=SC2034
+            _SETIP_NFT_SNAPSHOT_ERR=1
+        fi
         # shellcheck disable=SC2034
         _SETIP_NFT_SNAPSHOT_SET=1
     fi
+    # shellcheck disable=SC2034
+    local _PRECOMPUTED_CACHE_FP=""
+    _PRECOMPUTED_CACHE_FP="$(compute_cache_fingerprint 2>/dev/null || true)"
 
     local -a dirty=()
     if module_is_dirty fw; then
