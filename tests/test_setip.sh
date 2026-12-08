@@ -2380,7 +2380,7 @@ else
     pass "非 root 环境 ip_forward!=1 时 setip doctor 正常输出诊断 (rc=${doctor_ok_rc})"
 fi
 assert_contains "$doctor_ok_out" "28ms" "setip doctor 展示 TCP 探测延迟 28ms"
-if printf '%s' "$doctor_json_out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); assert "checks" in d and "probes" in d and any(p.get("latency_ms") == "28" for p in d["probes"])'; then
+if printf '%s' "$doctor_json_out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); assert isinstance(d.get("ok"), bool) and "checks" in d and "probes" in d and any(p.get("latency_ms") == 28 for p in d["probes"])'; then
     pass "setip doctor --json 输出合法 JSON 且包含 probes latency_ms=28"
 else
     fail "setip doctor --json 输出异常: ${doctor_json_out}"
@@ -2716,20 +2716,20 @@ for bad_v6_cidr in "8000::/1" "fe00::/7" "::/64"; do
     fi
 done
 
-# 6) CRLF geoip.conf 局部变量污染与非数组 RULES 防护
-python3 - "${MOCK_SETIP_DIR}/geoip.conf" "${TEST_ROOT}/poison_probe" <<'PY'
+# 6) CRLF geoip.conf 正常纯数据解析 + 非白名单语句/标量 RULES 严格拦截
+python3 - "${MOCK_SETIP_DIR}/geoip.conf" <<'PY'
 import sys
 from pathlib import Path
 
 content = (
-    f'tmp_clean="{sys.argv[2]}"\r\n'
-    f'_scf_tmp_clean="{sys.argv[2]}_scf"\r\n'
     'BASE_URL="https://mock.local/iplist/data"\r\n'
     'ENABLE_FW="yes"\r\n'
     'ENABLE_NPM="no"\r\n'
     'ENABLE_PF="no"\r\n'
-    'unset PROXY\r\n'
-    'RULES=""\r\n'
+    'PROXY=""\r\n'
+    'RULES=(\r\n'
+    '    "gx|55822"\r\n'
+    ')\r\n'
 )
 Path(sys.argv[1]).write_bytes(content.encode("utf-8"))
 PY
@@ -2742,8 +2742,26 @@ crlf_res="$(
         printf "PROXY=%s|IS_ARR=%s\n" "${PROXY:-}" "$(declare -p RULES 2>/dev/null || true)"
     ' _ "$SETIP_SH" </dev/null 2>&1
 )"
-assert_contains "$crlf_res" "declare -a RULES" "CRLF geoip.conf 将 RULES 设为标量时自动恢复为数组"
-assert_contains "$(< "${MOCK_SETIP_DIR}/geoip.conf")" 'PROXY=""' "CRLF geoip.conf unset PROXY 后 save_config 正常落盘"
+assert_contains "$crlf_res" "declare -a RULES" "CRLF geoip.conf 纯数据解析后 RULES 保持数组类型"
+assert_contains "$(< "${MOCK_SETIP_DIR}/geoip.conf")" 'PROXY=""' "CRLF geoip.conf 解析后 save_config 正常落盘"
+
+python3 - "${MOCK_SETIP_DIR}/geoip.conf" "${TEST_ROOT}/poison_probe" <<'PY'
+import sys
+from pathlib import Path
+
+content = (
+    f'tmp_clean="{sys.argv[2]}"\r\n'
+    f'_scf_tmp_clean="{sys.argv[2]}_scf"\r\n'
+    'unset PROXY\r\n'
+    'RULES=""\r\n'
+)
+Path(sys.argv[1]).write_bytes(content.encode("utf-8"))
+PY
+if bash -c 'SETIP_LIB_ONLY=1; source "$1"; load_config' _ "$SETIP_SH" </dev/null >/dev/null 2>&1; then
+    fail "含未知变量/unset/标量 RULES 的 CRLF geoip.conf 应被纯数据解析器拒绝"
+else
+    pass "含未知变量/unset/标量 RULES 的 CRLF geoip.conf 被纯数据解析器拒绝"
+fi
 assert_file_not_exists "${TEST_ROOT}/poison_probe" "CRLF geoip.conf 未触发局部变量污染"
 
 # 7) 08/09 前导零分钟数/时间戳 pause 处理与 resume --if-expired
@@ -2982,6 +3000,88 @@ for _jcase in "${_json_err_cases[@]}"; do
         fail "--json 错误路径输出异常: setip ${_jcase} (rc=${_jrc}, stdout='${_jout}')"
     fi
 done
+
+# 14) 安全加固与契约一致性回归：零 source 配置防注入、Cron 5 段值域、敏感子路径拦截、非受管纯 ACL 保护、PID 复用防误杀、mkdir 锁兜底、JSON 类型与 --label --json 消歧
+PWN_MARKER="${TEST_ROOT}/pwn_executed"
+rm -f "$PWN_MARKER"
+cat > "${MOCK_SETIP_DIR}/geoip.conf" <<EOF
+ENABLE_FW="\$(touch ${PWN_MARKER})"
+touch "${PWN_MARKER}"
+foo() { touch "${PWN_MARKER}"; }
+EOF
+chmod 0600 "${MOCK_SETIP_DIR}/geoip.conf"
+if bash -c 'SETIP_LIB_ONLY=1; source "$1"; load_config' _ "$SETIP_SH" >/dev/null 2>&1; then
+    fail "包含命令注入或未知语句的 geoip.conf 应被纯数据解析器拒绝"
+else
+    pass "纯数据解析器拒绝含命令替换与非法语句的 geoip.conf"
+fi
+assert_file_not_exists "$PWN_MARKER" "解析恶意 geoip.conf 零代码执行（未触发 touch）"
+
+ln -sf "/etc/passwd" "${MOCK_SETIP_DIR}/geoip.conf.symlink"
+mv -f "${MOCK_SETIP_DIR}/geoip.conf.symlink" "${MOCK_SETIP_DIR}/geoip.conf"
+if bash -c 'SETIP_LIB_ONLY=1; source "$1"; load_config' _ "$SETIP_SH" >/dev/null 2>&1; then
+    fail "符号链接 geoip.conf 应被拒绝加载"
+else
+    pass "符号链接 geoip.conf 已拒绝加载"
+fi
+rm -f "${MOCK_SETIP_DIR}/geoip.conf"
+write_conf "yes" "yes" "yes" "" '    "gx|55822"' '    "8096|198.51.100.10|8096|tcp|emby"'
+
+if bash -c '
+    SETIP_LIB_ONLY=1; source "$1"
+    validate_cron_schedule "30 4 * * 2" || exit 1
+    validate_cron_schedule "*/15 0-6 1,15 1-12 0-7" || exit 1
+    ! validate_cron_schedule "99 99 99 99 99" || exit 1
+    ! validate_cron_schedule "*/0 * * * *" || exit 1
+    ! validate_cron_schedule "30-10 * * * *" || exit 1
+    ! validate_safe_path "/root/.ssh" || exit 1
+    ! validate_safe_path "/etc/cron.d" || exit 1
+    ! validate_npm_out_dir "/usr/local/share/geoip" || exit 1
+    ! validate_npm_out_dir "/root/.ssh/keys" || exit 1
+' _ "$SETIP_SH"; then
+    pass "Cron 5 段范围校验与敏感路径子树拦截全部符合预期"
+else
+    fail "Cron 5 段范围校验或敏感路径子树拦截异常"
+fi
+
+USER_ACL_CONF="${MOCK_NPM_DATA}/geoip/user_office_acl.conf"
+printf '# Handwritten office ACL\nallow 10.10.0.0/16;\ndeny all;\n' > "$USER_ACL_CONF"
+"$SETIP_SH" apply --npm </dev/null >/dev/null
+assert_file_exists "$USER_ACL_CONF" "无 # GeoIP: 头标的用户手写纯 ACL .conf 未被误删"
+rm -f "$USER_ACL_CONF"
+
+sleep 30 >/dev/null 2>&1 &
+INNOCENT_PID=$!
+printf '%s\n' "$INNOCENT_PID" > "${MOCK_SETIP_DIR}/.pause_resume_fw.pid"
+bash -c 'SETIP_LIB_ONLY=1; source "$1"; _cancel_pause_resume_timers fw' _ "$SETIP_SH"
+if kill -0 "$INNOCENT_PID" 2>/dev/null; then
+    pass "_cancel_pause_resume_timers 校验 cmdline 后拒绝误杀非 setip 进程"
+    kill "$INNOCENT_PID" 2>/dev/null || true
+    wait "$INNOCENT_PID" 2>/dev/null || true
+else
+    fail "_cancel_pause_resume_timers 误杀了非 setip 进程"
+fi
+
+# 验证无 flock 时 mkdir 目录锁兜底与 --label --json / --help --json / list ok=true 契约
+"$SETIP_SH" pf add 19090 198.51.100.10 19090 --label --json </dev/null >/dev/null
+pf_list_j="$("$SETIP_SH" pf list --json </dev/null)"
+fw_list_j="$("$SETIP_SH" fw list --json </dev/null)"
+npm_list_j="$("$SETIP_SH" npm list --json </dev/null)"
+help_j="$("$SETIP_SH" fw --help --json </dev/null)"
+if python3 - "$pf_list_j" "$fw_list_j" "$npm_list_j" "$help_j" <<'PY'; then
+import json, sys
+pf, fw, npm, hp = [json.loads(x) for x in sys.argv[1:5]]
+assert pf["ok"] is True and isinstance(pf["enable_pf"], bool)
+assert any(r["lport"] == "19090" and r["label"] == "--json" and isinstance(r["enabled"], bool) for r in pf["rules"])
+assert fw["ok"] is True and isinstance(fw["enable_fw"], bool)
+assert npm["ok"] is True and isinstance(npm["enable_npm"], bool) and isinstance(npm["cf_realip"], bool)
+assert hp["ok"] is True and "setip" in hp["help"]
+PY
+    pass "JSON 契约统一包含 ok/布尔类型，且 --label --json 与 --help --json 处理正确"
+else
+    fail "JSON 契约或 --label --json / --help --json 校验失败"
+fi
+"$SETIP_SH" pf del 19090 </dev/null >/dev/null
 
 # -------------------- 10.13 可选 CI 真实 nft / nginx 校验 --------------------
 if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] || [ "${SETIP_REAL_NGINX_CHECK:-0}" = "1" ]; then
