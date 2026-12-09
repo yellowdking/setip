@@ -1,5 +1,6 @@
 import base64
 import bisect
+import datetime as dt
 import errno
 import hashlib
 import ipaddress
@@ -161,10 +162,11 @@ META_TSV_FIELDS = (
 
 MAX_IPLIST_FILE_BYTES = 1 * 1024 * 1024
 MAX_IPLIST_LINES = 25_000
-MAX_PROVINCE_IPLIST_LINES = 10_000
-MAX_DATASET_TOTAL_LINES = 120_000
+MAX_PROVINCE_IPLIST_LINES = 20_000
+MAX_DATASET_TOTAL_LINES = 160_000
 MAX_NATIONAL_EXPAND_RATIO = 0.45
 MAX_PROVINCE_EXPAND_RATIO = 0.60
+MAX_MANIFEST_AGE_DAYS = 90
 
 _GEOIP_BOGON_SPANS = tuple(
     sorted((int(n.network_address), int(n.broadcast_address)) for n in GEOIP_BOGON_V4_NETS)
@@ -2643,6 +2645,18 @@ def _local_name_to_manifest_rel(fname: str) -> str:
     return ""
 
 
+def _parse_iso_utc_ts(raw_val) -> float:
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        raise ValueError("missing or non-string timestamp")
+    s = raw_val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(s)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
 def run_validate_dataset_mode():
     src = Path(os.environ.get("SRC_DIR", "").strip())
     if not src.is_dir():
@@ -2656,10 +2670,15 @@ def run_validate_dataset_mode():
     require_disjoint = os.environ.get("REQUIRE_DISJOINT_PROVINCES", "0").strip() == "1"
     prev_cache_str = os.environ.get("PREV_CACHE_DIR", "").strip()
     allow_expansion = os.environ.get("ALLOW_EXPANSION", "0").strip() == "1"
+    allow_stale_manifest = os.environ.get("ALLOW_STALE_MANIFEST", "0").strip() == "1"
 
     manifest_files_meta = None
+    manifest_ts = None
     if manifest_file and Path(manifest_file).is_file():
-        mf_bytes = Path(manifest_file).read_bytes()
+        try:
+            mf_bytes = Path(manifest_file).read_bytes()
+        except OSError as exc:
+            raise SystemExit(f"读取 manifest.json 失败: {exc}")
         if len(mf_bytes) > 512 * 1024:
             raise SystemExit("manifest.json 体积超出安全上限")
         has_sig = bool(manifest_sig_file and Path(manifest_sig_file).is_file())
@@ -2687,8 +2706,36 @@ def run_validate_dataset_mode():
         manifest_files_meta = mf_obj["files"]
         if mf_obj.get("disjoint_provinces") is True:
             require_disjoint = True
+        if "generated_at" in mf_obj or require_sig:
+            try:
+                manifest_ts = _parse_iso_utc_ts(mf_obj.get("generated_at"))
+            except Exception as exc:
+                raise SystemExit(f"manifest.json generated_at 字段无效: {exc}")
+            now_ts = time.time()
+            if manifest_ts > now_ts + 86400:
+                raise SystemExit("manifest.json generated_at 指向未来时间，已拒绝")
+            if not allow_stale_manifest and (now_ts - manifest_ts) > MAX_MANIFEST_AGE_DAYS * 86400:
+                raise SystemExit(
+                    f"manifest.json 已过期超过 {MAX_MANIFEST_AGE_DAYS} 天，疑似重放旧快照"
+                )
     elif require_sig:
         raise SystemExit("严格验签模式要求提供 manifest.json 与 manifest.json.sig")
+
+    if manifest_ts is not None and prev_cache_str:
+        prev_mf = Path(prev_cache_str) / "manifest.json"
+        if prev_mf.is_file():
+            try:
+                prev_obj = json.loads(prev_mf.read_text(encoding="utf-8"))
+                if isinstance(prev_obj, dict) and "generated_at" in prev_obj:
+                    prev_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
+                    if manifest_ts < prev_ts:
+                        raise SystemExit(
+                            "manifest.json generated_at 早于本地已缓存版本，拒绝重放回滚"
+                        )
+            except SystemExit:
+                raise
+            except Exception:
+                pass
 
     loaded_names = set()
     total_lines = 0
@@ -2720,17 +2767,35 @@ def run_validate_dataset_mode():
     for p in target_files:
         if manifest_files_meta is not None:
             rel_key = _local_name_to_manifest_rel(p.name)
-            if rel_key and rel_key in manifest_files_meta:
+            if rel_key:
+                if rel_key not in manifest_files_meta:
+                    raise SystemExit(
+                        f"manifest.json 缺少必需文件条目: {rel_key}"
+                    )
                 meta = manifest_files_meta[rel_key]
-                expected_sha = str(meta.get("sha256", "")).strip().lower()
-                if expected_sha:
-                    raw_b = p.read_bytes()
-                    actual_sha = hashlib.sha256(raw_b).hexdigest()
-                    if actual_sha != expected_sha:
-                        raise SystemExit(
-                            f"名单文件 {p.name} SHA-256 与 manifest.json 不一致（疑似传输损坏或投毒）"
-                        )
-                    if "bytes" in meta and int(meta["bytes"]) != len(raw_b):
+                if not isinstance(meta, dict):
+                    raise SystemExit(
+                        f"manifest.json 条目格式无效 ({rel_key}): 必须为对象"
+                    )
+                expected_sha = meta.get("sha256")
+                if (
+                    not isinstance(expected_sha, str)
+                    or len(expected_sha.strip()) != 64
+                    or not all(c in "0123456789abcdefABCDEF" for c in expected_sha.strip())
+                ):
+                    raise SystemExit(
+                        f"manifest.json 缺少有效的 sha256 哈希 ({rel_key})"
+                    )
+                expected_sha = expected_sha.strip().lower()
+                raw_b = p.read_bytes()
+                actual_sha = hashlib.sha256(raw_b).hexdigest()
+                if actual_sha != expected_sha:
+                    raise SystemExit(
+                        f"名单文件 {p.name} SHA-256 与 manifest.json 不一致（疑似传输损坏或投毒）"
+                    )
+                if "bytes" in meta:
+                    exp_bytes = meta["bytes"]
+                    if isinstance(exp_bytes, bool) or not isinstance(exp_bytes, int) or exp_bytes != len(raw_b):
                         raise SystemExit(
                             f"名单文件 {p.name} 字节数与 manifest.json 不一致"
                         )
