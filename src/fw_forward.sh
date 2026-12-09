@@ -2659,7 +2659,7 @@ sync_ip_lists() {
                     old_target="$(readlink "$CACHE_DIR" 2>/dev/null || true)"
                     if mv -Tf -- "$tmp_link" "$CACHE_DIR"; then
                         if [ -n "$old_target" ] && [[ "$old_target" == .cache_gen.* ]] && [ -d "${cache_parent}/${old_target}" ]; then
-                            rm -rf -- "${cache_parent}/${old_target}" 2>/dev/null || true
+                            rm -rf -- "${cache_parent:?}/${old_target:?}" 2>/dev/null || true
                         fi
                     else
                         stage_ok=0
