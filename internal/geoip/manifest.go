@@ -144,14 +144,14 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 		if err := json.Unmarshal(mfBytes, &parsed); err != nil {
 			return "", fmt.Errorf("manifest.json 解析失败: %w", err)
 		}
-		if parsed.Files == nil {
-			return "", fmt.Errorf("manifest.json 缺少 files 字段")
+		if len(parsed.Files) == 0 {
+			return "", fmt.Errorf("manifest.json 缺少有效的 files 条目")
 		}
 		if parsed.SchemaVersion != 2 {
 			return "", fmt.Errorf("manifest.json schema_version 不支持 (%d，期望 2)", parsed.SchemaVersion)
 		}
-		if parsed.TotalFiles > 0 && parsed.TotalFiles != len(parsed.Files) {
-			return "", fmt.Errorf("manifest.json total_files (%d) 与 files 数量 (%d) 不一致", parsed.TotalFiles, len(parsed.Files))
+		if parsed.TotalFiles <= 0 || parsed.TotalFiles != len(parsed.Files) {
+			return "", fmt.Errorf("manifest.json total_files (%d) 无效或与 files 数量 (%d) 不一致", parsed.TotalFiles, len(parsed.Files))
 		}
 		if parsed.GeneratedAt != "" || opts.RequireSig {
 			ts, err := time.Parse(time.RFC3339, strings.TrimSpace(parsed.GeneratedAt))
@@ -208,8 +208,15 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 					if opts.RequireSig {
 						return "", fmt.Errorf("旧缓存 manifest.json 解析失败: %w", err)
 					}
-				} else if prevMF.GeneratedAt != "" {
-					if prevTS, err := time.Parse(time.RFC3339, strings.TrimSpace(prevMF.GeneratedAt)); err == nil {
+				} else {
+					if opts.RequireSig && prevMF.SchemaVersion != 2 {
+						return "", fmt.Errorf("旧缓存 manifest.json schema_version 不支持 (%d)", prevMF.SchemaVersion)
+					}
+					if strings.TrimSpace(prevMF.GeneratedAt) == "" {
+						if opts.RequireSig {
+							return "", fmt.Errorf("旧缓存 manifest.json 缺少 generated_at，无法建立防回滚基线")
+						}
+					} else if prevTS, err := time.Parse(time.RFC3339, strings.TrimSpace(prevMF.GeneratedAt)); err == nil {
 						if mfTS.Before(prevTS) {
 							return "", fmt.Errorf("manifest.json (%s) 早于本地缓存版本 (%s)，拒绝重放回滚",
 								mf.GeneratedAt, prevMF.GeneratedAt)
@@ -269,14 +276,25 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 				if hex.EncodeToString(sum[:]) != expHex {
 					return "", fmt.Errorf("名单文件 %s SHA-256 与 manifest.json 不一致", fname)
 				}
-				if entry.Bytes > 0 && int64(len(rawB)) != entry.Bytes {
-					return "", fmt.Errorf("名单文件 %s 字节数与 manifest.json 不一致", fname)
+				if entry.Bytes <= 0 || int64(len(rawB)) != entry.Bytes {
+					return "", fmt.Errorf("名单文件 %s 字节数 (%d) 与 manifest.json (%d) 不一致", fname, len(rawB), entry.Bytes)
 				}
 			}
 		}
 		spans, lines, err := LoadCIDRFile(full, true)
 		if err != nil {
 			return "", err
+		}
+		if mf != nil {
+			if relKey := region.ManifestRelPath(fname); relKey != "" {
+				entry := mf.Files[relKey]
+				if entry.CIDRs <= 0 {
+					return "", fmt.Errorf("manifest.json %s cidrs 字段无效 (%d)", relKey, entry.CIDRs)
+				}
+				if entry.IPs == 0 || CountIPs(spans) != entry.IPs {
+					return "", fmt.Errorf("名单文件 %s IP 总数 (%d) 与 manifest.json (%d) 不一致", fname, CountIPs(spans), entry.IPs)
+				}
+			}
 		}
 		totalLines += lines
 		if totalLines > MaxDatasetTotalLines {

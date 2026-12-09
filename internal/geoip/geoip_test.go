@@ -205,3 +205,73 @@ func TestSignedManifestAntiRollbackAntiShrinkAndTamper(t *testing.T) {
 		t.Fatalf("expected overlapping provinces to be rejected")
 	}
 }
+
+func TestManifestValidationRejectsZeroTotalFilesBytesCIDRsAndIPsMismatch(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(pub)
+	ts := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339)
+
+	gx := sampleLines(10, 10)
+	files := map[string]string{
+		"china.txt":  gx,
+		"cn.txt":     gx,
+		"450000.txt": gx,
+	}
+	req := []string{"china.txt", "cn.txt", "450000.txt"}
+
+	writeMutated := func(mutate func(mf *Manifest)) string {
+		dir := makeSignedDataset(t, priv, ts, files, true)
+		mfPath := filepath.Join(dir, "manifest.json")
+		raw, err := os.ReadFile(mfPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mf Manifest
+		if err := json.Unmarshal(raw, &mf); err != nil {
+			t.Fatal(err)
+		}
+		mutate(&mf)
+		newRaw, err := json.MarshalIndent(mf, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(mfPath, newRaw, 0o644)
+		sig := ed25519.Sign(priv, newRaw)
+		_ = os.WriteFile(filepath.Join(dir, "manifest.json.sig"), []byte(hex.EncodeToString(sig)+"\n"), 0o644)
+		return dir
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(mf *Manifest)
+	}{
+		{"total_files zero", func(mf *Manifest) { mf.TotalFiles = 0 }},
+		{"schema_version 1", func(mf *Manifest) { mf.SchemaVersion = 1 }},
+		{"bytes zero", func(mf *Manifest) {
+			e := mf.Files["special/china.txt"]
+			e.Bytes = 0
+			mf.Files["special/china.txt"] = e
+		}},
+		{"cidrs zero", func(mf *Manifest) {
+			e := mf.Files["special/china.txt"]
+			e.CIDRs = 0
+			mf.Files["special/china.txt"] = e
+		}},
+		{"ips mismatch", func(mf *Manifest) {
+			e := mf.Files["special/china.txt"]
+			e.IPs = e.IPs + 1
+			mf.Files["special/china.txt"] = e
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeMutated(tc.mutate)
+			if _, err := ValidateDatasetDir(dir, req, ValidateOptions{RequireSig: true, PubKeyHex: pubHex}); err == nil {
+				t.Fatalf("expected manifest mutation %q to be rejected", tc.name)
+			}
+		})
+	}
+}

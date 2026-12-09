@@ -27,8 +27,10 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Go vet & unit tests (race)
+      - name: Go build, vet & unit tests (race)
         run: |
+          set -euo pipefail
+          go build ./...
           go vet ./...
           go test -race -count=1 -v ./...
 

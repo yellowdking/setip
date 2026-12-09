@@ -311,19 +311,44 @@ func validateCronField(field string, minV, maxV int) error {
 
 // Validate performs full semantic validation on Config, returning exact field diagnostics.
 func (c *Config) Validate() error {
+	if c.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("schema_version 不支持 (%d，期望 %d)", c.SchemaVersion, SchemaVersion)
+	}
 	if c.General.BaseURL == "" {
 		c.General.BaseURL = DefaultIPBaseURL
 	}
 	if err := ValidateHTTPSURL(c.General.BaseURL); err != nil {
 		return fmt.Errorf("general.base_url: %w", err)
 	}
+	if c.General.Proxy != "" {
+		if strings.ContainsAny(c.General.Proxy, "\r\n\x00") {
+			return fmt.Errorf("general.proxy 包含非法换行或空字符: %q", c.General.Proxy)
+		}
+		lowP := strings.ToLower(c.General.Proxy)
+		var rest string
+		switch {
+		case strings.HasPrefix(lowP, "http://"):
+			rest = c.General.Proxy[len("http://"):]
+		case strings.HasPrefix(lowP, "https://"):
+			rest = c.General.Proxy[len("https://"):]
+		case strings.HasPrefix(lowP, "socks5://"):
+			rest = c.General.Proxy[len("socks5://"):]
+		case strings.HasPrefix(lowP, "socks5h://"):
+			rest = c.General.Proxy[len("socks5h://"):]
+		default:
+			return fmt.Errorf("general.proxy 协议无效（仅支持 http/https/socks5/socks5h）: %q", c.General.Proxy)
+		}
+		if strings.TrimSpace(rest) == "" {
+			return fmt.Errorf("general.proxy 缺少主机地址: %q", c.General.Proxy)
+		}
+	}
 	switch c.Firewall.IPv6Mode {
 	case "drop", "ignore", "allow":
 	default:
 		return fmt.Errorf("firewall.ipv6_mode 无效（仅允许 drop/ignore/allow）: %q", c.Firewall.IPv6Mode)
 	}
-	if c.Firewall.SSHRollbackTimeout < 1 || c.Firewall.SSHRollbackTimeout > 600 {
-		return fmt.Errorf("firewall.ssh_rollback_timeout 必须为 1-600 之间的正整数: %d", c.Firewall.SSHRollbackTimeout)
+	if c.Firewall.SSHRollbackTimeout < 15 || c.Firewall.SSHRollbackTimeout > 600 {
+		return fmt.Errorf("firewall.ssh_rollback_timeout 超出范围 (15-600): %d", c.Firewall.SSHRollbackTimeout)
 	}
 	for _, item := range c.Firewall.ExtraAllow {
 		if err := ValidateExtraAllowItem(item); err != nil {
@@ -335,7 +360,23 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("npm.runtime 无效（仅允许 auto/docker/podman/native）: %q", c.NPM.Runtime)
 	}
-	if c.Cron.Enabled {
+	if c.NPM.Enabled && strings.TrimSpace(c.NPM.OutDir) == "" {
+		return fmt.Errorf("npm.out_dir 不能为空")
+	}
+	if c.NPM.OutDir != "" {
+		if !strings.HasPrefix(c.NPM.OutDir, "/") || strings.Contains(c.NPM.OutDir, "..") || strings.ContainsAny(c.NPM.OutDir, " \t\r\n;\"'") {
+			return fmt.Errorf("npm.out_dir 无效（须以 / 开头且不含 .. 或空白）: %q", c.NPM.OutDir)
+		}
+	}
+	if c.NPM.IncludePrefix != "" {
+		if !strings.HasPrefix(c.NPM.IncludePrefix, "/") || strings.Contains(c.NPM.IncludePrefix, "..") || strings.ContainsAny(c.NPM.IncludePrefix, " \t\r\n;\"'") {
+			return fmt.Errorf("npm.include_prefix 无效（须以 / 开头且不含 .. 或空白）: %q", c.NPM.IncludePrefix)
+		}
+	}
+	if c.NPM.Container != "" && strings.ContainsAny(c.NPM.Container, " \t\r\n/;\"'$`") {
+		return fmt.Errorf("npm.container 包含非法字符: %q", c.NPM.Container)
+	}
+	if c.Cron.Enabled || strings.TrimSpace(c.Cron.Schedule) != "" {
 		if err := ValidateCronSchedule(c.Cron.Schedule); err != nil {
 			return fmt.Errorf("cron.schedule: %w", err)
 		}
@@ -359,15 +400,20 @@ func (c *Config) Validate() error {
 		}
 	}
 	for i, r := range c.PFRules {
-		if _, _, err := ValidatePortOrRange(r.ListenPort); err != nil {
+		ls, le, err := ValidatePortOrRange(r.ListenPort)
+		if err != nil {
 			return fmt.Errorf("pf_rules[%d].listen_port: %w", i, err)
 		}
 		if err := ValidatePFHost(r.TargetHost); err != nil {
 			return fmt.Errorf("pf_rules[%d].target_host: %w", i, err)
 		}
-		if strings.ToLower(r.TargetPort) != "same" {
-			if _, _, err := ValidatePortOrRange(r.TargetPort); err != nil {
+		if !strings.EqualFold(r.TargetPort, "same") {
+			ts, te, err := ValidatePortOrRange(r.TargetPort)
+			if err != nil {
 				return fmt.Errorf("pf_rules[%d].target_port: %w", i, err)
+			}
+			if (le-ls) != (te-ts) || (le-ls) > 256 {
+				return fmt.Errorf("pf_rules[%d].target_port 端口段长度与 listen_port 不匹配或超过 256 (%s -> %s)", i, r.ListenPort, r.TargetPort)
 			}
 		}
 		switch r.Proto {
@@ -398,23 +444,6 @@ func (c *Config) Validate() error {
 			if _, err := region.ResolveToken(tok); err != nil {
 				return fmt.Errorf("npm_groups[%d].regions: %w", i, err)
 			}
-		}
-	}
-	if c.NPM.IncludePrefix != "" {
-		if !strings.HasPrefix(c.NPM.IncludePrefix, "/") || strings.Contains(c.NPM.IncludePrefix, "..") || strings.ContainsAny(c.NPM.IncludePrefix, " \t\r\n;\"'") {
-			return fmt.Errorf("npm.include_prefix 无效（须以 / 开头且不含 .. 或空白）: %q", c.NPM.IncludePrefix)
-		}
-	}
-	if c.NPM.Container != "" && strings.ContainsAny(c.NPM.Container, " \t\r\n/;\"'$`") {
-		return fmt.Errorf("npm.container 包含非法字符: %q", c.NPM.Container)
-	}
-	if c.Firewall.SSHRollbackTimeout < 15 || c.Firewall.SSHRollbackTimeout > 600 {
-		return fmt.Errorf("firewall.ssh_rollback_timeout 超出范围 (15-600): %d", c.Firewall.SSHRollbackTimeout)
-	}
-	if c.General.Proxy != "" {
-		lowP := strings.ToLower(c.General.Proxy)
-		if !strings.HasPrefix(lowP, "http://") && !strings.HasPrefix(lowP, "https://") && !strings.HasPrefix(lowP, "socks5://") && !strings.HasPrefix(lowP, "socks5h://") {
-			return fmt.Errorf("general.proxy 协议无效（仅支持 http/https/socks5/socks5h）: %q", c.General.Proxy)
 		}
 	}
 	return nil

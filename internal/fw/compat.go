@@ -69,10 +69,11 @@ func EnableForwardCompat(ctx context.Context, sysctlDir string) error {
 		return fmt.Errorf("写入 sysctl 配置失败: %w", err)
 	}
 	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644); err != nil {
-		if _, serr := exec.LookPath("sysctl"); serr == nil {
-			if out, cerr := exec.CommandContext(ctx, "sysctl", "-w", "net.ipv4.ip_forward=1").CombinedOutput(); cerr != nil {
-				return fmt.Errorf("开启 ip_forward 失败: %w (%s)", cerr, strings.TrimSpace(string(out)))
-			}
+		if _, serr := exec.LookPath("sysctl"); serr != nil {
+			return fmt.Errorf("开启 ip_forward 失败: %w（且未找到 sysctl 命令）", err)
+		}
+		if out, cerr := exec.CommandContext(ctx, "sysctl", "-w", "net.ipv4.ip_forward=1").CombinedOutput(); cerr != nil {
+			return fmt.Errorf("开启 ip_forward 失败: %w (%s)", cerr, strings.TrimSpace(string(out)))
 		}
 	}
 
@@ -82,29 +83,38 @@ func EnableForwardCompat(ctx context.Context, sysctlDir string) error {
 			continue
 		}
 		if exec.CommandContext(ctx, bin, "-nL", "DOCKER-USER").Run() == nil {
-			ensureIPTRule(ctx, bin, "DOCKER-USER", markSpec)
+			if err := ensureIPTRule(ctx, bin, "DOCKER-USER", markSpec); err != nil {
+				return err
+			}
 		} else if out, err := exec.CommandContext(ctx, bin, "-S", "FORWARD").Output(); err == nil {
 			s := string(out)
 			if strings.Contains(s, "-P FORWARD DROP") || strings.Contains(s, "-P FORWARD REJECT") || strings.Contains(s, "ufw-before-forward") {
-				ensureIPTRule(ctx, bin, "FORWARD", markSpec)
+				if err := ensureIPTRule(ctx, bin, "FORWARD", markSpec); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	if _, err := exec.LookPath("firewall-cmd"); err == nil && exec.CommandContext(ctx, "firewall-cmd", "--state").Run() == nil {
 		if out, err := exec.CommandContext(ctx, "nft", "list", "chain", "inet", "firewalld", "filter_FORWARD").Output(); err == nil && strings.Contains(string(out), "policy drop") {
-			_ = exec.CommandContext(ctx, "firewall-cmd", "--direct", "--add-rule",
+			if out, err := exec.CommandContext(ctx, "firewall-cmd", "--direct", "--add-rule",
 				"ipv4", "filter", "FORWARD", "0", "-m", "connmark", "--mark", markSpec,
-				"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run()
-			_ = exec.CommandContext(ctx, "firewall-cmd", "--permanent", "--direct", "--add-rule",
+				"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").CombinedOutput(); err != nil {
+				return fmt.Errorf("firewalld 运行时放行规则添加失败: %w (%s)", err, strings.TrimSpace(string(out)))
+			}
+			if out, err := exec.CommandContext(ctx, "firewall-cmd", "--permanent", "--direct", "--add-rule",
 				"ipv4", "filter", "FORWARD", "0", "-m", "connmark", "--mark", markSpec,
-				"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run()
+				"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").CombinedOutput(); err != nil {
+				return fmt.Errorf("firewalld 永久放行规则添加失败: %w (%s)", err, strings.TrimSpace(string(out)))
+			}
 		}
 	}
 	return nil
 }
 
 // RollbackForwardCompat reverses ONLY the sysctl/iptables/firewalld changes not present in snap.
-func RollbackForwardCompat(ctx context.Context, sysctlDir string, snap CompatSnapshot) {
+func RollbackForwardCompat(ctx context.Context, sysctlDir string, snap CompatSnapshot) error {
+	var errs []string
 	markSpec := PFConnmark + "/" + PFConnmarkMsk
 	for _, bin := range []string{"iptables", "iptables-nft", "iptables-legacy"} {
 		if _, err := exec.LookPath(bin); err != nil {
@@ -112,40 +122,68 @@ func RollbackForwardCompat(ctx context.Context, sysctlDir string, snap CompatSna
 		}
 		for _, chain := range []string{"DOCKER-USER", "FORWARD"} {
 			if !snap.IPTExisted[bin+"|"+chain] {
-				_ = exec.CommandContext(ctx, bin, "-D", chain, "-m", "connmark", "--mark", markSpec,
-					"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run()
+				if exec.CommandContext(ctx, bin, "-C", chain, "-m", "connmark", "--mark", markSpec,
+					"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run() == nil {
+					if out, err := exec.CommandContext(ctx, bin, "-D", chain, "-m", "connmark", "--mark", markSpec,
+						"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").CombinedOutput(); err != nil {
+						errs = append(errs, fmt.Sprintf("%s -D %s: %v (%s)", bin, chain, err, strings.TrimSpace(string(out))))
+					}
+				}
 			}
 		}
 	}
 	if _, err := exec.LookPath("firewall-cmd"); err == nil {
 		if !snap.FirewalldRunExist && exec.CommandContext(ctx, "firewall-cmd", "--state").Run() == nil {
-			_ = exec.CommandContext(ctx, "firewall-cmd", "--direct", "--remove-rule",
+			if exec.CommandContext(ctx, "firewall-cmd", "--direct", "--query-rule",
 				"ipv4", "filter", "FORWARD", "0", "-m", "connmark", "--mark", markSpec,
-				"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run()
+				"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run() == nil {
+				if out, err := exec.CommandContext(ctx, "firewall-cmd", "--direct", "--remove-rule",
+					"ipv4", "filter", "FORWARD", "0", "-m", "connmark", "--mark", markSpec,
+					"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").CombinedOutput(); err != nil {
+					errs = append(errs, fmt.Sprintf("firewalld runtime remove: %v (%s)", err, strings.TrimSpace(string(out))))
+				}
+			}
 		}
 		if !snap.FirewalldPermExist {
-			_ = exec.CommandContext(ctx, "firewall-cmd", "--permanent", "--direct", "--remove-rule",
+			if exec.CommandContext(ctx, "firewall-cmd", "--permanent", "--direct", "--query-rule",
 				"ipv4", "filter", "FORWARD", "0", "-m", "connmark", "--mark", markSpec,
-				"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run()
+				"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run() == nil {
+				if out, err := exec.CommandContext(ctx, "firewall-cmd", "--permanent", "--direct", "--remove-rule",
+					"ipv4", "filter", "FORWARD", "0", "-m", "connmark", "--mark", markSpec,
+					"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").CombinedOutput(); err != nil {
+					errs = append(errs, fmt.Sprintf("firewalld permanent remove: %v (%s)", err, strings.TrimSpace(string(out))))
+				}
+			}
 		}
 	}
 	if !snap.SysctlFileExisted {
-		_ = os.Remove(filepath.Join(sysctlDir, "99-zzz-setip-forward.conf"))
+		if err := os.Remove(filepath.Join(sysctlDir, "99-zzz-setip-forward.conf")); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Sprintf("remove sysctl conf: %v", err))
+		}
 	}
 	if snap.PrevIPForward == "0" {
-		_ = os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("0\n"), 0o644)
+		if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("0\n"), 0o644); err != nil {
+			errs = append(errs, fmt.Sprintf("restore ip_forward=0: %v", err))
+		}
 	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // DisableForwardCompat cleanly removes setip's forward compat rules & sysctl file.
-func DisableForwardCompat(ctx context.Context, sysctlDir string) {
-	RollbackForwardCompat(ctx, sysctlDir, CompatSnapshot{IPTExisted: map[string]bool{}})
+func DisableForwardCompat(ctx context.Context, sysctlDir string) error {
+	return RollbackForwardCompat(ctx, sysctlDir, CompatSnapshot{IPTExisted: map[string]bool{}})
 }
 
-func ensureIPTRule(ctx context.Context, bin, chain, markSpec string) {
+func ensureIPTRule(ctx context.Context, bin, chain, markSpec string) error {
 	if exec.CommandContext(ctx, bin, "-C", chain, "-m", "connmark", "--mark", markSpec,
 		"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run() != nil {
-		_ = exec.CommandContext(ctx, bin, "-I", chain, "1", "-m", "connmark", "--mark", markSpec,
-			"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").Run()
+		if out, err := exec.CommandContext(ctx, bin, "-I", chain, "1", "-m", "connmark", "--mark", markSpec,
+			"-m", "comment", "--comment", "setip-forward", "-j", "ACCEPT").CombinedOutput(); err != nil {
+			return fmt.Errorf("%s -I %s 失败: %w (%s)", bin, chain, err, strings.TrimSpace(string(out)))
+		}
 	}
+	return nil
 }

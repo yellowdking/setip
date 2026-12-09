@@ -150,3 +150,63 @@ func TestTOMLRejectsDuplicateKeysAndInvalidSemantics(t *testing.T) {
 		t.Fatalf("expected out-of-range ssh_rollback_timeout error")
 	}
 }
+
+func TestConfigValidationRejectsSchemaVersionAndFieldHoles(t *testing.T) {
+	cases := []struct {
+		name    string
+		toml    string
+		wantSub string
+	}{
+		{
+			name:    "schema_version zero",
+			toml:    "schema_version = 0\n",
+			wantSub: "schema_version",
+		},
+		{
+			name:    "schema_version future",
+			toml:    "schema_version = 99\n",
+			wantSub: "schema_version",
+		},
+		{
+			name:    "relative npm out_dir",
+			toml:    "schema_version = 3\n[npm]\nout_dir = \"relative/geoip\"\n",
+			wantSub: "npm.out_dir",
+		},
+		{
+			name:    "traversal npm out_dir",
+			toml:    "schema_version = 3\n[npm]\nout_dir = \"/opt/../etc/geoip\"\n",
+			wantSub: "npm.out_dir",
+		},
+		{
+			name:    "empty host proxy",
+			toml:    "schema_version = 3\n[general]\nproxy = \"http://\"\n",
+			wantSub: "general.proxy",
+		},
+		{
+			name:    "pf range to single port mismatch",
+			toml:    "schema_version = 3\n[[pf_rules]]\nlisten_port = \"10000-10005\"\ntarget_host = \"192.168.1.2\"\ntarget_port = \"80\"\nproto = \"tcp\"\n",
+			wantSub: "pf_rules[0].target_port",
+		},
+		{
+			name:    "pf range length mismatch",
+			toml:    "schema_version = 3\n[[pf_rules]]\nlisten_port = \"10000-10005\"\ntarget_host = \"192.168.1.2\"\ntarget_port = \"20000-20010\"\nproto = \"tcp\"\n",
+			wantSub: "pf_rules[0].target_port",
+		},
+		{
+			name:    "invalid cron schedule even when disabled",
+			toml:    "schema_version = 3\n[cron]\nenabled = false\nschedule = \"not-a-cron\"\n",
+			wantSub: "cron.schedule",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseTOML(tc.toml)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantSub, err.Error())
+			}
+		})
+	}
+}

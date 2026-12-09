@@ -302,9 +302,34 @@ func ApplyNFTAtomic(ctx context.Context, family, name, ruleset, persistPath stri
 	// 4. Atomically persist offline file; roll back kernel on failure
 	if persistPath != "" {
 		if err := state.AtomicWriteFile(persistPath, []byte(ruleset), 0o644); err != nil {
-			_ = rollbackKernelTable(ctx, family, name, prevSnap, existedBefore)
+			if rbErr := rollbackKernelTable(ctx, family, name, prevSnap, existedBefore); rbErr != nil {
+				return fmt.Errorf("写入持久化规则文件失败 (%v) 且内核表回滚失败: %w", err, rbErr)
+			}
 			return fmt.Errorf("写入持久化规则文件失败（已回滚内核表）: %w", err)
 		}
+	}
+	return nil
+}
+
+// RollbackNFTTable restores the kernel table and persisted nft file to their pre-apply snapshot.
+func RollbackNFTTable(ctx context.Context, family, name, prevSnap string, existedBefore bool, persistPath string, prevPersist []byte, prevPersistExisted bool) error {
+	var errs []string
+	if err := rollbackKernelTable(ctx, family, name, prevSnap, existedBefore); err != nil {
+		errs = append(errs, fmt.Sprintf("内核表回滚失败: %v", err))
+	}
+	if persistPath != "" {
+		if prevPersistExisted {
+			if err := state.AtomicWriteFile(persistPath, prevPersist, 0o644); err != nil {
+				errs = append(errs, fmt.Sprintf("持久化文件恢复失败: %v", err))
+			}
+		} else {
+			if err := os.Remove(persistPath); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, fmt.Sprintf("持久化文件清理失败: %v", err))
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return nil
 }

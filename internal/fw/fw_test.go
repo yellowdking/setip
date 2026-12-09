@@ -2,10 +2,12 @@ package fw
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yellowdking/setip/internal/config"
 )
@@ -78,5 +80,70 @@ func TestSimulateIP(t *testing.T) {
 	resLocal, err := SimulateIP(cfg, src, "192.168.1.10", "443")
 	if err != nil || resLocal.Verdict != "ALLOW" {
 		t.Fatalf("expected ALLOW for local IP, got %+v err=%v", resLocal, err)
+	}
+}
+
+func TestSSHWatchdogPreservesMarkerOnRollbackFailure(t *testing.T) {
+	origApply := watchdogApplyNFT
+	origClear := watchdogClearNFT
+	t.Cleanup(func() {
+		watchdogApplyNFT = origApply
+		watchdogClearNFT = origClear
+	})
+
+	dir := t.TempDir()
+	unconf := filepath.Join(dir, ".fw_unconfirmed")
+	prevSnap := filepath.Join(dir, ".fw_prev.nft")
+	rulesNFT := filepath.Join(dir, "fw-rules.nft")
+
+	// 1. hadPrevTable=true and ApplyNFTAtomic fails -> error returned AND marker + snap preserved
+	_ = os.WriteFile(unconf, []byte(`{"armed":true}`), 0o600)
+	_ = os.WriteFile(prevSnap, []byte("table inet setip_geoip {}\n"), 0o600)
+	watchdogApplyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		return errors.New("nft failed")
+	}
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, true, 5*time.Millisecond); err == nil {
+		t.Fatalf("expected watchdog to return error when rollback ApplyNFT fails")
+	}
+	if _, err := os.Stat(unconf); err != nil {
+		t.Fatalf("unconfirmed marker must be preserved on rollback failure: %v", err)
+	}
+	if _, err := os.Stat(prevSnap); err != nil {
+		t.Fatalf("prev snapshot must be preserved on rollback failure: %v", err)
+	}
+
+	// 2. hadPrevTable=true and prevSnap missing -> error returned AND marker preserved
+	_ = os.Remove(prevSnap)
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, true, 5*time.Millisecond); err == nil {
+		t.Fatalf("expected watchdog to return error when prevSnap is missing")
+	}
+	if _, err := os.Stat(unconf); err != nil {
+		t.Fatalf("unconfirmed marker must be preserved when prevSnap is missing: %v", err)
+	}
+
+	// 3. hadPrevTable=false and ClearNFTTable fails -> error returned AND marker preserved
+	watchdogClearNFT = func(ctx context.Context, family, name string, offlineFiles ...string) error {
+		return errors.New("nft delete failed")
+	}
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, false, 5*time.Millisecond); err == nil {
+		t.Fatalf("expected watchdog to return error when rollback ClearNFT fails")
+	}
+	if _, err := os.Stat(unconf); err != nil {
+		t.Fatalf("unconfirmed marker must be preserved on clear failure: %v", err)
+	}
+
+	// 4. Rollback succeeds -> returns nil AND cleans up marker & prevSnap
+	_ = os.WriteFile(prevSnap, []byte("table inet setip_geoip {}\n"), 0o600)
+	watchdogApplyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		return nil
+	}
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, true, 5*time.Millisecond); err != nil {
+		t.Fatalf("expected watchdog rollback to succeed, got %v", err)
+	}
+	if _, err := os.Stat(unconf); !os.IsNotExist(err) {
+		t.Fatalf("expected unconfirmed marker to be removed after successful rollback")
+	}
+	if _, err := os.Stat(prevSnap); !os.IsNotExist(err) {
+		t.Fatalf("expected prev snapshot to be removed after successful rollback")
 	}
 }

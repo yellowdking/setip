@@ -374,11 +374,13 @@ func writePreservingMeta(path string, data []byte, fi os.FileInfo) error {
 	return nil
 }
 
+var lookPathForNPMDB = exec.LookPath
+
 // stripIncludesInNPMDB uses python3's built-in sqlite3 module with row-level CAS to clean advanced_config.
 func stripIncludesInNPMDB(ctx context.Context, dbPath string, validDirs, targets map[string]bool) ([]dbRowChange, error) {
-	py, err := exec.LookPath("python3")
+	py, err := lookPathForNPMDB("python3")
 	if err != nil {
-		return nil, nil // python3 unavailable; skip DB gracefully
+		return nil, fmt.Errorf("检测到 NPM 数据库 %s，但系统缺少 python3，无法安全清理数据库中的 include 引用，已中止删除以防配置复活", dbPath)
 	}
 	// First read candidate rows with python3 sqlite3 (read-only), strip in Go with our exact lexer, then CAS-update.
 	readScript := `
@@ -432,7 +434,7 @@ print(json.dumps(out))
 }
 
 func rollbackNPMDBRows(ctx context.Context, dbPath string, changes []dbRowChange) error {
-	py, err := exec.LookPath("python3")
+	py, err := lookPathForNPMDB("python3")
 	if err != nil {
 		return err
 	}

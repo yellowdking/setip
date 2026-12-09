@@ -1,10 +1,12 @@
 package fw
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -127,12 +129,26 @@ func ComputeSSHPolicyHash(cfg *config.Config, sshPorts []int) string {
 	return hex.EncodeToString(sum[:])
 }
 
+var (
+	watchdogApplyNFT = ApplyNFTAtomic
+	watchdogClearNFT = ClearNFTTable
+)
+
 // RunSSHWatchdog sleeps for timeoutSec; if unconfirmedFile still exists, it rolls back the FW table.
+// If rollback fails, unconfirmedFile and prevSnapFile are preserved and an error is returned.
 func RunSSHWatchdog(ctx context.Context, unconfirmedFile, prevSnapFile, rulesNFT string, hadPrevTable bool, timeoutSec int) error {
 	if timeoutSec <= 0 {
 		timeoutSec = 60
 	}
-	t := time.NewTimer(time.Duration(timeoutSec) * time.Second)
+	return RunSSHWatchdogDuration(ctx, unconfirmedFile, prevSnapFile, rulesNFT, hadPrevTable, time.Duration(timeoutSec)*time.Second)
+}
+
+// RunSSHWatchdogDuration is the duration-typed core of RunSSHWatchdog.
+func RunSSHWatchdogDuration(ctx context.Context, unconfirmedFile, prevSnapFile, rulesNFT string, hadPrevTable bool, timeout time.Duration) error {
+	if timeout < 0 {
+		timeout = 60 * time.Second
+	}
+	t := time.NewTimer(timeout)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
@@ -144,13 +160,24 @@ func RunSSHWatchdog(ctx context.Context, unconfirmedFile, prevSnapFile, rulesNFT
 		return nil
 	}
 	if hadPrevTable {
-		if snap, err := os.ReadFile(prevSnapFile); err == nil && len(snap) > 0 {
-			_ = ApplyNFTAtomic(context.Background(), "inet", FWTable, string(snap), rulesNFT)
+		snap, err := os.ReadFile(prevSnapFile)
+		if err != nil {
+			return fmt.Errorf("SSH 回滚失败（保留未确认标记）: 读取旧防火墙快照失败: %w", err)
+		}
+		if len(bytes.TrimSpace(snap)) == 0 {
+			return fmt.Errorf("SSH 回滚失败（保留未确认标记）: 旧防火墙快照为空: %s", prevSnapFile)
+		}
+		if err := watchdogApplyNFT(context.Background(), "inet", FWTable, string(snap), rulesNFT); err != nil {
+			return fmt.Errorf("SSH 回滚恢复旧防火墙规则失败（保留未确认标记）: %w", err)
 		}
 	} else {
-		_ = ClearNFTTable(context.Background(), "inet", FWTable, rulesNFT)
+		if err := watchdogClearNFT(context.Background(), "inet", FWTable, rulesNFT); err != nil {
+			return fmt.Errorf("SSH 回滚清空防火墙失败（保留未确认标记）: %w", err)
+		}
 	}
-	_ = os.Remove(unconfirmedFile)
+	if err := os.Remove(unconfirmedFile); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("SSH 回滚已完成但清理未确认标记失败: %w", err)
+	}
 	_ = os.Remove(prevSnapFile)
 	return nil
 }

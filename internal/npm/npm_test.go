@@ -3,6 +3,7 @@ package npm
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -66,5 +67,22 @@ func TestRemoveCustomGroupConfsNeverDeletesPresets(t *testing.T) {
 		if _, err := RemoveCustomGroupConfs(context.Background(), cfg, []string{preset}); err == nil {
 			t.Fatalf("expected preset %q deletion to be refused", preset)
 		}
+	}
+}
+
+func TestStripIncludesInNPMDBFailsClosedWithoutPython3(t *testing.T) {
+	origLookPath := lookPathForNPMDB
+	t.Cleanup(func() { lookPathForNPMDB = origLookPath })
+
+	lookPathForNPMDB = func(file string) (string, error) {
+		return "", exec.ErrNotFound
+	}
+	dbPath := filepath.Join(t.TempDir(), "database.sqlite")
+	if err := os.WriteFile(dbPath, []byte("sqlite-placeholder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := stripIncludesInNPMDB(context.Background(), dbPath, map[string]bool{"/data/geoip": true}, map[string]bool{"gx_gd.conf": true})
+	if err == nil || !strings.Contains(err.Error(), "python3") {
+		t.Fatalf("expected fail-closed error mentioning python3 when database.sqlite exists, got: %v", err)
 	}
 }

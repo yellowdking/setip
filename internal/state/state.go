@@ -39,6 +39,7 @@ type Paths struct {
 	PauseFWFile    string
 	PausePFFile    string
 	UnconfirmedFW  string
+	PrevSnapFW     string
 	LastGoodFW     string
 	LogFile        string
 	BinPath        string
@@ -63,6 +64,7 @@ func DefaultPaths() Paths {
 		PauseFWFile:    filepath.Join(base, ".pause_fw"),
 		PausePFFile:    filepath.Join(base, ".pause_pf"),
 		UnconfirmedFW:  filepath.Join(base, ".fw_unconfirmed"),
+		PrevSnapFW:     filepath.Join(base, ".fw_prev.nft"),
 		LastGoodFW:     filepath.Join(base, ".fw_last_good.json"),
 		LogFile:        filepath.Join(base, "update.log"),
 		BinPath:        envOr("SETIP_BIN_PATH", "/usr/local/bin/setip"),
@@ -237,12 +239,30 @@ func IsPaused(path string) bool {
 	return false
 }
 
+// ReadPause reads a pause marker without deleting it.
+func ReadPause(path string) (PauseState, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return PauseState{}, false
+	}
+	var ps PauseState
+	if err := json.Unmarshal(raw, &ps); err != nil {
+		return PauseState{}, false
+	}
+	return ps, true
+}
+
 // WritePause writes a pause marker (-1 for indefinite or minutes > 0).
 func WritePause(path string, minutes int) error {
 	until := int64(-1)
 	if minutes > 0 {
 		until = time.Now().Add(time.Duration(minutes) * time.Minute).Unix()
 	}
+	return WritePauseUntil(path, until)
+}
+
+// WritePauseUntil writes a pause marker with an explicit unix timestamp (-1 for indefinite).
+func WritePauseUntil(path string, until int64) error {
 	b, _ := json.Marshal(PauseState{Until: until})
 	return AtomicWriteFile(path, append(b, '\n'), 0o600)
 }
