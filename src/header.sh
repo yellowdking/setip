@@ -554,6 +554,50 @@ escape_conf_val() {
     printf '%s' "$out"
 }
 
+# 原子写文件：内容走 stdin，先写同目录临时文件再 rename，避免写到一半留下截断文件
+_write_file_atomic() {
+    local _wfa_target="${1:-}"
+    local _wfa_mode="${2:-0644}"
+    [ -n "$_wfa_target" ] || return 1
+    local _wfa_dir=""
+    _wfa_dir="$(dirname "$_wfa_target")"
+    mkdir -p "$_wfa_dir" || return 1
+    local _wfa_tmp=""
+    _wfa_tmp="$(mktemp "${_wfa_target}.tmp.XXXXXX")" || return 1
+    if ! cat > "$_wfa_tmp"; then
+        rm -f -- "$_wfa_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! chmod "$_wfa_mode" "$_wfa_tmp"; then
+        rm -f -- "$_wfa_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! mv -f -- "$_wfa_tmp" "$_wfa_target"; then
+        rm -f -- "$_wfa_tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+# 判断路径是否属于「禁止作为删除/覆盖目标」的系统位置，返回原因文本（0=禁止，1=允许）
+# 用于 uninstall 的 rm -rf 与 self-update 的覆盖写入；validate_safe_path 的黑名单不含 /etc 全树，
+# 单靠它时 SETIP_DIR=/etc/nginx 这类环境变量误设会直接删掉系统配置目录
+_destructive_target_reason() {
+    local _dtr_p="${1:-}"
+    [ -n "$_dtr_p" ] || return 1
+    case "$_dtr_p" in
+        /root/geoip) return 1 ;;
+        /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run)
+            printf '受保护的系统根目录'; return 0 ;;
+        /etc/*) printf '/etc 下的系统配置'; return 0 ;;
+        /boot/*|/proc/*|/sys/*|/dev/*|/run/*) printf '内核或运行时目录'; return 0 ;;
+        /usr/lib*|/usr/share*|/usr/include*|/usr/local/lib*) printf '系统库或共享目录'; return 0 ;;
+        /var/lib/*|/var/log/*|/var/spool/*|/var/run/*) printf '系统数据目录'; return 0 ;;
+        /root/*) printf '/root 下的敏感路径'; return 0 ;;
+    esac
+    return 1
+}
+
 _reset_config_defaults() {
     PROXY=""
     BASE_URL="$DEFAULT_IP_BASE_URL"

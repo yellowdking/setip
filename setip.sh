@@ -554,6 +554,50 @@ escape_conf_val() {
     printf '%s' "$out"
 }
 
+# 原子写文件：内容走 stdin，先写同目录临时文件再 rename，避免写到一半留下截断文件
+_write_file_atomic() {
+    local _wfa_target="${1:-}"
+    local _wfa_mode="${2:-0644}"
+    [ -n "$_wfa_target" ] || return 1
+    local _wfa_dir=""
+    _wfa_dir="$(dirname "$_wfa_target")"
+    mkdir -p "$_wfa_dir" || return 1
+    local _wfa_tmp=""
+    _wfa_tmp="$(mktemp "${_wfa_target}.tmp.XXXXXX")" || return 1
+    if ! cat > "$_wfa_tmp"; then
+        rm -f -- "$_wfa_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! chmod "$_wfa_mode" "$_wfa_tmp"; then
+        rm -f -- "$_wfa_tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! mv -f -- "$_wfa_tmp" "$_wfa_target"; then
+        rm -f -- "$_wfa_tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+# 判断路径是否属于「禁止作为删除/覆盖目标」的系统位置，返回原因文本（0=禁止，1=允许）
+# 用于 uninstall 的 rm -rf 与 self-update 的覆盖写入；validate_safe_path 的黑名单不含 /etc 全树，
+# 单靠它时 SETIP_DIR=/etc/nginx 这类环境变量误设会直接删掉系统配置目录
+_destructive_target_reason() {
+    local _dtr_p="${1:-}"
+    [ -n "$_dtr_p" ] || return 1
+    case "$_dtr_p" in
+        /root/geoip) return 1 ;;
+        /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run)
+            printf '受保护的系统根目录'; return 0 ;;
+        /etc/*) printf '/etc 下的系统配置'; return 0 ;;
+        /boot/*|/proc/*|/sys/*|/dev/*|/run/*) printf '内核或运行时目录'; return 0 ;;
+        /usr/lib*|/usr/share*|/usr/include*|/usr/local/lib*) printf '系统库或共享目录'; return 0 ;;
+        /var/lib/*|/var/log/*|/var/spool/*|/var/run/*) printf '系统数据目录'; return 0 ;;
+        /root/*) printf '/root 下的敏感路径'; return 0 ;;
+    esac
+    return 1
+}
+
 _reset_config_defaults() {
     PROXY=""
     BASE_URL="$DEFAULT_IP_BASE_URL"
@@ -4072,7 +4116,7 @@ sync_systemd() {
     local esc_nft="${nft_bin//%/%%}"
     local mark_spec="${PF_CONNMARK:-0x5e710000}/${PF_CONNMARK_MASK:-0xffff0000}"
 
-    cat > "$unit_path" <<EOF || return 1
+    _write_file_atomic "$unit_path" 0644 <<EOF || return 1
 [Unit]
 Description=Load setip GeoIP & Port Forwarding nftables rules (offline)
 Wants=network-pre.target
@@ -4089,7 +4133,6 @@ ExecStart=/bin/sh -c 'rc=0; now_ts=\$\$(date +%%s 2>/dev/null || printf "0"); fo
 [Install]
 WantedBy=multi-user.target
 EOF
-    chmod 0644 "$unit_path" || true
 
     local has_docker_unit=0
     if [ -f "${SETIP_SYSTEMD_DIR}/docker.service" ] || [ -L "${SETIP_SYSTEMD_DIR}/docker.service" ]; then
@@ -4102,19 +4145,26 @@ EOF
 
     if [ -f "$PF_NFT" ] && [ "$has_docker_unit" -eq 1 ]; then
         mkdir -p "$docker_dropin_dir" || return 1
-        cat > "$docker_dropin" <<EOF || return 1
+        _write_file_atomic "$docker_dropin" 0644 <<EOF || return 1
 [Service]
 ExecStartPost=-/bin/sh -c 'if [ -f "${esc_pf}" ]; then if [ -f "${esc_pause_pf}" ]; then now_ts=\$\$(date +%%s 2>/dev/null || printf "0"); u=\$\$(sed -n "s/^until=//p" "${esc_pause_pf}" 2>/dev/null | head -n 1 | tr -d " \t\r\n"); case "\$\$u" in -1) exit 0 ;; ""|*[!0-9]*) ;; *) case "\$\$now_ts" in ""|0|*[!0-9]*) exit 0 ;; *) [ "\$\$now_ts" -ge "\$\$u" ] || exit 0 ;; esac ;; esac; fi; for ipt in iptables iptables-nft iptables-legacy; do command -v "\$\$ipt" >/dev/null 2>&1 || continue; iw=""; "\$\$ipt" -w 5 -S FORWARD >/dev/null 2>&1 && iw="-w 5"; if "\$\$ipt" \$\$iw -nL DOCKER-USER >/dev/null 2>&1; then "\$\$ipt" \$\$iw -C DOCKER-USER -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || "\$\$ipt" \$\$iw -I DOCKER-USER 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT || true; fi; done; fi'
 EOF
-        chmod 0644 "$docker_dropin" || true
     elif [ -f "$docker_dropin" ]; then
         rm -f -- "$docker_dropin" || return 1
         rmdir "$docker_dropin_dir" 2>/dev/null || true
     fi
 
     if command -v systemctl >/dev/null 2>&1; then
-        _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
-        _run_no_lock_fd systemctl --no-ask-password enable "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
+        _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 \
+            || log_warn "systemctl daemon-reload 失败，开机持久化可能不生效"
+        if [ -d /run/systemd/system ]; then
+            if ! _run_no_lock_fd systemctl --no-ask-password enable "$SYSTEMD_UNIT" >/dev/null 2>&1; then
+                log_err "systemctl enable ${SYSTEMD_UNIT} 失败：重启后不会自动加载规则（请手动执行 systemctl enable ${SYSTEMD_UNIT} 检查）"
+                return 1
+            fi
+        else
+            log_warn "未检测到运行中的 systemd（可能为容器环境），已跳过 enable；重启持久化需在宿主机确认"
+        fi
     fi
 }
 
@@ -5525,7 +5575,7 @@ _probe_base_url_mirror() {
                 rm -f -- "${probe_dir}/manifest.json" 2>/dev/null || true
             fi
         fi
-        if [ "$probe_ok" -eq 1 ] && _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
+        if [ "$probe_ok" -eq 1 ] && _VALIDATE_PREV_CACHE_DIR="${CACHE_DIR:-}" _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
             rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" \
                 "${probe_dir}/manifest.json" "${probe_dir}/manifest.json.sig" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
@@ -19063,7 +19113,17 @@ self_update() {
         return 0
     fi
 
-    local bin_dir="" tmp_target=""
+    local unsafe_reason="" bin_dir="" tmp_target=""
+    if ! validate_safe_path "$SETIP_BIN_PATH"; then
+        _cleanup_work_from_index "$clean_mark"
+        log_err "安全校验失败：安装目标路径不合法: ${SETIP_BIN_PATH}"
+        return 1
+    fi
+    if unsafe_reason="$(_destructive_target_reason "$SETIP_BIN_PATH")"; then
+        _cleanup_work_from_index "$clean_mark"
+        log_err "安全校验失败：拒绝覆盖 ${SETIP_BIN_PATH}（${unsafe_reason}）"
+        return 1
+    fi
     bin_dir="$(dirname "$SETIP_BIN_PATH")"
     if ! mkdir -p "$bin_dir"; then
         _cleanup_work_from_index "$clean_mark"
@@ -19235,24 +19295,32 @@ uninstall_setip() {
     fi
     cd / 2>/dev/null || true
 
-    # 6) 移除配置目录与可执行文件
+    # 6) 移除配置目录与可执行文件（黑名单 + 受保护路径双重校验，防止 SETIP_DIR/SETIP_BIN_PATH 被误设）
     if [ -d "$orig_setip_dir" ]; then
-        if validate_safe_path "$orig_setip_dir"; then
-            rm -rf -- "$orig_setip_dir" || uninst_err=1
-            log_ok "已删除配置目录: ${orig_setip_dir}"
-        else
+        local unsafe_dir_reason=""
+        if ! validate_safe_path "$orig_setip_dir"; then
             log_err "拒绝删除不安全路径: ${orig_setip_dir}"
             uninst_err=1
+        elif unsafe_dir_reason="$(_destructive_target_reason "$orig_setip_dir")"; then
+            log_err "拒绝删除受保护路径: ${orig_setip_dir}（${unsafe_dir_reason}）"
+            uninst_err=1
+        else
+            rm -rf -- "$orig_setip_dir" || uninst_err=1
+            log_ok "已删除配置目录: ${orig_setip_dir}"
         fi
     fi
 
     if [ -f "$orig_bin_path" ]; then
-        if validate_safe_path "$orig_bin_path"; then
-            rm -f -- "$orig_bin_path" || uninst_err=1
-            log_ok "已删除命令文件: ${orig_bin_path}"
-        else
+        local unsafe_bin_reason=""
+        if ! validate_safe_path "$orig_bin_path"; then
             log_err "拒绝删除不安全路径: ${orig_bin_path}"
             uninst_err=1
+        elif unsafe_bin_reason="$(_destructive_target_reason "$orig_bin_path")"; then
+            log_err "拒绝删除受保护路径: ${orig_bin_path}（${unsafe_bin_reason}）"
+            uninst_err=1
+        else
+            rm -f -- "$orig_bin_path" || uninst_err=1
+            log_ok "已删除命令文件: ${orig_bin_path}"
         fi
     fi
 

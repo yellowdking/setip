@@ -112,10 +112,13 @@ _run_curl_no_lock() {
     [ -f "${FIX}/${base}" ] || return 1
     cp "${FIX}/${base}" "$out"
 }
-# stub: 严格模式语义——目录里没有 manifest 则判失败
+# stub: 严格模式语义——目录里没有 manifest 则判失败；同时记录探活是否传入基线缓存目录
+# 注意：_probe_base_url_mirror 在命令替换（子 shell）中执行，变量无法回传，故用文件记录
+SEEN_PREV_FILE="${WORK}/seen_prev.txt"
 _validate_ip_dataset_dir() {
     local d="$1"
     shift
+    printf '%s' "${_VALIDATE_PREV_CACHE_DIR:-}" > "$SEEN_PREV_FILE"
     [ -f "${d}/manifest.json" ] || return 1
     [ -f "${d}/manifest.json.sig" ] || return 1
     return 0
@@ -123,6 +126,8 @@ _validate_ip_dataset_dir() {
 
 PROBE_DIR="${WORK}/probe"
 mkdir -p "$PROBE_DIR"
+CACHE_DIR="${WORK}/cache"
+mkdir -p "$CACHE_DIR"
 SETIP_ALLOW_UNSIGNED_DATA=0
 SETIP_REQUIRE_DATA_SIG=1
 SETIP_GH_MIRROR=""
@@ -130,6 +135,7 @@ SETIP_BASE_URL_MIRRORS="https://mirror.invalid/data"
 RUNTIME_BASE_URL=""
 _probe_out="$(_probe_base_url_mirror "https://broken.invalid/x" "$PROBE_DIR" 2>/dev/null)"
 assert_eq "主源不可用时切换到带 manifest 的镜像" "$_probe_out" "https://mirror.invalid/data"
+assert_eq "探活校验传入基线缓存目录（防回滚/防暴增生效）" "$(cat "$SEEN_PREV_FILE" 2>/dev/null)" "$CACHE_DIR"
 
 # ==================== 5. 备注名校验 ====================
 for bad in 'x$(id)' 'a`id`' 'a|b' 'a;b' 'a"b' "a'b" 'a{b}' 'a&b'; do
@@ -152,6 +158,44 @@ if grep -q 'SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-25000}" \\' "$SETI
     pass "generate 路径传入 SETIP_MAX_IPLIST_LINES"
 else
     fail "generate 路径缺少 SETIP_MAX_IPLIST_LINES（validate/generate 上限将不一致）"
+fi
+
+# ==================== 7. 破坏性目标保护（uninstall / self-update 共用） ====================
+for forb in /etc /etc/nginx /etc/nginx/nginx.conf /root/.ssh/id_rsa /usr/lib/systemd/system/x.service /var/lib/docker /boot/grub/grub.cfg /proc/sys/net/ipv4/ip_forward; do
+    if _destructive_target_reason "$forb" >/dev/null; then
+        pass "拒绝破坏性目标: ${forb}"
+    else
+        fail "应拒绝破坏性目标: ${forb}"
+    fi
+done
+for ok in /usr/local/bin/setip /opt/geoip /opt/geoip/cache /root/geoip /srv/setip; do
+    if _destructive_target_reason "$ok" >/dev/null; then
+        fail "不应拒绝正常目标: ${ok}"
+    else
+        pass "允许正常目标: ${ok}"
+    fi
+done
+
+# ==================== 8. 原子写：内容、权限、无残留临时文件 ====================
+ATOMIC_TARGET="${WORK}/unit/setip-geoip.service"
+mkdir -p "$(dirname "$ATOMIC_TARGET")"
+printf '[Unit]\nDescription=test\n' | _write_file_atomic "$ATOMIC_TARGET" 0644
+if [ "$(cat "$ATOMIC_TARGET")" = "[Unit]
+Description=test" ]; then
+    pass "原子写内容正确"
+else
+    fail "原子写内容不正确"
+fi
+_perm="$(stat -c '%a' "$ATOMIC_TARGET" 2>/dev/null || stat -f '%Lp' "$ATOMIC_TARGET" 2>/dev/null)"
+assert_eq "原子写权限为 0644" "$_perm" "644"
+_leftover="$(find "$(dirname "$ATOMIC_TARGET")" -name '*.tmp.*' 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "原子写不残留临时文件" "$_leftover" "0"
+
+# ==================== 9. 构建契约：systemd 单元必须原子写 ====================
+if grep -q 'cat > "$unit_path"' "$SETIP_SH"; then
+    fail "systemd 单元仍使用 cat > 就地截断写入"
+else
+    pass "systemd 单元改为原子写"
 fi
 
 echo

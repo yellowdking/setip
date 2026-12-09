@@ -3311,7 +3311,17 @@ self_update() {
         return 0
     fi
 
-    local bin_dir="" tmp_target=""
+    local unsafe_reason="" bin_dir="" tmp_target=""
+    if ! validate_safe_path "$SETIP_BIN_PATH"; then
+        _cleanup_work_from_index "$clean_mark"
+        log_err "安全校验失败：安装目标路径不合法: ${SETIP_BIN_PATH}"
+        return 1
+    fi
+    if unsafe_reason="$(_destructive_target_reason "$SETIP_BIN_PATH")"; then
+        _cleanup_work_from_index "$clean_mark"
+        log_err "安全校验失败：拒绝覆盖 ${SETIP_BIN_PATH}（${unsafe_reason}）"
+        return 1
+    fi
     bin_dir="$(dirname "$SETIP_BIN_PATH")"
     if ! mkdir -p "$bin_dir"; then
         _cleanup_work_from_index "$clean_mark"
@@ -3483,24 +3493,32 @@ uninstall_setip() {
     fi
     cd / 2>/dev/null || true
 
-    # 6) 移除配置目录与可执行文件
+    # 6) 移除配置目录与可执行文件（黑名单 + 受保护路径双重校验，防止 SETIP_DIR/SETIP_BIN_PATH 被误设）
     if [ -d "$orig_setip_dir" ]; then
-        if validate_safe_path "$orig_setip_dir"; then
-            rm -rf -- "$orig_setip_dir" || uninst_err=1
-            log_ok "已删除配置目录: ${orig_setip_dir}"
-        else
+        local unsafe_dir_reason=""
+        if ! validate_safe_path "$orig_setip_dir"; then
             log_err "拒绝删除不安全路径: ${orig_setip_dir}"
             uninst_err=1
+        elif unsafe_dir_reason="$(_destructive_target_reason "$orig_setip_dir")"; then
+            log_err "拒绝删除受保护路径: ${orig_setip_dir}（${unsafe_dir_reason}）"
+            uninst_err=1
+        else
+            rm -rf -- "$orig_setip_dir" || uninst_err=1
+            log_ok "已删除配置目录: ${orig_setip_dir}"
         fi
     fi
 
     if [ -f "$orig_bin_path" ]; then
-        if validate_safe_path "$orig_bin_path"; then
-            rm -f -- "$orig_bin_path" || uninst_err=1
-            log_ok "已删除命令文件: ${orig_bin_path}"
-        else
+        local unsafe_bin_reason=""
+        if ! validate_safe_path "$orig_bin_path"; then
             log_err "拒绝删除不安全路径: ${orig_bin_path}"
             uninst_err=1
+        elif unsafe_bin_reason="$(_destructive_target_reason "$orig_bin_path")"; then
+            log_err "拒绝删除受保护路径: ${orig_bin_path}（${unsafe_bin_reason}）"
+            uninst_err=1
+        else
+            rm -f -- "$orig_bin_path" || uninst_err=1
+            log_ok "已删除命令文件: ${orig_bin_path}"
         fi
     fi
 

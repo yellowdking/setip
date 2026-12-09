@@ -958,7 +958,7 @@ sync_systemd() {
     local esc_nft="${nft_bin//%/%%}"
     local mark_spec="${PF_CONNMARK:-0x5e710000}/${PF_CONNMARK_MASK:-0xffff0000}"
 
-    cat > "$unit_path" <<EOF || return 1
+    _write_file_atomic "$unit_path" 0644 <<EOF || return 1
 [Unit]
 Description=Load setip GeoIP & Port Forwarding nftables rules (offline)
 Wants=network-pre.target
@@ -975,7 +975,6 @@ ExecStart=/bin/sh -c 'rc=0; now_ts=\$\$(date +%%s 2>/dev/null || printf "0"); fo
 [Install]
 WantedBy=multi-user.target
 EOF
-    chmod 0644 "$unit_path" || true
 
     local has_docker_unit=0
     if [ -f "${SETIP_SYSTEMD_DIR}/docker.service" ] || [ -L "${SETIP_SYSTEMD_DIR}/docker.service" ]; then
@@ -988,19 +987,26 @@ EOF
 
     if [ -f "$PF_NFT" ] && [ "$has_docker_unit" -eq 1 ]; then
         mkdir -p "$docker_dropin_dir" || return 1
-        cat > "$docker_dropin" <<EOF || return 1
+        _write_file_atomic "$docker_dropin" 0644 <<EOF || return 1
 [Service]
 ExecStartPost=-/bin/sh -c 'if [ -f "${esc_pf}" ]; then if [ -f "${esc_pause_pf}" ]; then now_ts=\$\$(date +%%s 2>/dev/null || printf "0"); u=\$\$(sed -n "s/^until=//p" "${esc_pause_pf}" 2>/dev/null | head -n 1 | tr -d " \t\r\n"); case "\$\$u" in -1) exit 0 ;; ""|*[!0-9]*) ;; *) case "\$\$now_ts" in ""|0|*[!0-9]*) exit 0 ;; *) [ "\$\$now_ts" -ge "\$\$u" ] || exit 0 ;; esac ;; esac; fi; for ipt in iptables iptables-nft iptables-legacy; do command -v "\$\$ipt" >/dev/null 2>&1 || continue; iw=""; "\$\$ipt" -w 5 -S FORWARD >/dev/null 2>&1 && iw="-w 5"; if "\$\$ipt" \$\$iw -nL DOCKER-USER >/dev/null 2>&1; then "\$\$ipt" \$\$iw -C DOCKER-USER -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT 2>/dev/null || "\$\$ipt" \$\$iw -I DOCKER-USER 1 -m connmark --mark "${mark_spec}" -m comment --comment "setip-forward" -j ACCEPT || true; fi; done; fi'
 EOF
-        chmod 0644 "$docker_dropin" || true
     elif [ -f "$docker_dropin" ]; then
         rm -f -- "$docker_dropin" || return 1
         rmdir "$docker_dropin_dir" 2>/dev/null || true
     fi
 
     if command -v systemctl >/dev/null 2>&1; then
-        _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
-        _run_no_lock_fd systemctl --no-ask-password enable "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
+        _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 \
+            || log_warn "systemctl daemon-reload 失败，开机持久化可能不生效"
+        if [ -d /run/systemd/system ]; then
+            if ! _run_no_lock_fd systemctl --no-ask-password enable "$SYSTEMD_UNIT" >/dev/null 2>&1; then
+                log_err "systemctl enable ${SYSTEMD_UNIT} 失败：重启后不会自动加载规则（请手动执行 systemctl enable ${SYSTEMD_UNIT} 检查）"
+                return 1
+            fi
+        else
+            log_warn "未检测到运行中的 systemd（可能为容器环境），已跳过 enable；重启持久化需在宿主机确认"
+        fi
     fi
 }
 
@@ -2411,7 +2417,7 @@ _probe_base_url_mirror() {
                 rm -f -- "${probe_dir}/manifest.json" 2>/dev/null || true
             fi
         fi
-        if [ "$probe_ok" -eq 1 ] && _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
+        if [ "$probe_ok" -eq 1 ] && _VALIDATE_PREV_CACHE_DIR="${CACHE_DIR:-}" _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
             rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" \
                 "${probe_dir}/manifest.json" "${probe_dir}/manifest.json.sig" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
