@@ -132,7 +132,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VER="$(sed -nE 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' internal/cli/cli.go | head -n1)"
+          VER="$(sed -nE 's/^[[:space:]]*(const[[:space:]]+)?Version[[:space:]]*=[[:space:]]*"([^"]+)".*/\2/p' internal/cli/cli.go | head -n1)"
           if [[ -z "$VER" ]]; then
             echo "无法从 internal/cli/cli.go 提取 Version" >&2
             exit 1
