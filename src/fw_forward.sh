@@ -36,10 +36,18 @@ _acquire_setip_lock() {
     local lock_file="${LOCK_FILE:-${SETIP_DIR}/.setip.lock}"
     local lock_dir=""
     lock_dir="$(dirname "$lock_file")"
+    if [ -L "$lock_dir" ]; then
+        log_err "安全校验失败：并发锁目录不能为符号链接: ${lock_dir}"
+        return 1
+    fi
     mkdir -p "$lock_dir" || {
         log_err "创建并发锁目录失败: ${lock_dir}"
         return 1
     }
+    if [ -L "$lock_file" ] || [ -L "${lock_file}.mkdirlock" ]; then
+        log_err "安全校验失败：并发锁文件不能为符号链接: ${lock_file}"
+        return 1
+    fi
 
     if command -v flock >/dev/null 2>&1; then
         local new_fd=""
@@ -202,11 +210,11 @@ _wrap_nft_atomic_table() {
     } > "$out_file"
 }
 
-# 日志行数安全截断（原地覆写保持 inode 不变，兼容 cron >> 追加重定向）
+# 日志行数安全截断（拒绝符号链接，防止覆盖任意目标文件）
 _truncate_log_file() {
     local log_path="${1:-}"
     local max_lines="${2:-500}"
-    if [ -z "$log_path" ] || [ ! -f "$log_path" ]; then
+    if [ -z "$log_path" ] || [ -L "$log_path" ] || [ ! -f "$log_path" ]; then
         return 0
     fi
     local line_count=""
@@ -215,10 +223,12 @@ _truncate_log_file() {
     if [[ "$line_count" =~ ^[0-9]+$ ]] && [ "$line_count" -gt "$max_lines" ]; then
         local tmp_log=""
         tmp_log="$(mktemp "${log_path}.tmp.XXXXXX" 2>/dev/null)" || return 0
-        if tail -n "$max_lines" "$log_path" > "$tmp_log" 2>/dev/null; then
-            cat "$tmp_log" > "$log_path" 2>/dev/null || true
+        if tail -n "$max_lines" "$log_path" > "$tmp_log" 2>/dev/null && [ ! -L "$log_path" ]; then
+            chmod 0600 "$tmp_log" 2>/dev/null || true
+            mv -f -- "$tmp_log" "$log_path" 2>/dev/null || rm -f -- "$tmp_log" 2>/dev/null || true
+        else
+            rm -f -- "$tmp_log" 2>/dev/null || true
         fi
-        rm -f -- "$tmp_log" 2>/dev/null || true
     fi
 }
 
@@ -1219,6 +1229,10 @@ _sync_systemd_timers() {
             return 1
             ;;
     esac
+    if [ -L "${LOG_FILE:-}" ] || [ -L "${PF_LOG_FILE:-}" ]; then
+        log_err "安全校验失败：日志路径不能为符号链接"
+        return 1
+    fi
 
     mkdir -p "$sys_dir" || return 1
     local changed=0
@@ -1234,7 +1248,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '"${SETIP_BIN_PATH}" update >> "${LOG_FILE}" 2>&1'
+ExecStart=/bin/sh -c '[ ! -L "${LOG_FILE}" ] && "${SETIP_BIN_PATH}" update >> "${LOG_FILE}" 2>&1'
 EOF
         cat > "${sys_dir}/${u_timer}" <<EOF || return 1
 [Unit]
@@ -1265,7 +1279,7 @@ Description=setip port forwarding DNS refresh
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '"${SETIP_BIN_PATH}" pf-refresh >> "${PF_LOG_FILE}" 2>&1'
+ExecStart=/bin/sh -c '[ ! -L "${PF_LOG_FILE}" ] && "${SETIP_BIN_PATH}" pf-refresh >> "${PF_LOG_FILE}" 2>&1'
 EOF
         cat > "${sys_dir}/${p_timer}" <<EOF || return 1
 [Unit]
@@ -1368,6 +1382,10 @@ sync_cron() {
         cleanup_systemd_timers || true
     fi
 
+    if [ -L "${LOG_FILE:-}" ] || [ -L "${PF_LOG_FILE:-}" ]; then
+        log_err "安全校验失败：日志路径不能为符号链接"
+        return 1
+    fi
     local current="" filtered="" had_prev=0
     current="$(_read_current_crontab)" || return 1
     if [ -n "$current" ]; then
@@ -1378,7 +1396,7 @@ sync_cron() {
     local new_tab="$filtered"
 
     if [ "$need_geoip_cron" -eq 1 ]; then
-        local geoip_line="${CRON_SCHEDULE} \"${SETIP_BIN_PATH}\" update >> \"${LOG_FILE}\" 2>&1 ${CRON_TAG}"
+        local geoip_line="${CRON_SCHEDULE} [ ! -L \"${LOG_FILE}\" ] && \"${SETIP_BIN_PATH}\" update >> \"${LOG_FILE}\" 2>&1 ${CRON_TAG}"
         if [ -n "$new_tab" ]; then
             new_tab="${new_tab}"$'\n'"${geoip_line}"
         else
@@ -1387,7 +1405,7 @@ sync_cron() {
     fi
 
     if [ "$need_pf_cron" -eq 1 ]; then
-        local pf_line="*/5 * * * * \"${SETIP_BIN_PATH}\" pf-refresh >> \"${PF_LOG_FILE}\" 2>&1 ${PF_CRON_TAG}"
+        local pf_line="*/5 * * * * [ ! -L \"${PF_LOG_FILE}\" ] && \"${SETIP_BIN_PATH}\" pf-refresh >> \"${PF_LOG_FILE}\" 2>&1 ${PF_CRON_TAG}"
         if [ -n "$new_tab" ]; then
             new_tab="${new_tab}"$'\n'"${pf_line}"
         else
@@ -2111,19 +2129,52 @@ _warn_if_cache_stale() {
     fi
 }
 
-# 严格校验 IP 名单文件：全量扫描拒绝任何畸形行、小于 /8 的超大网段、私网/保留/回环/CGNAT/文档测试网段及境外公共 DNS 投毒网段，且至少包含 5 条合法公网 IPv4 CIDR
+# 严格校验 IP 名单文件（与 engine.py 完全一致）：限制体积与行数，拒绝前导零、畸形行、< /8 超大网段、全部 12 组私网/保留/CGNAT/文档段跨界覆盖及全部 8 组境外公共 DNS 投毒段
 _is_valid_ip_list_file() {
     local f="${1:-}"
     local check_canary="${2:-1}"
-    [ -s "$f" ] || return 1
-    awk -v bom=$'\xef\xbb\xbf' -v chk_canary="$check_canary" '
-    BEGIN { valid = 0; bad = 0 }
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || return 1
+    local max_bytes="${SETIP_MAX_IPLIST_BYTES:-4194304}"
+    local max_lines="${SETIP_MAX_IPLIST_LINES:-100000}"
+    local fsize=""
+    fsize="$(stat -c '%s' "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null || printf '0')"
+    fsize="${fsize//[[:space:]]/}"
+    if [[ "$fsize" =~ ^[0-9]+$ ]] && [ "$((10#$fsize))" -gt "$((10#$max_bytes))" ]; then
+        return 1
+    fi
+    awk -v bom=$'\xef\xbb\xbf' -v chk_canary="$check_canary" -v max_ln="$max_lines" '
+    BEGIN {
+        valid = 0; bad = 0
+        # 12 组私网/回环/CGNAT/链路本地/文档测试/基准测试网段闭区间 [start, end]
+        bs[1]  = 167772160;  be[1]  = 184549375   # 10.0.0.0/8
+        bs[2]  = 1681915904; be[2]  = 1686110207  # 100.64.0.0/10
+        bs[3]  = 2130706432; be[3]  = 2147483647  # 127.0.0.0/8
+        bs[4]  = 2851995648; be[4]  = 2852061183  # 169.254.0.0/16
+        bs[5]  = 2886729728; be[5]  = 2887778303  # 172.16.0.0/12
+        bs[6]  = 3221225472; be[6]  = 3221225727  # 192.0.0.0/24
+        bs[7]  = 3221225984; be[7]  = 3221226239  # 192.0.2.0/24
+        bs[8]  = 3227017984; be[8]  = 3227018239  # 192.88.99.0/24
+        bs[9]  = 3232235520; be[9]  = 3232301055  # 192.168.0.0/16
+        bs[10] = 3323068416; be[10] = 3323199487  # 198.18.0.0/15
+        bs[11] = 3325256704; be[11] = 3325256959  # 198.51.100.0/24
+        bs[12] = 3405803776; be[12] = 3405804031  # 203.0.113.0/24
+        # 8 组境外公共 DNS 金丝雀 /24 根段
+        cs[1] = 16777216;   # 1.0.0.0/24
+        cs[2] = 16843008;   # 1.1.1.0/24
+        cs[3] = 134743040;  # 8.8.4.0/24
+        cs[4] = 134744064;  # 8.8.8.0/24
+        cs[5] = 151587072;  # 9.9.9.0/24
+        cs[6] = 2507173888; # 149.112.112.0/24
+        cs[7] = 3494108160; # 208.67.220.0/24
+        cs[8] = 3494108672; # 208.67.222.0/24
+    }
     NR == 1 {
         if (index($0, bom) == 1) {
             $0 = substr($0, length(bom) + 1)
         }
     }
     {
+        if (NR > max_ln) { bad = 1; exit 1 }
         line = $0
         sub(/\r$/, "", line)
         sub(/^[ \t]+/, "", line)
@@ -2138,44 +2189,36 @@ _is_valid_ip_list_file() {
         ip = slash_parts[1]
         pfx = 32
         if (n == 2) {
-            if (slash_parts[2] !~ /^[0-9]+$/) { bad = 1; exit 1 }
+            if (slash_parts[2] !~ /^(0|[1-9][0-9]*)$/) { bad = 1; exit 1 }
             pfx = slash_parts[2] + 0
             if (pfx < 8 || pfx > 32) { bad = 1; exit 1 }
         }
         if (split(ip, octs, ".") != 4) { bad = 1; exit 1 }
         for (i = 1; i <= 4; i++) {
-            if (octs[i] !~ /^[0-9]+$/ || octs[i] + 0 < 0 || octs[i] + 0 > 255) {
+            if (octs[i] !~ /^(0|[1-9][0-9]*)$/ || octs[i] + 0 < 0 || octs[i] + 0 > 255) {
                 bad = 1
                 exit 1
             }
         }
         o1 = octs[1] + 0; o2 = octs[2] + 0; o3 = octs[3] + 0; o4 = octs[4] + 0
-        # 拒绝未指定、回环、私网、CGNAT、链路本地、IETF/TEST-NET/基准测试、多播及保留段
-        if (o1 < 1 || o1 >= 224 || o1 == 10 || o1 == 127) { bad = 1; exit 1 }
-        if (o1 == 100 && o2 >= 64 && o2 <= 127) { bad = 1; exit 1 }
-        if (o1 == 169 && o2 == 254) { bad = 1; exit 1 }
-        if (o1 == 172 && o2 >= 16 && o2 <= 31) { bad = 1; exit 1 }
-        if (o1 == 192 && o2 == 168) { bad = 1; exit 1 }
-        if (o1 == 192 && o2 == 0 && (o3 == 0 || o3 == 2)) { bad = 1; exit 1 }
-        if (o1 == 192 && o2 == 88 && o3 == 99) { bad = 1; exit 1 }
-        if (o1 == 198 && (o2 == 18 || o2 == 19)) { bad = 1; exit 1 }
-        if (o1 == 198 && o2 == 51 && o3 == 100) { bad = 1; exit 1 }
-        if (o1 == 203 && o2 == 0 && o3 == 113) { bad = 1; exit 1 }
-        # 检查网段掩码覆盖是否横跨上述保留段边界（如 9.0.0.0/7 已被 pfx>=8 拦截；再防 /8../15 覆盖 CGNAT/172.16/192.168 等）
         ip_num = ((o1 * 256 + o2) * 256 + o3) * 256 + o4
         span = 2 ^ (32 - pfx)
         net_start = int(ip_num / span) * span
         net_end = net_start + span - 1
-        if (chk_canary == 1) {
-            # 拦截境外公共 DNS 根段投毒 (1.0.0.0/24, 1.1.1.0/24, 8.8.4.0/24, 8.8.8.0/24, 9.9.9.0/24, 149.112.112.0/24, 208.67.220.0/24, 208.67.222.0/24)
-            c1 = 16777216; c2 = 16843008; c3 = 134743040; c4 = 134744064; c5 = 151587072
-            if ((net_start <= c1 + 255 && net_end >= c1) ||
-                (net_start <= c2 + 255 && net_end >= c2) ||
-                (net_start <= c3 + 255 && net_end >= c3) ||
-                (net_start <= c4 + 255 && net_end >= c4) ||
-                (net_start <= c5 + 255 && net_end >= c5)) {
+        # 排除 0.0.0.0/8 (< 1.0.0.0) 与 224.0.0.0/3 多播/保留段 (>= 224.0.0.0)
+        if (net_start < 16777216 || net_end >= 3758096384) { bad = 1; exit 1 }
+        for (bi = 1; bi <= 12; bi++) {
+            if (net_start <= be[bi] && net_end >= bs[bi]) {
                 bad = 1
                 exit 1
+            }
+        }
+        if (chk_canary == 1) {
+            for (ci = 1; ci <= 8; ci++) {
+                if (net_start <= cs[ci] + 255 && net_end >= cs[ci]) {
+                    bad = 1
+                    exit 1
+                }
             }
         }
         valid++
@@ -2184,43 +2227,15 @@ _is_valid_ip_list_file() {
     ' "$f" 2>/dev/null
 }
 
-# 轻量化校验 Cloudflare IPv6 CIDR 文件（至少 3 条合法非 ::/0/多播 IPv6/CIDR）
-_is_valid_cf_v6_file() {
-    local f="${1:-}"
-    [ -s "$f" ] || return 1
-    awk -v bom=$'\xef\xbb\xbf' '
-    BEGIN { valid = 0; found = 0 }
-    NR == 1 {
-        if (index($0, bom) == 1) {
-            $0 = substr($0, length(bom) + 1)
-        }
-    }
-    {
-        line = $0
-        sub(/\r$/, "", line)
-        sub(/#.*/, "", line)
-        sub(/^[ \t]+/, "", line)
-        sub(/[ \t]+$/, "", line)
-        if (line == "") next
-        if (line ~ /<|>/) { found = 0; exit 1 }
-        n = split(line, sp, "/")
-        if (n > 2) next
-        ip = tolower(sp[1])
-        if (n == 2) {
-            pfx = sp[2]
-            if (pfx !~ /^[0-9]+$/) next
-            if (pfx + 0 < 1 || pfx + 0 > 128) next
-        }
-        if (ip !~ /^[0-9a-f:]+$/ || index(ip, ":") == 0) next
-        if (ip == "::" || ip ~ /^::$/ || ip ~ /^ff/) next
-        valid++
-        if (valid >= 3) {
-            found = 1
-            exit 0
-        }
-    }
-    END { exit(found ? 0 : 1) }
-    ' "$f" 2>/dev/null
+_validate_ip_dataset_dir() {
+    local d="${1:-}"
+    shift || true
+    [ -n "$d" ] && [ -d "$d" ] || return 1
+    SRC_DIR="$d" \
+    REQ_FILES="$*" \
+    SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-4194304}" \
+    SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-100000}" \
+    run_engine_mode "validate_dataset" >/dev/null 2>&1
 }
 
 _probe_base_url_mirror() {
@@ -2238,8 +2253,10 @@ _probe_base_url_mirror() {
     if [ -n "${SETIP_GH_MIRROR:-}" ] && [ "$eff_base_url" = "${DEFAULT_IP_BASE_URL%/}" ]; then
         local gh_m="${SETIP_GH_MIRROR%/}"
         local gh_cand="${gh_m}/${DEFAULT_IP_BASE_URL%/}"
-        candidates+=("$gh_cand")
-        seen_urls[$gh_cand]=1
+        if validate_https_url "$gh_cand"; then
+            candidates+=("$gh_cand")
+            seen_urls[$gh_cand]=1
+        fi
     fi
     if [ -z "${seen_urls[$eff_base_url]:-}" ]; then
         candidates+=("$eff_base_url")
@@ -2282,99 +2299,34 @@ _probe_base_url_mirror() {
         printf '%s' "$eff_base_url"
         return 0
     }
-    local probe_file="${probe_dir}/china.txt"
-    local probe_url=""
+    local max_b="${SETIP_MAX_IPLIST_BYTES:-4194304}"
+    local pf="" probe_url="" probe_ok=0
     for cand in "${candidates[@]}"; do
-        rm -f -- "$probe_file" 2>/dev/null || true
-        probe_url="$(_ip_list_url_for_file "$cand" "china.txt")"
-        local -a p_args=(-fsSL --retry 1 --connect-timeout 5 --max-time 15)
-        if [[ "$probe_url" == https://* ]]; then
-            p_args+=(--proto '=https' --tlsv1.2)
-        fi
-        if _run_curl_no_lock "${p_args[@]}" "$probe_url" -o "$probe_file" 2>/dev/null && _is_valid_ip_list_file "$probe_file"; then
-            rm -f -- "$probe_file" 2>/dev/null || true
+        rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" 2>/dev/null || true
+        probe_ok=1
+        for pf in "china.txt" "cn.txt" "450000.txt"; do
+            probe_url="$(_ip_list_url_for_file "$cand" "$pf")"
+            local -a p_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize "$max_b" --retry 1 --connect-timeout 5 --max-time 15)
+            if ! _run_curl_no_lock "${p_args[@]}" "$probe_url" -o "${probe_dir}/${pf}" 2>/dev/null || ! _is_valid_ip_list_file "${probe_dir}/${pf}"; then
+                probe_ok=0
+                break
+            fi
+        done
+        if [ "$probe_ok" -eq 1 ] && _validate_ip_dataset_dir "$probe_dir" "china.txt" "cn.txt" "450000.txt"; then
+            rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
-                log_info "主数据源不可用，已切换镜像源: ${cand}" >&2
+                if [[ "$cand" == *metowolf* ]]; then
+                    log_warn "自托管融合数据源不可用，本次临时降级使用单上游镜像: ${cand}" >&2
+                else
+                    log_info "主数据源不可用，已切换镜像源: ${cand}" >&2
+                fi
             fi
             printf '%s' "$cand"
             return 0
         fi
     done
-    rm -f -- "$probe_file" 2>/dev/null || true
+    rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" 2>/dev/null || true
     printf '%s' "$eff_base_url"
-    return 0
-}
-
-_sync_cf_ip_lists() {
-    local src_dir="$1"
-    local mode="${2:-prefer_cache}"
-    local v4_url="${SETIP_CF_V4_URL:-https://www.cloudflare.com/ips-v4}"
-    local v6_url="${SETIP_CF_V6_URL:-https://www.cloudflare.com/ips-v6}"
-    if ! validate_https_url "$v4_url" || ! validate_https_url "$v6_url"; then
-        log_err "安全校验失败：Cloudflare IP 数据源必须使用 https:// 地址"
-        return 1
-    fi
-    local v4_cache="${CACHE_DIR}/cf-ips-v4.txt"
-    local v6_cache="${CACHE_DIR}/cf-ips-v6.txt"
-
-    local need_v4=0 need_v6=0
-    if [ "$mode" = "force_refresh" ] || ! _is_valid_ip_list_file "$v4_cache" 0; then
-        need_v4=1
-    fi
-    if [ "$mode" = "force_refresh" ] || ! _is_valid_cf_v6_file "$v6_cache"; then
-        need_v6=1
-    fi
-
-    if [ "$need_v4" -eq 0 ] && [ "$need_v6" -eq 0 ]; then
-        cp -a "$v4_cache" "${src_dir}/cf-ips-v4.txt" && cp -a "$v6_cache" "${src_dir}/cf-ips-v6.txt" || {
-            log_err "复制 Cloudflare IP 缓存失败"
-            return 1
-        }
-        return 0
-    fi
-
-    mkdir -p "$CACHE_DIR" || return 1
-    local dl_ok=1
-    local tmp_v4="" tmp_v6=""
-    if [ "$need_v4" -eq 1 ]; then
-        tmp_v4="$(mktemp "${CACHE_DIR}/cf-ips-v4.txt.tmp.XXXXXX")" || return 1
-        local -a c4_args=(-fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 30)
-        if _run_curl_no_lock "${c4_args[@]}" "$v4_url" -o "$tmp_v4" && _is_valid_ip_list_file "$tmp_v4" 0; then
-            mv -f -- "$tmp_v4" "$v4_cache" || { rm -f -- "$tmp_v4"; dl_ok=0; }
-        else
-            rm -f -- "$tmp_v4" 2>/dev/null || true
-            dl_ok=0
-        fi
-    fi
-
-    if [ "$dl_ok" -eq 1 ] && [ "$need_v6" -eq 1 ]; then
-        tmp_v6="$(mktemp "${CACHE_DIR}/cf-ips-v6.txt.tmp.XXXXXX")" || return 1
-        local -a c6_args=(-fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 30)
-        if _run_curl_no_lock "${c6_args[@]}" "$v6_url" -o "$tmp_v6" && _is_valid_cf_v6_file "$tmp_v6"; then
-            mv -f -- "$tmp_v6" "$v6_cache" || { rm -f -- "$tmp_v6"; dl_ok=0; }
-        else
-            rm -f -- "$tmp_v6" 2>/dev/null || true
-            dl_ok=0
-        fi
-    fi
-
-    if [ "$dl_ok" -eq 0 ]; then
-        if [ "$mode" = "force_refresh" ] && [ "${SETIP_STRICT_REFRESH:-0}" = "1" ]; then
-            log_err "严格刷新模式下 Cloudflare IP 段更新失败，已中止"
-            return 1
-        fi
-        if _is_valid_ip_list_file "$v4_cache" 0 && _is_valid_cf_v6_file "$v6_cache"; then
-            log_warn "Cloudflare IP 段更新失败，已回退复用本地缓存"
-        else
-            log_err "下载 Cloudflare IP 段失败且本地缓存不可用"
-            return 1
-        fi
-    fi
-
-    cp -a "$v4_cache" "${src_dir}/cf-ips-v4.txt" && cp -a "$v6_cache" "${src_dir}/cf-ips-v6.txt" || {
-        log_err "复制 Cloudflare IP 缓存失败"
-        return 1
-    }
     return 0
 }
 
@@ -2448,20 +2400,23 @@ sync_ip_lists() {
         fi
     done
 
-    # 缓存优先模式：全部所需文件均合法命中本地缓存时，零网络等待直接复用
+    # 缓存优先模式：全部所需文件均合法命中本地缓存且通过引擎跨文件一致性校验时，零网络等待直接复用
     if [ "$mode" != "force_refresh" ] && [ "${#missing_in_cache[@]}" -eq 0 ]; then
+        local cache_cp_ok=1
         for rf in "${req_files[@]}"; do
-            cp -a "${CACHE_DIR}/${rf}" "${src_dir}/${rf}" || {
-                log_err "从本地缓存复制 IP 名单失败: ${rf}"
-                return 1
-            }
+            if ! cp -a "${CACHE_DIR}/${rf}" "${src_dir}/${rf}"; then
+                cache_cp_ok=0
+                break
+            fi
         done
-        _warn_if_cache_stale "${req_files[@]}"
-        log_info "已复用本地 IP 缓存（${#req_files[@]} 个名单文件，零网络等待）"
-        if [ "${ENABLE_NPM:-no}" = "yes" ] && [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-            _sync_cf_ip_lists "$src_dir" "$mode" || return 1
+        if [ "$cache_cp_ok" -eq 1 ] && _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+            _warn_if_cache_stale "${req_files[@]}"
+            log_info "已复用本地 IP 缓存（${#req_files[@]} 个名单文件，零网络等待）"
+            return 0
         fi
-        return 0
+        rm -f -- "${src_dir}"/*.txt 2>/dev/null || true
+        log_warn "本地 IP 缓存未通过跨文件一致性校验，正在全量重新下载..."
+        missing_in_cache=("${req_files[@]}")
     fi
 
     local -a download_files=()
@@ -2479,114 +2434,152 @@ sync_ip_lists() {
         eff_base_url="$(_probe_base_url_mirror "$eff_base_url" "${dl_dir}/.probe")"
     fi
 
-    if [ "$mode" != "force_refresh" ] && [ "${#missing_in_cache[@]}" -gt 0 ]; then
+    if [ "$mode" != "force_refresh" ] && [ "${#download_files[@]}" -lt "${#req_files[@]}" ]; then
         log_info "本地缓存缺少 ${#download_files[@]} 个必需 IP 名单，正在按需补拉（数据源: ${eff_base_url}）..."
     else
         log_info "正在联网下载 IP 名单（共 ${#download_files[@]} 个，数据源: ${eff_base_url}）..."
     fi
 
     local dl_ok=1 url=""
+    local max_dl_bytes="${SETIP_MAX_IPLIST_BYTES:-4194304}"
     # shellcheck disable=SC2034
     SETIP_USED_STALE_CACHE_FALLBACK=0
-    local -a seq_curl_args=(-fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60)
+    local -a seq_curl_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize "$max_dl_bytes" --retry 2 --connect-timeout 10 --max-time 60)
 
-    if [ "${#download_files[@]}" -gt 1 ] && _curl_supports_parallel; then
-        local -a par_curl_args=(-fsSL -Z --parallel-max 8 --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 180)
-        local -a dl_args=()
-        for rf in "${download_files[@]}"; do
-            url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
-            dl_args+=("$url" -o "${dl_dir}/${rf}")
-        done
-        local par_rc=0
-        _run_curl_no_lock "${par_curl_args[@]}" "${dl_args[@]}" || par_rc=$?
-
-        local -a retry_files=()
-        if [ "$par_rc" -ne 0 ]; then
-            retry_files=("${download_files[@]}")
+    _download_ip_file_batch() {
+        local _batch_ok=1 _rf="" _u=""
+        if [ "$#" -gt 1 ] && _curl_supports_parallel; then
+            local -a par_curl_args=(-fsSL -Z --parallel-max 8 --proto '=https' --tlsv1.2 --max-filesize "$max_dl_bytes" --retry 2 --connect-timeout 10 --max-time 180)
+            local -a dl_args=()
+            for _rf in "$@"; do
+                _u="$(_ip_list_url_for_file "$eff_base_url" "$_rf")"
+                dl_args+=("$_u" -o "${dl_dir}/${_rf}")
+            done
+            local par_rc=0
+            _run_curl_no_lock "${par_curl_args[@]}" "${dl_args[@]}" || par_rc=$?
+            local -a retry_files=()
+            if [ "$par_rc" -ne 0 ]; then
+                retry_files=("$@")
+            else
+                for _rf in "$@"; do
+                    if ! _is_valid_ip_list_file "${dl_dir}/${_rf}"; then
+                        retry_files+=("$_rf")
+                    fi
+                done
+            fi
+            if [ "${#retry_files[@]}" -gt 0 ]; then
+                for _rf in "${retry_files[@]}"; do
+                    rm -f -- "${dl_dir}/${_rf}" 2>/dev/null || true
+                    _u="$(_ip_list_url_for_file "$eff_base_url" "$_rf")"
+                    if ! _run_curl_no_lock "${seq_curl_args[@]}" "$_u" -o "${dl_dir}/${_rf}" || ! _is_valid_ip_list_file "${dl_dir}/${_rf}"; then
+                        _batch_ok=0
+                        break
+                    fi
+                done
+            fi
         else
-            for rf in "${download_files[@]}"; do
-                if ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
-                    retry_files+=("$rf")
+            for _rf in "$@"; do
+                _u="$(_ip_list_url_for_file "$eff_base_url" "$_rf")"
+                if ! _run_curl_no_lock "${seq_curl_args[@]}" "$_u" -o "${dl_dir}/${_rf}" || ! _is_valid_ip_list_file "${dl_dir}/${_rf}"; then
+                    _batch_ok=0
+                    break
                 fi
             done
         fi
+        [ "$_batch_ok" -eq 1 ]
+    }
 
-        if [ "${#retry_files[@]}" -gt 0 ]; then
-            if [ "$par_rc" -ne 0 ]; then
-                log_warn "并发下载未完全成功（退出码 ${par_rc}），正在降级串行重拉全部 ${#retry_files[@]} 个名单文件..."
-            else
-                log_warn "并发下载存在 ${#retry_files[@]} 个未完成或校验未过的名单文件，正在降级串行补拉重试..."
-            fi
-            for rf in "${retry_files[@]}"; do
-                rm -f -- "${dl_dir}/${rf}" 2>/dev/null || true
-                url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
-                if ! _run_curl_no_lock "${seq_curl_args[@]}" "$url" -o "${dl_dir}/${rf}" || ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
+    if ! _download_ip_file_batch "${download_files[@]}"; then
+        dl_ok=0
+    fi
+
+    # 整集一致性预检：先将完整候选集放入独立验证目录交由 engine.py 做全量不变量与 CIDR 校验，防止单文件或跨版本混合污染缓存
+    local cand_set_dir="${src_dir}/.cand_set"
+    if [ "$dl_ok" -eq 1 ]; then
+        rm -rf -- "$cand_set_dir" 2>/dev/null || true
+        mkdir -p "$cand_set_dir" || dl_ok=0
+        if [ "$dl_ok" -eq 1 ]; then
+            for rf in "${req_files[@]}"; do
+                if [ -f "${dl_dir}/${rf}" ]; then
+                    cp -a "${dl_dir}/${rf}" "${cand_set_dir}/${rf}" || { dl_ok=0; break; }
+                elif [ -f "${CACHE_DIR}/${rf}" ]; then
+                    cp -a "${CACHE_DIR}/${rf}" "${cand_set_dir}/${rf}" || { dl_ok=0; break; }
+                else
                     dl_ok=0
                     break
                 fi
             done
         fi
-    else
-        for rf in "${download_files[@]}"; do
-            url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
-            if ! _run_curl_no_lock "${seq_curl_args[@]}" "$url" -o "${dl_dir}/${rf}" || ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
+        if [ "$dl_ok" -eq 1 ] && ! _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+            if [ "${#download_files[@]}" -lt "${#req_files[@]}" ]; then
+                log_warn "增量补拉名单与旧缓存存在版本跨度，正在全量同步整套名单..."
+                rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
+                mkdir -p "$dl_dir" "$cand_set_dir" || dl_ok=0
+                download_files=("${req_files[@]}")
+                if [ "$dl_ok" -eq 1 ] && _download_ip_file_batch "${download_files[@]}"; then
+                    for rf in "${req_files[@]}"; do
+                        cp -a "${dl_dir}/${rf}" "${cand_set_dir}/${rf}" || { dl_ok=0; break; }
+                    done
+                    if [ "$dl_ok" -eq 1 ] && ! _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+                        dl_ok=0
+                    fi
+                else
+                    dl_ok=0
+                fi
+            else
                 dl_ok=0
-                break
             fi
-        done
-    fi
-
-    if [ "$dl_ok" -eq 1 ]; then
-        for rf in "${download_files[@]}"; do
-            if ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
-                log_warn "下载的 IP 名单文件为空、损坏或有效网段不足 5 条: ${rf}"
-                dl_ok=0
-                break
-            fi
-        done
+        fi
     fi
 
     if [ "$dl_ok" -eq 1 ]; then
         mkdir -p "$CACHE_DIR" || {
-            rm -rf -- "$dl_dir"
+            rm -rf -- "$dl_dir" "$cand_set_dir"
             return 1
         }
-        local tmp_cache=""
+        # 先把所有新文件全部暂存到同一文件系统临时文件，全部就绪后再集中原子替换
+        local -a staged_tmps=() staged_dsts=()
+        local tmp_cache="" stage_ok=1
         for rf in "${download_files[@]}"; do
-            tmp_cache="$(mktemp "${CACHE_DIR}/.${rf}.tmp.XXXXXX")" || {
-                rm -rf -- "$dl_dir"
-                return 1
-            }
-            if ! cp -a "${dl_dir}/${rf}" "$tmp_cache" || ! mv -f -- "$tmp_cache" "${CACHE_DIR}/${rf}"; then
-                rm -f -- "$tmp_cache"
-                rm -rf -- "$dl_dir"
-                log_err "原子更新 IP 缓存文件失败: ${rf}"
-                return 1
+            tmp_cache="$(mktemp "${CACHE_DIR}/.${rf}.tmp.XXXXXX")" || { stage_ok=0; break; }
+            staged_tmps+=("$tmp_cache")
+            staged_dsts+=("${CACHE_DIR}/${rf}")
+            if ! cp -a "${cand_set_dir}/${rf}" "$tmp_cache"; then
+                stage_ok=0
+                break
             fi
         done
-        rm -rf -- "$dl_dir"
-
+        if [ "$stage_ok" -eq 1 ]; then
+            local s_idx
+            for ((s_idx = 0; s_idx < ${#staged_tmps[@]}; s_idx++)); do
+                if ! mv -f -- "${staged_tmps[$s_idx]}" "${staged_dsts[$s_idx]}"; then
+                    stage_ok=0
+                    break
+                fi
+            done
+        fi
+        if [ "$stage_ok" -ne 1 ]; then
+            rm -f -- "${staged_tmps[@]}" 2>/dev/null || true
+            rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
+            log_err "原子更新 IP 缓存文件失败"
+            return 1
+        fi
         for rf in "${req_files[@]}"; do
-            if ! _is_valid_ip_list_file "${CACHE_DIR}/${rf}"; then
-                log_err "本地缓存缺少合法名单文件: ${rf}"
-                return 1
-            fi
-            cp -a "${CACHE_DIR}/${rf}" "${src_dir}/${rf}" || {
-                log_err "从本地缓存复制 IP 名单失败: ${rf}"
+            cp -a "${cand_set_dir}/${rf}" "${src_dir}/${rf}" || {
+                rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
+                log_err "复制 IP 名单失败: ${rf}"
                 return 1
             }
         done
+        rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
         if [ "$mode" != "force_refresh" ]; then
             _warn_if_cache_stale "${req_files[@]}"
         fi
         log_ok "IP 名单下载成功并已原子更新缓存"
-        if [ "${ENABLE_NPM:-no}" = "yes" ] && [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-            _sync_cf_ip_lists "$src_dir" "$mode" || return 1
-        fi
         return 0
     fi
 
-    rm -rf -- "$dl_dir"
+    rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
     rm -f -- "${src_dir}"/*.txt
     log_warn "IP 名单下载不完整或校验未过，已保护现有缓存并尝试回退复用本地缓存: ${CACHE_DIR}"
 
@@ -2610,13 +2603,15 @@ sync_ip_lists() {
             return 1
         }
     done
+    if ! _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+        rm -f -- "${src_dir}"/*.txt 2>/dev/null || true
+        log_err "本地缓存未通过跨文件一致性校验，无法降级回退"
+        return 1
+    fi
     # shellcheck disable=SC2034
     SETIP_USED_STALE_CACHE_FALLBACK=1
     _warn_if_cache_stale "${req_files[@]}"
     log_warn "已降级回退使用本地缓存中的 ${#req_files[@]} 个 IP 名单文件（本次未成功拉取最新远端数据）"
-    if [ "${ENABLE_NPM:-no}" = "yes" ] && [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-        _sync_cf_ip_lists "$src_dir" "$mode" || return 1
-    fi
     return 0
 }
 
@@ -2722,7 +2717,6 @@ run_python_generator() {
     IPV6_MODE="$IPV6_MODE" \
     ENABLE_NPM="$ENABLE_NPM" \
     NPM_ALL_PROVINCES="$NPM_ALL_PROVINCES" \
-    NPM_CF_REALIP="${NPM_CF_REALIP:-no}" \
     ENABLE_FW="$ENABLE_FW" \
     ENABLE_PF="$ENABLE_PF" \
     NFT_TABLE="$NFT_TABLE" \
@@ -3668,18 +3662,26 @@ _handle_ssh_lockout_preflight() {
 
 # ==================== 三大解耦局部应用函数 + 全量应用 + 域名 DNS 刷新 ====================
 
+FW_LAST_APPLY_SKIPPED_REASON=""
+PF_LAST_APPLY_SKIPPED_REASON=""
+
 _apply_fw_only_locked() {
     local cache_mode="${1:-prefer_cache}"
+    FW_LAST_APPLY_SKIPPED_REASON=""
     load_config || return 1
 
     if [ "${_SETIP_RESUMING_PAUSE:-0}" != "1" ] && [ ! -t 0 ] && [ "${SETIP_FORCE:-0}" != "1" ] && _is_module_paused fw; then
-        log_info "防火墙当前处于暂停状态，非交互模式下已跳过重载防火墙表（可用 setip resume fw 恢复）"
-        return 0
+        # shellcheck disable=SC2034
+        FW_LAST_APPLY_SKIPPED_REASON="paused"
+        log_err "防火墙当前处于暂停状态，未重载防火墙表（请先执行 setip resume fw 或加 --force）"
+        return 1
     fi
 
     if _is_fw_blocked_by_unconfirmed; then
-        log_warn "检测到当前防火墙配置上次未确认已回滚（${FW_UNCONFIRMED_FILE}），非交互模式下已跳过重载防火墙表（如需强制应用请加 --force，或交互运行 setip 还原/重新确认）"
-        return 0
+        # shellcheck disable=SC2034
+        FW_LAST_APPLY_SKIPPED_REASON="unconfirmed"
+        log_err "检测到当前防火墙配置上次未确认已回滚（${FW_UNCONFIRMED_FILE}），非交互模式下未重载防火墙表（请加 --force 或交互确认）"
+        return 1
     fi
 
     local applied_ssh_hash=""
@@ -3748,11 +3750,14 @@ apply_fw_only() {
 }
 
 _apply_pf_only_locked() {
+    PF_LAST_APPLY_SKIPPED_REASON=""
     load_config || return 1
 
     if [ "${_SETIP_RESUMING_PAUSE:-0}" != "1" ] && [ ! -t 0 ] && [ "${SETIP_FORCE:-0}" != "1" ] && _is_module_paused pf; then
-        log_info "端口转发当前处于暂停状态，非交互模式下已跳过重载转发表（可用 setip resume pf 恢复）"
-        return 0
+        # shellcheck disable=SC2034
+        PF_LAST_APPLY_SKIPPED_REASON="paused"
+        log_err "端口转发当前处于暂停状态，未重载转发表（请先执行 setip resume pf 或加 --force）"
+        return 1
     fi
 
     if [ "$ENABLE_PF" != "yes" ] || [ "${#PF_RULES[@]}" -eq 0 ]; then
