@@ -413,12 +413,27 @@ _restore_npm_backup() {
             managed_cur_files+=("$cf")
         fi
     done
-    if [ "${#managed_cur_files[@]}" -gt 0 ]; then
-        rm -f -- "${managed_cur_files[@]}" || true
-    fi
-    if [ "${#bak_files[@]}" -gt 0 ]; then
-        cp -a "${bak_files[@]}" "$target_out_dir/" || return 1
-    fi
+    # 先复制备份、再删除多余文件。旧实现“先删后拷”，一旦拷贝失败或进程被中断，
+    # 站点配置里的 include 会整体悬空，下一次 Nginx 重启直接起不来
+    local -A _rb_keep=()
+    local _rb_src="" _rb_base="" _rb_tmp="" _rb_name=""
+    for _rb_src in ${bak_files[@]+"${bak_files[@]}"}; do
+        _rb_keep["$(basename "$_rb_src")"]=1
+    done
+    for _rb_src in ${bak_files[@]+"${bak_files[@]}"}; do
+        _rb_base="$(basename "$_rb_src")"
+        _rb_tmp="${target_out_dir}/.${_rb_base}.restore.$$"
+        if ! cp -a "$_rb_src" "$_rb_tmp" || ! mv -f -- "$_rb_tmp" "${target_out_dir}/${_rb_base}"; then
+            rm -f -- "$_rb_tmp" 2>/dev/null || true
+            return 1
+        fi
+    done
+    for cf in ${managed_cur_files[@]+"${managed_cur_files[@]}"}; do
+        _rb_name="$(basename "$cf")"
+        if [ -z "${_rb_keep[$_rb_name]:-}" ]; then
+            rm -f -- "$cf" || true
+        fi
+    done
     return 0
 }
 
@@ -606,7 +621,8 @@ _reload_effective_npm_nginx() {
                 local probe_prefix="${inc_prefix:-/data/geoip}"
                 local probe_file="${probe_prefix%/}/china.conf"
                 if [ -f "${out_dir%/}/china.conf" ] && ! _run_no_lock_fd "$rt" exec "$ct" test -f "$probe_file" >/dev/null 2>&1; then
-                    log_warn "容器 '${ct}' 内未找到 ${probe_file}，请核对目录映射 (${out_dir} -> ${probe_prefix})"
+                    log_err "容器 '${ct}' 内未找到 ${probe_file}，目录映射不一致 (${out_dir} -> ${probe_prefix})，规则实际未生效"
+                    return 5
                 fi
             fi
             return 0
@@ -880,10 +896,15 @@ deploy_npm_confs() {
         NPM_LAST_REMOVED_CONFS=()
         NPM_LAST_RETAINED_CONFS=()
         return 1
-    else
+    elif [ "$reload_rc" -eq 5 ]; then
         _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
-            "部署期间 NPM/Nginx 运行时不可用，正在自动回滚 ${target_out_dir} ..." \
-            "已回滚到之前的 NPM 规则文件"
+            "容器内未找到规则文件（目录映射与 NPM_INCLUDE_PREFIX 不一致），正在回滚 ${target_out_dir} ..." \
+            "已回滚到之前的 NPM 规则文件，请核对 NPM_OUT_DIR / NPM_INCLUDE_PREFIX 与容器挂载"
+        [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
+        NPM_LAST_REMOVED_CONFS=()
+        NPM_LAST_RETAINED_CONFS=()
+        return 1
+    else
         [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
         NPM_LAST_REMOVED_CONFS=()
         NPM_LAST_RETAINED_CONFS=()

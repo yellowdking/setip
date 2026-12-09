@@ -1705,7 +1705,7 @@ collect_proxy_host_ref_map() {
     fi
 
     local awk_prog='
-    /^===SETIP_FILE===/ && use_marker { cur_file = substr($0, 17); next }
+    /^===SETIP_FILE===/ && use_marker { cur_file = substr($0, 17); buf = ""; q = ""; next }
     /^===SETIP_DIR_FOUND===$/ && use_marker { next }
     function emit_stmt(raw, fpath,    s, c_after, val, c1, c2, n, parts, base, dir, i) {
         s = raw
@@ -1743,11 +1743,12 @@ collect_proxy_host_ref_map() {
     {
         fpath = (use_marker ? cur_file : FILENAME)
         if (fpath == "") next
+        # 语句缓冲区跨行累积：Nginx 把换行当空白，include 与路径分行书写是合法配置，
+        # 旧实现每行重置 buf 会漏掉这类引用，进而把仍在使用的 .conf 误判为“无人引用”
+        if (FNR == 1) { q = ""; buf = "" }
         line = $0
         sub(/\r$/, "", line)
         len = length(line)
-        q = ""
-        buf = ""
         for (pos = 1; pos <= len; pos++) {
             ch = substr(line, pos, 1)
             if (q != "") {

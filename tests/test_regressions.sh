@@ -198,6 +198,45 @@ else
     pass "systemd 单元改为原子写"
 fi
 
+# ==================== 10. NPM 回滚：拷贝失败时不得先删文件 ====================
+mkdir -p "${WORK}/npm_out" "${WORK}/npm_bak"
+printf '# GeoIP: managed\nset_real_ip_from 1.2.3.4;\n' > "${WORK}/npm_out/gx.conf"
+printf '# GeoIP: managed\n' > "${WORK}/npm_bak/gx.conf"
+cp() { return 1; }   # 模拟拷贝失败
+_restore_rc=0
+_restore_npm_backup "${WORK}/npm_out" "${WORK}/npm_bak" || _restore_rc=$?
+unset -f cp
+if [ -f "${WORK}/npm_out/gx.conf" ]; then
+    pass "NPM 回滚拷贝失败时保留现有规则文件（不再先删后拷）"
+else
+    fail "NPM 回滚拷贝失败却已删除规则文件（会留下悬空 include）"
+fi
+[ "$_restore_rc" -ne 0 ] && pass "NPM 回滚失败返回非零" || fail "NPM 回滚失败应返回非零"
+
+# 成功路径：备份内的文件恢复、备份外的受管文件被清理
+printf '# GeoIP: managed\nnew\n' > "${WORK}/npm_out/gx.conf"
+printf '# GeoIP: stale\n' > "${WORK}/npm_out/bj.conf"
+_restore_npm_backup "${WORK}/npm_out" "${WORK}/npm_bak" >/dev/null 2>&1
+if [ -f "${WORK}/npm_out/gx.conf" ] && [ ! -f "${WORK}/npm_out/bj.conf" ]; then
+    pass "NPM 回滚成功时恢复备份并清理多余受管文件"
+else
+    fail "NPM 回滚成功路径行为异常"
+fi
+
+# ==================== 11. Nginx 跨行 include 必须被引用扫描识别 ====================
+mkdir -p "${WORK}/ph" "${WORK}/npm_out2"
+cat > "${WORK}/ph/site1.conf" <<'NGINX'
+server {
+    include
+        /data/geoip/gx.conf;
+}
+NGINX
+refs_out="$(SETIP_NPM_PROXY_HOST_DIR="${WORK}/ph" collect_proxy_host_ref_map "${WORK}/npm_out2" 2>/dev/null)"
+case "$refs_out" in
+    *gx.conf*) pass "跨行 include 被引用扫描识别" ;;
+    *) fail "跨行 include 未被识别（会误删仍在使用的 .conf）" ;;
+esac
+
 echo
 echo "回归测试: ${PASS_CNT} 通过, ${FAIL_CNT} 失败"
 [ "$FAIL_CNT" -eq 0 ]
