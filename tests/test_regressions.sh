@@ -145,7 +145,7 @@ SETIP_BASE_URL_MIRRORS="https://mirror.invalid/data"
 RUNTIME_BASE_URL=""
 _probe_out="$(_probe_base_url_mirror "https://broken.invalid/x" "$PROBE_DIR" 2>/dev/null)"
 assert_eq "主源不可用时切换到带 manifest 的镜像" "$_probe_out" "https://mirror.invalid/data"
-assert_eq "探活校验传入基线缓存目录（防回滚/防暴增生效）" "$(cat "$SEEN_PREV_FILE" 2>/dev/null)" "$CACHE_DIR"
+assert_eq "探活不带防回滚基线（避免拒绝滞后镜像）" "$(cat "$SEEN_PREV_FILE" 2>/dev/null)" ""
 
 # ==================== 5. 备注名校验 ====================
 for bad in 'x$(id)' 'a`id`' 'a|b' 'a;b' 'a"b' "a'b" 'a{b}' 'a&b'; do
@@ -330,25 +330,45 @@ assert_eq "日志截断后保留 500 行" "$_lines_after" "500"
 assert_eq "日志截断保留原 inode（并发追加不丢）" "$_inode_after" "$_inode_before"
 assert_eq "日志截断保留原权限" "$_mode_after" "644"
 
-# ==================== 16. 取锁创建状态目录时收紧到 0700 ====================
-LOCK_ROOT="${WORK}/lockdir"
-mkdir -p "$LOCK_ROOT"
-chmod 0755 "$LOCK_ROOT"
+# ==================== 16. 取锁只收紧「自己创建」的状态目录 ====================
 _probe_dir="${WORK}/chmodprobe"
 mkdir -p "$_probe_dir"
 chmod 0700 "$_probe_dir" 2>/dev/null
-if [ "$(stat -c '%a' "$_probe_dir" 2>/dev/null || stat -f '%Lp' "$_probe_dir" 2>/dev/null)" != "700" ]; then
-    pass "取锁路径将状态目录权限收紧为 700（当前文件系统不支持 chmod，已跳过）"
-else
-    SETIP_DIR="$LOCK_ROOT"
-    LOCK_FILE="${LOCK_ROOT}/.setip.lock"
-    if _acquire_setip_lock 2>/dev/null; then
-        _lock_mode="$(stat -c '%a' "$LOCK_ROOT" 2>/dev/null || stat -f '%Lp' "$LOCK_ROOT" 2>/dev/null)"
-        _release_setip_lock
-        assert_eq "取锁路径将状态目录权限收紧为 700" "$_lock_mode" "700"
+_chmod_works=0
+[ "$(stat -c '%a' "$_probe_dir" 2>/dev/null || stat -f '%Lp' "$_probe_dir" 2>/dev/null)" = "700" ] && _chmod_works=1
+
+# 16a 已存在的 0755 目录不得被悄悄收紧
+EXIST_DIR="${WORK}/lockdir_existing"
+mkdir -p "$EXIST_DIR"
+chmod 0755 "$EXIST_DIR"
+SETIP_DIR="$EXIST_DIR"
+LOCK_FILE="${EXIST_DIR}/.setip.lock"
+if _acquire_setip_lock 2>/dev/null; then
+    _release_setip_lock
+    if [ "$_chmod_works" -eq 1 ]; then
+        _mode="$(stat -c '%a' "$EXIST_DIR" 2>/dev/null || stat -f '%Lp' "$EXIST_DIR" 2>/dev/null)"
+        assert_eq "取锁不改动已存在状态目录的权限" "$_mode" "755"
     else
-        fail "取锁失败，无法验证目录权限"
+        pass "取锁不改动已存在状态目录的权限（当前文件系统不支持 chmod，已跳过）"
     fi
+else
+    fail "取锁失败，无法验证既有目录权限"
+fi
+
+# 16b 自己新建的目录应收紧到 700
+NEW_DIR="${WORK}/lockdir_new/geoip"
+SETIP_DIR="$NEW_DIR"
+LOCK_FILE="${NEW_DIR}/.setip.lock"
+if _acquire_setip_lock 2>/dev/null; then
+    _release_setip_lock
+    if [ "$_chmod_works" -eq 1 ]; then
+        _mode2="$(stat -c '%a' "$NEW_DIR" 2>/dev/null || stat -f '%Lp' "$NEW_DIR" 2>/dev/null)"
+        assert_eq "取锁新建状态目录权限为 700" "$_mode2" "700"
+    else
+        pass "取锁新建状态目录权限为 700（当前文件系统不支持 chmod，已跳过）"
+    fi
+else
+    fail "取锁失败，无法验证新建目录权限"
 fi
 
 # ==================== 17. 地区码顺序不影响幂等判定 ====================
@@ -374,6 +394,7 @@ cases = {
     "function_kw_noparen": "function foo {\n  :\n}\n",
     "indented": "    foo() {\n  :\n}\n",
     "brace_next_line": "foo()\n{\n  :\n}\n",
+    "same_line_body": "foo() { :; }\n",
 }
 ok = 0
 for name, text in cases.items():
@@ -390,7 +411,40 @@ except ValueError:
 print(f"detected={ok}/{len(cases)} false_positive={fp}")
 PY
 )"
-assert_eq "构建期函数重名检查覆盖 5 种写法且不误报 awk END" "$func_check_out" "detected=5/5 false_positive=no"
+assert_eq "构建期函数重名检查覆盖 6 种写法且不误报 awk END" "$func_check_out" "detected=6/6 false_positive=no"
+
+# ==================== 19. 空的未确认标记应被清理而不是永久阻断 ====================
+FW_UNCONFIRMED_FILE="${WORK}/.fw_unconfirmed_empty"
+printf '\n' > "$FW_UNCONFIRMED_FILE"
+SETIP_FORCE=0
+if _is_fw_blocked_by_unconfirmed; then
+    fail "空未确认标记导致永久阻断"
+else
+    pass "空未确认标记不阻断"
+fi
+[ ! -f "$FW_UNCONFIRMED_FILE" ] && pass "空未确认标记被自动清理" || fail "空未确认标记未被清理"
+printf 'deadbeef\n' > "$FW_UNCONFIRMED_FILE"
+_is_fw_blocked_by_unconfirmed && pass "非空未确认标记仍阻断" || fail "非空未确认标记应阻断"
+rm -f "$FW_UNCONFIRMED_FILE"
+
+# ==================== 20. 破坏性路径归一化与符号链接 ====================
+for bypass in "//etc/nginx" "/etc/nginx//conf.d" "/var/www/html"; do
+    if _destructive_target_reason "$bypass" >/dev/null; then
+        pass "拒绝归一化/前缀绕过: ${bypass}"
+    else
+        fail "未拦住路径绕过: ${bypass}"
+    fi
+done
+# 符号链接解析：用 realpath 桩验证「解析后的真实路径」也参与判定
+# （Windows 的 realpath 会给出 C:/... 形式，直接建链接测试不可移植）
+realpath() { printf '/etc/nginx\n'; }
+if _destructive_target_reason "${WORK}/link-to-etc" >/dev/null; then
+    pass "拒绝符号链接解析后指向系统目录的路径"
+else
+    fail "符号链接解析后的系统路径未被拦截"
+fi
+unset -f realpath
+_destructive_target_reason "/data/geoip" >/dev/null && fail "/data/geoip 不应被拒绝" || pass "/data/geoip 仍允许"
 
 echo
 echo "回归测试: ${PASS_CNT} 通过, ${FAIL_CNT} 失败"

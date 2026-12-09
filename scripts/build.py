@@ -15,10 +15,10 @@ EMBED_MARKER = "# @@EMBED_ENGINE_PY@@"
 HEREDOC_DELIM = "PY"
 EXPECTED_PROVINCE_COUNT = 34
 TOP_FUNC_RE = re.compile(
-    r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([ \t]*\)[ \t]*\{?[ \t]*$"
+    r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([ \t]*\)[ \t]*(?:\{|[ \t]*$)"
 )
 TOP_FUNC_KW_RE = re.compile(
-    r"^[ \t]*function[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\([ \t]*\))?[ \t]*\{?[ \t]*$"
+    r"^[ \t]*function[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\([ \t]*\))?[ \t]*(?:\{|[ \t]*$)"
 )
 TOP_BRACE_RE = re.compile(r"^[ \t]*\{[ \t]*$")
 VERSION_RE = re.compile(r'(?m)^SETIP_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"[ \t]*$')

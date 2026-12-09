@@ -40,12 +40,16 @@ _acquire_setip_lock() {
         log_err "安全校验失败：并发锁目录不能为符号链接: ${lock_dir}"
         return 1
     fi
-    mkdir -p "$lock_dir" || {
-        log_err "创建并发锁目录失败: ${lock_dir}"
-        return 1
-    }
-    # 状态目录由取锁路径先创建时，必须同时收紧权限；否则 load_config 里“仅在目录不存在时 chmod 0700”永远不会执行
-    if [ "$lock_dir" = "${SETIP_DIR:-}" ]; then
+    local lock_dir_created=0
+    if [ ! -d "$lock_dir" ]; then
+        mkdir -p "$lock_dir" || {
+            log_err "创建并发锁目录失败: ${lock_dir}"
+            return 1
+        }
+        lock_dir_created=1
+    fi
+    # 仅在本次创建状态目录时收紧权限；已存在的目录尊重管理员现有配置，不被取锁动作悄悄改权限
+    if [ "$lock_dir_created" -eq 1 ] && [ "$lock_dir" = "${SETIP_DIR:-}" ]; then
         chmod 0700 "$lock_dir" 2>/dev/null || true
     fi
     if [ -L "$lock_file" ] || [ -L "${lock_file}.mkdirlock" ]; then
@@ -555,6 +559,13 @@ _apply_pf_nft_payload() {
     if _nft_table_exists ip "$PF_NFT_TABLE" && [ -s "$PF_NFT" ]; then
         cp -a "$PF_NFT" "$prev_pf_bak" 2>/dev/null && prev_pf_existed=1 || true
     fi
+    # 同步备份已落盘的规则与 DNS 状态：回滚必须同时还原内核与磁盘，否则重启会加载被否决的规则，
+    # 且 pf-refresh 会以被否决后的新状态为基线、不再自愈
+    local prev_pf_file_bak="${work_dir}/prev_pf_file.nft"
+    local prev_pf_state_bak="${work_dir}/prev_pf_state.json"
+    local had_pf_file=0 had_pf_state=0
+    [ -s "$PF_NFT" ] && cp -a "$PF_NFT" "$prev_pf_file_bak" 2>/dev/null && had_pf_file=1
+    [ -s "$PF_DNS_STATE" ] && cp -a "$PF_DNS_STATE" "$prev_pf_state_bak" 2>/dev/null && had_pf_state=1
     _run_no_lock_fd nft -f "$final_pf_nft" || {
         log_err "加载端口转发 nftables 规则失败"
         return 1
@@ -574,11 +585,21 @@ _apply_pf_nft_payload() {
         sync_systemd || post_err=1
     fi
     if [ "$post_err" -ne 0 ]; then
-        log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE}"
+        log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE} 与已落盘文件"
         if [ "$prev_pf_existed" -eq 1 ] && [ -s "$prev_pf_bak" ]; then
             _run_no_lock_fd nft -f "$prev_pf_bak" >/dev/null 2>&1 || true
         else
             _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE" >/dev/null 2>&1 || true
+        fi
+        if [ "$had_pf_file" -eq 1 ] && [ -s "$prev_pf_file_bak" ]; then
+            install -m 0644 "$prev_pf_file_bak" "$PF_NFT" >/dev/null 2>&1 || true
+        else
+            rm -f -- "$PF_NFT" 2>/dev/null || true
+        fi
+        if [ "$had_pf_state" -eq 1 ] && [ -s "$prev_pf_state_bak" ]; then
+            install -m 0644 "$prev_pf_state_bak" "$PF_DNS_STATE" >/dev/null 2>&1 || true
+        else
+            rm -f -- "$PF_DNS_STATE" 2>/dev/null || true
         fi
         return 1
     fi
@@ -2340,6 +2361,7 @@ _validate_ip_dataset_dir() {
     REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-1}" \
     REQUIRE_DISJOINT_PROVINCES="${SETIP_REQUIRE_DISJOINT_PROVINCES:-0}" \
     PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
+    PREV_MANIFEST_TS="${APPLIED_DATA_TS:-}" \
     ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
     ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-${SETIP_ALLOW_STALE_MANIFEST:-0}}" \
     SETIP_MAX_IPLIST_BYTES="$max_bytes" \
@@ -2441,7 +2463,7 @@ _probe_base_url_mirror() {
                 rm -f -- "${probe_dir}/manifest.json" 2>/dev/null || true
             fi
         fi
-        if [ "$probe_ok" -eq 1 ] && _VALIDATE_PREV_CACHE_DIR="${CACHE_DIR:-}" _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
+        if [ "$probe_ok" -eq 1 ] && _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
             rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" \
                 "${probe_dir}/manifest.json" "${probe_dir}/manifest.json.sig" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
@@ -2769,6 +2791,12 @@ sync_ip_lists() {
                 return 1
             }
         done
+        local _new_data_ts=""
+        if _new_data_ts="$(_manifest_generated_at "${cand_set_dir}/manifest.json")"; then
+            # 记录已通过验签的 manifest 时间戳，作为下一次的防回滚基线：
+            # 基线不再依赖磁盘上未验签的旧 manifest，删除 .sig 无法让重放检查失效
+            write_applied_state_field "APPLIED_DATA_TS" "$_new_data_ts" || true
+        fi
         rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
         if [ "$mode" != "force_refresh" ]; then
             _warn_if_cache_stale "${req_files[@]}"
@@ -3053,8 +3081,17 @@ _is_fw_blocked_by_unconfirmed() {
     # 非交互模式：只要存在未确认回滚标记就阻断，不因配置 hash 变化而解除。
     # 否则用户在回滚后修改规则（最常见的是补 EXTRA_ALLOW 修 SSH）会让标记立即失效，
     # 定时任务会在没有任何回滚看门狗的情况下重载规则并覆盖开机持久化文件。
-    [ -f "$unconfirmed_file" ] && return 0
-    return 1
+    [ -f "$unconfirmed_file" ] || return 1
+    local _u_hash=""
+    IFS= read -r _u_hash < "$unconfirmed_file" || true
+    _trim_var _u_hash
+    if [ -z "$_u_hash" ]; then
+        # 空标记只可能来自写入失败或外部截断，留着会让非交互 apply 永久跳过防火墙
+        log_warn "检测到空的未确认回滚标记，已自动清理: ${unconfirmed_file}"
+        rm -f -- "$unconfirmed_file" 2>/dev/null || true
+        return 1
+    fi
+    return 0
 }
 
 # 识别防火墙端口类目标（含合法端口/端口段及手改畸形纯数字/端口段，防止误归类为 NPM 组）

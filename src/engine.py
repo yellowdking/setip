@@ -2735,7 +2735,18 @@ def run_validate_dataset_mode():
     elif require_sig:
         raise SystemExit("严格验签模式要求提供 manifest.json 与 manifest.json.sig")
 
-    if manifest_ts is not None and prev_cache_str:
+    prev_ts_raw = os.environ.get("PREV_MANIFEST_TS", "").strip()
+    prev_baseline_ts = None
+    if manifest_ts is not None and prev_ts_raw:
+        # 首选基线：上次“已通过验签并应用”的 manifest 时间戳（由 .applied_state 持久化），
+        # 不依赖磁盘上未验签的旧 manifest —— 删除旧 .sig 无法让重放检查失效
+        try:
+            prev_baseline_ts = _parse_iso_utc_ts(prev_ts_raw)
+        except Exception:
+            prev_baseline_ts = None
+    elif manifest_ts is not None and prev_cache_str:
+        # 兜底（首次升级、尚无 APPLIED_DATA_TS 时）：读缓存内旧 manifest，但仍要求签名有效；
+        # 签名缺失/无效时不再静默放行，而是拒绝以免形成“删签名即绕过”的路径
         prev_mf = Path(prev_cache_str) / "manifest.json"
         if prev_mf.is_file():
             baseline_ok = False
@@ -2746,8 +2757,6 @@ def run_validate_dataset_mode():
                 prev_bytes = None
             if prev_bytes is not None:
                 if require_sig and data_pubkey:
-                    # 防回滚基线本身必须先验签：否则能写缓存者可伪造旧的未来时间戳阻断合法更新，
-                    # 或写坏旧 manifest 让基线比较静默失效
                     try:
                         prev_sig_path = Path(prev_cache_str) / "manifest.json.sig"
                         prev_sig = _parse_ed25519_bytes(
@@ -2759,9 +2768,9 @@ def run_validate_dataset_mode():
                     except Exception:
                         baseline_ok = False
                     if not baseline_ok:
-                        print(
-                            "[WARN] 本地缓存 manifest.json 签名无效或缺失，已跳过防回滚基线比较",
-                            file=sys.stderr,
+                        raise SystemExit(
+                            "本地缓存 manifest.json 签名无效或缺失，无法建立防回滚基线"
+                            "（如确认可丢弃缓存，请删除缓存目录后重试）"
                         )
                 else:
                     baseline_ok = True
@@ -2769,15 +2778,12 @@ def run_validate_dataset_mode():
                 try:
                     prev_obj = json.loads(prev_bytes.decode("utf-8"))
                     if isinstance(prev_obj, dict) and "generated_at" in prev_obj:
-                        prev_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
-                        if manifest_ts < prev_ts:
-                            raise SystemExit(
-                                "manifest.json generated_at 早于本地已缓存版本，拒绝重放回滚"
-                            )
-                except SystemExit:
-                    raise
+                        prev_baseline_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
                 except Exception:
-                    pass
+                    prev_baseline_ts = None
+
+    if prev_baseline_ts is not None and manifest_ts is not None and manifest_ts < prev_baseline_ts:
+        raise SystemExit("manifest.json generated_at 早于本地已应用版本，拒绝重放回滚")
 
     loaded_names = set()
     total_lines = 0

@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.2"
+SETIP_VERSION="2.5.3"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -597,18 +597,35 @@ _write_file_atomic() {
 # 用于 uninstall 的 rm -rf 与 self-update 的覆盖写入；validate_safe_path 的黑名单不含 /etc 全树，
 # 单靠它时 SETIP_DIR=/etc/nginx 这类环境变量误设会直接删掉系统配置目录
 _destructive_target_reason() {
-    local _dtr_p="${1:-}"
-    [ -n "$_dtr_p" ] || return 1
-    case "$_dtr_p" in
-        /root/geoip) return 1 ;;
-        /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run)
-            printf '受保护的系统根目录'; return 0 ;;
-        /etc/*) printf '/etc 下的系统配置'; return 0 ;;
-        /boot/*|/proc/*|/sys/*|/dev/*|/run/*) printf '内核或运行时目录'; return 0 ;;
-        /usr/lib*|/usr/share*|/usr/include*|/usr/local/lib*) printf '系统库或共享目录'; return 0 ;;
-        /var/lib/*|/var/log/*|/var/spool/*|/var/run/*) printf '系统数据目录'; return 0 ;;
-        /root/*) printf '/root 下的敏感路径'; return 0 ;;
-    esac
+    local _dtr_raw="${1:-}"
+    [ -n "$_dtr_raw" ] || return 1
+    # 归一化：折叠重复斜杠与尾部斜杠，并对已存在的符号链接取真实路径，
+    # 否则 //etc/nginx 或指向 /etc 的链接可以绕过下面的前缀匹配
+    local _dtr_p=""
+    _dtr_p="$(printf '%s' "$_dtr_raw" | sed -e 's://*:/:g')"
+    while [ "${#_dtr_p}" -gt 1 ] && [ "${_dtr_p%/}" != "$_dtr_p" ]; do
+        _dtr_p="${_dtr_p%/}"
+    done
+    local _dtr_real=""
+    if command -v realpath >/dev/null 2>&1; then
+        _dtr_real="$(realpath -m -- "$_dtr_p" 2>/dev/null || true)"
+    fi
+    [ -n "$_dtr_real" ] || _dtr_real="$_dtr_p"
+    local _dtr_check=""
+    for _dtr_check in "$_dtr_p" "$_dtr_real"; do
+        if [ "$_dtr_check" = "/root/geoip" ]; then
+            continue
+        fi
+        case "$_dtr_check" in
+            /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run)
+                printf '受保护的系统根目录'; return 0 ;;
+            /etc/*) printf '/etc 下的系统配置'; return 0 ;;
+            /boot/*|/proc/*|/sys/*|/dev/*|/run/*) printf '内核或运行时目录'; return 0 ;;
+            /usr/lib*|/usr/share*|/usr/include*|/usr/local/lib*) printf '系统库或共享目录'; return 0 ;;
+            /var/lib/*|/var/log/*|/var/spool/*|/var/run/*|/var/www|/var/www/*) printf '系统数据目录'; return 0 ;;
+            /root/*) printf '/root 下的敏感路径'; return 0 ;;
+        esac
+    done
     return 1
 }
 
@@ -2879,6 +2896,25 @@ compute_module_hash() {
     printf '%s\n' "$payload" | _hash_stdin_sha256
 }
 
+_manifest_generated_at() {
+    local _mga_file="${1:-}"
+    [ -f "$_mga_file" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$_mga_file" <<'PY'
+import json
+import sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(1)
+ts = data.get("generated_at")
+if not isinstance(ts, str) or not ts.strip():
+    sys.exit(1)
+print(ts.strip())
+PY
+}
+
 compute_cache_fingerprint() {
     local eff_url="${RUNTIME_BASE_URL:-${BASE_URL:-}}"
     eff_url="${eff_url%/}"
@@ -2926,6 +2962,7 @@ read_applied_state() {
     APPLIED_SSH_POLICY_HASH=""
     APPLIED_FW_CACHE_HASH=""
     APPLIED_NPM_CACHE_HASH=""
+    APPLIED_DATA_TS=""
     APPLIED_AT=""
     if [ ! -f "$APPLIED_STATE_FILE" ] || [ ! -r "$APPLIED_STATE_FILE" ] || [ -L "$APPLIED_STATE_FILE" ]; then
         return 0
@@ -2954,6 +2991,7 @@ read_applied_state() {
                     APPLIED_FW_CACHE_HASH) APPLIED_FW_CACHE_HASH="$val" ;;
                     APPLIED_NPM_CACHE_HASH) APPLIED_NPM_CACHE_HASH="$val" ;;
                     APPLIED_AT) APPLIED_AT="$val" ;;
+                    APPLIED_DATA_TS) APPLIED_DATA_TS="$val" ;;
                 esac
                 ;;
         esac
@@ -2982,6 +3020,9 @@ write_applied_state_field() {
                 APPLIED_AT="$val"
                 explicit_at=1
                 ;;
+            APPLIED_DATA_TS|data_ts)
+                APPLIED_DATA_TS="$val"
+                ;;
             *) return 1 ;;
         esac
     done
@@ -3002,6 +3043,7 @@ write_applied_state_field() {
         printf 'APPLIED_SSH_POLICY_HASH="%s"\n' "$(escape_conf_val "$APPLIED_SSH_POLICY_HASH")"
         printf 'APPLIED_FW_CACHE_HASH="%s"\n' "$(escape_conf_val "$APPLIED_FW_CACHE_HASH")"
         printf 'APPLIED_NPM_CACHE_HASH="%s"\n' "$(escape_conf_val "$APPLIED_NPM_CACHE_HASH")"
+        printf 'APPLIED_DATA_TS="%s"\n' "$(escape_conf_val "${APPLIED_DATA_TS:-}")"
         printf 'APPLIED_AT="%s"\n' "$(escape_conf_val "$APPLIED_AT")"
     } > "$tmp_state"; then
         rm -f -- "$tmp_state"

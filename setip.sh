@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.2"
+SETIP_VERSION="2.5.3"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -597,18 +597,35 @@ _write_file_atomic() {
 # 用于 uninstall 的 rm -rf 与 self-update 的覆盖写入；validate_safe_path 的黑名单不含 /etc 全树，
 # 单靠它时 SETIP_DIR=/etc/nginx 这类环境变量误设会直接删掉系统配置目录
 _destructive_target_reason() {
-    local _dtr_p="${1:-}"
-    [ -n "$_dtr_p" ] || return 1
-    case "$_dtr_p" in
-        /root/geoip) return 1 ;;
-        /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run)
-            printf '受保护的系统根目录'; return 0 ;;
-        /etc/*) printf '/etc 下的系统配置'; return 0 ;;
-        /boot/*|/proc/*|/sys/*|/dev/*|/run/*) printf '内核或运行时目录'; return 0 ;;
-        /usr/lib*|/usr/share*|/usr/include*|/usr/local/lib*) printf '系统库或共享目录'; return 0 ;;
-        /var/lib/*|/var/log/*|/var/spool/*|/var/run/*) printf '系统数据目录'; return 0 ;;
-        /root/*) printf '/root 下的敏感路径'; return 0 ;;
-    esac
+    local _dtr_raw="${1:-}"
+    [ -n "$_dtr_raw" ] || return 1
+    # 归一化：折叠重复斜杠与尾部斜杠，并对已存在的符号链接取真实路径，
+    # 否则 //etc/nginx 或指向 /etc 的链接可以绕过下面的前缀匹配
+    local _dtr_p=""
+    _dtr_p="$(printf '%s' "$_dtr_raw" | sed -e 's://*:/:g')"
+    while [ "${#_dtr_p}" -gt 1 ] && [ "${_dtr_p%/}" != "$_dtr_p" ]; do
+        _dtr_p="${_dtr_p%/}"
+    done
+    local _dtr_real=""
+    if command -v realpath >/dev/null 2>&1; then
+        _dtr_real="$(realpath -m -- "$_dtr_p" 2>/dev/null || true)"
+    fi
+    [ -n "$_dtr_real" ] || _dtr_real="$_dtr_p"
+    local _dtr_check=""
+    for _dtr_check in "$_dtr_p" "$_dtr_real"; do
+        if [ "$_dtr_check" = "/root/geoip" ]; then
+            continue
+        fi
+        case "$_dtr_check" in
+            /|/etc|/usr|/var|/bin|/sbin|/lib|/lib64|/boot|/root|/home|/opt|/tmp|/proc|/sys|/dev|/run)
+                printf '受保护的系统根目录'; return 0 ;;
+            /etc/*) printf '/etc 下的系统配置'; return 0 ;;
+            /boot/*|/proc/*|/sys/*|/dev/*|/run/*) printf '内核或运行时目录'; return 0 ;;
+            /usr/lib*|/usr/share*|/usr/include*|/usr/local/lib*) printf '系统库或共享目录'; return 0 ;;
+            /var/lib/*|/var/log/*|/var/spool/*|/var/run/*|/var/www|/var/www/*) printf '系统数据目录'; return 0 ;;
+            /root/*) printf '/root 下的敏感路径'; return 0 ;;
+        esac
+    done
     return 1
 }
 
@@ -2879,6 +2896,25 @@ compute_module_hash() {
     printf '%s\n' "$payload" | _hash_stdin_sha256
 }
 
+_manifest_generated_at() {
+    local _mga_file="${1:-}"
+    [ -f "$_mga_file" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$_mga_file" <<'PY'
+import json
+import sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(1)
+ts = data.get("generated_at")
+if not isinstance(ts, str) or not ts.strip():
+    sys.exit(1)
+print(ts.strip())
+PY
+}
+
 compute_cache_fingerprint() {
     local eff_url="${RUNTIME_BASE_URL:-${BASE_URL:-}}"
     eff_url="${eff_url%/}"
@@ -2926,6 +2962,7 @@ read_applied_state() {
     APPLIED_SSH_POLICY_HASH=""
     APPLIED_FW_CACHE_HASH=""
     APPLIED_NPM_CACHE_HASH=""
+    APPLIED_DATA_TS=""
     APPLIED_AT=""
     if [ ! -f "$APPLIED_STATE_FILE" ] || [ ! -r "$APPLIED_STATE_FILE" ] || [ -L "$APPLIED_STATE_FILE" ]; then
         return 0
@@ -2954,6 +2991,7 @@ read_applied_state() {
                     APPLIED_FW_CACHE_HASH) APPLIED_FW_CACHE_HASH="$val" ;;
                     APPLIED_NPM_CACHE_HASH) APPLIED_NPM_CACHE_HASH="$val" ;;
                     APPLIED_AT) APPLIED_AT="$val" ;;
+                    APPLIED_DATA_TS) APPLIED_DATA_TS="$val" ;;
                 esac
                 ;;
         esac
@@ -2982,6 +3020,9 @@ write_applied_state_field() {
                 APPLIED_AT="$val"
                 explicit_at=1
                 ;;
+            APPLIED_DATA_TS|data_ts)
+                APPLIED_DATA_TS="$val"
+                ;;
             *) return 1 ;;
         esac
     done
@@ -3002,6 +3043,7 @@ write_applied_state_field() {
         printf 'APPLIED_SSH_POLICY_HASH="%s"\n' "$(escape_conf_val "$APPLIED_SSH_POLICY_HASH")"
         printf 'APPLIED_FW_CACHE_HASH="%s"\n' "$(escape_conf_val "$APPLIED_FW_CACHE_HASH")"
         printf 'APPLIED_NPM_CACHE_HASH="%s"\n' "$(escape_conf_val "$APPLIED_NPM_CACHE_HASH")"
+        printf 'APPLIED_DATA_TS="%s"\n' "$(escape_conf_val "${APPLIED_DATA_TS:-}")"
         printf 'APPLIED_AT="%s"\n' "$(escape_conf_val "$APPLIED_AT")"
     } > "$tmp_state"; then
         rm -f -- "$tmp_state"
@@ -3212,12 +3254,16 @@ _acquire_setip_lock() {
         log_err "安全校验失败：并发锁目录不能为符号链接: ${lock_dir}"
         return 1
     fi
-    mkdir -p "$lock_dir" || {
-        log_err "创建并发锁目录失败: ${lock_dir}"
-        return 1
-    }
-    # 状态目录由取锁路径先创建时，必须同时收紧权限；否则 load_config 里“仅在目录不存在时 chmod 0700”永远不会执行
-    if [ "$lock_dir" = "${SETIP_DIR:-}" ]; then
+    local lock_dir_created=0
+    if [ ! -d "$lock_dir" ]; then
+        mkdir -p "$lock_dir" || {
+            log_err "创建并发锁目录失败: ${lock_dir}"
+            return 1
+        }
+        lock_dir_created=1
+    fi
+    # 仅在本次创建状态目录时收紧权限；已存在的目录尊重管理员现有配置，不被取锁动作悄悄改权限
+    if [ "$lock_dir_created" -eq 1 ] && [ "$lock_dir" = "${SETIP_DIR:-}" ]; then
         chmod 0700 "$lock_dir" 2>/dev/null || true
     fi
     if [ -L "$lock_file" ] || [ -L "${lock_file}.mkdirlock" ]; then
@@ -3727,6 +3773,13 @@ _apply_pf_nft_payload() {
     if _nft_table_exists ip "$PF_NFT_TABLE" && [ -s "$PF_NFT" ]; then
         cp -a "$PF_NFT" "$prev_pf_bak" 2>/dev/null && prev_pf_existed=1 || true
     fi
+    # 同步备份已落盘的规则与 DNS 状态：回滚必须同时还原内核与磁盘，否则重启会加载被否决的规则，
+    # 且 pf-refresh 会以被否决后的新状态为基线、不再自愈
+    local prev_pf_file_bak="${work_dir}/prev_pf_file.nft"
+    local prev_pf_state_bak="${work_dir}/prev_pf_state.json"
+    local had_pf_file=0 had_pf_state=0
+    [ -s "$PF_NFT" ] && cp -a "$PF_NFT" "$prev_pf_file_bak" 2>/dev/null && had_pf_file=1
+    [ -s "$PF_DNS_STATE" ] && cp -a "$PF_DNS_STATE" "$prev_pf_state_bak" 2>/dev/null && had_pf_state=1
     _run_no_lock_fd nft -f "$final_pf_nft" || {
         log_err "加载端口转发 nftables 规则失败"
         return 1
@@ -3746,11 +3799,21 @@ _apply_pf_nft_payload() {
         sync_systemd || post_err=1
     fi
     if [ "$post_err" -ne 0 ]; then
-        log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE}"
+        log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE} 与已落盘文件"
         if [ "$prev_pf_existed" -eq 1 ] && [ -s "$prev_pf_bak" ]; then
             _run_no_lock_fd nft -f "$prev_pf_bak" >/dev/null 2>&1 || true
         else
             _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE" >/dev/null 2>&1 || true
+        fi
+        if [ "$had_pf_file" -eq 1 ] && [ -s "$prev_pf_file_bak" ]; then
+            install -m 0644 "$prev_pf_file_bak" "$PF_NFT" >/dev/null 2>&1 || true
+        else
+            rm -f -- "$PF_NFT" 2>/dev/null || true
+        fi
+        if [ "$had_pf_state" -eq 1 ] && [ -s "$prev_pf_state_bak" ]; then
+            install -m 0644 "$prev_pf_state_bak" "$PF_DNS_STATE" >/dev/null 2>&1 || true
+        else
+            rm -f -- "$PF_DNS_STATE" 2>/dev/null || true
         fi
         return 1
     fi
@@ -5512,6 +5575,7 @@ _validate_ip_dataset_dir() {
     REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-1}" \
     REQUIRE_DISJOINT_PROVINCES="${SETIP_REQUIRE_DISJOINT_PROVINCES:-0}" \
     PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
+    PREV_MANIFEST_TS="${APPLIED_DATA_TS:-}" \
     ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
     ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-${SETIP_ALLOW_STALE_MANIFEST:-0}}" \
     SETIP_MAX_IPLIST_BYTES="$max_bytes" \
@@ -5613,7 +5677,7 @@ _probe_base_url_mirror() {
                 rm -f -- "${probe_dir}/manifest.json" 2>/dev/null || true
             fi
         fi
-        if [ "$probe_ok" -eq 1 ] && _VALIDATE_PREV_CACHE_DIR="${CACHE_DIR:-}" _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
+        if [ "$probe_ok" -eq 1 ] && _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
             rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" \
                 "${probe_dir}/manifest.json" "${probe_dir}/manifest.json.sig" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
@@ -5941,6 +6005,12 @@ sync_ip_lists() {
                 return 1
             }
         done
+        local _new_data_ts=""
+        if _new_data_ts="$(_manifest_generated_at "${cand_set_dir}/manifest.json")"; then
+            # 记录已通过验签的 manifest 时间戳，作为下一次的防回滚基线：
+            # 基线不再依赖磁盘上未验签的旧 manifest，删除 .sig 无法让重放检查失效
+            write_applied_state_field "APPLIED_DATA_TS" "$_new_data_ts" || true
+        fi
         rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
         if [ "$mode" != "force_refresh" ]; then
             _warn_if_cache_stale "${req_files[@]}"
@@ -8728,7 +8798,18 @@ def run_validate_dataset_mode():
     elif require_sig:
         raise SystemExit("严格验签模式要求提供 manifest.json 与 manifest.json.sig")
 
-    if manifest_ts is not None and prev_cache_str:
+    prev_ts_raw = os.environ.get("PREV_MANIFEST_TS", "").strip()
+    prev_baseline_ts = None
+    if manifest_ts is not None and prev_ts_raw:
+        # 首选基线：上次“已通过验签并应用”的 manifest 时间戳（由 .applied_state 持久化），
+        # 不依赖磁盘上未验签的旧 manifest —— 删除旧 .sig 无法让重放检查失效
+        try:
+            prev_baseline_ts = _parse_iso_utc_ts(prev_ts_raw)
+        except Exception:
+            prev_baseline_ts = None
+    elif manifest_ts is not None and prev_cache_str:
+        # 兜底（首次升级、尚无 APPLIED_DATA_TS 时）：读缓存内旧 manifest，但仍要求签名有效；
+        # 签名缺失/无效时不再静默放行，而是拒绝以免形成“删签名即绕过”的路径
         prev_mf = Path(prev_cache_str) / "manifest.json"
         if prev_mf.is_file():
             baseline_ok = False
@@ -8739,8 +8820,6 @@ def run_validate_dataset_mode():
                 prev_bytes = None
             if prev_bytes is not None:
                 if require_sig and data_pubkey:
-                    # 防回滚基线本身必须先验签：否则能写缓存者可伪造旧的未来时间戳阻断合法更新，
-                    # 或写坏旧 manifest 让基线比较静默失效
                     try:
                         prev_sig_path = Path(prev_cache_str) / "manifest.json.sig"
                         prev_sig = _parse_ed25519_bytes(
@@ -8752,9 +8831,9 @@ def run_validate_dataset_mode():
                     except Exception:
                         baseline_ok = False
                     if not baseline_ok:
-                        print(
-                            "[WARN] 本地缓存 manifest.json 签名无效或缺失，已跳过防回滚基线比较",
-                            file=sys.stderr,
+                        raise SystemExit(
+                            "本地缓存 manifest.json 签名无效或缺失，无法建立防回滚基线"
+                            "（如确认可丢弃缓存，请删除缓存目录后重试）"
                         )
                 else:
                     baseline_ok = True
@@ -8762,15 +8841,12 @@ def run_validate_dataset_mode():
                 try:
                     prev_obj = json.loads(prev_bytes.decode("utf-8"))
                     if isinstance(prev_obj, dict) and "generated_at" in prev_obj:
-                        prev_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
-                        if manifest_ts < prev_ts:
-                            raise SystemExit(
-                                "manifest.json generated_at 早于本地已缓存版本，拒绝重放回滚"
-                            )
-                except SystemExit:
-                    raise
+                        prev_baseline_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
                 except Exception:
-                    pass
+                    prev_baseline_ts = None
+
+    if prev_baseline_ts is not None and manifest_ts is not None and manifest_ts < prev_baseline_ts:
+        raise SystemExit("manifest.json generated_at 早于本地已应用版本，拒绝重放回滚")
 
     loaded_names = set()
     total_lines = 0
@@ -9127,8 +9203,17 @@ _is_fw_blocked_by_unconfirmed() {
     # 非交互模式：只要存在未确认回滚标记就阻断，不因配置 hash 变化而解除。
     # 否则用户在回滚后修改规则（最常见的是补 EXTRA_ALLOW 修 SSH）会让标记立即失效，
     # 定时任务会在没有任何回滚看门狗的情况下重载规则并覆盖开机持久化文件。
-    [ -f "$unconfirmed_file" ] && return 0
-    return 1
+    [ -f "$unconfirmed_file" ] || return 1
+    local _u_hash=""
+    IFS= read -r _u_hash < "$unconfirmed_file" || true
+    _trim_var _u_hash
+    if [ -z "$_u_hash" ]; then
+        # 空标记只可能来自写入失败或外部截断，留着会让非交互 apply 永久跳过防火墙
+        log_warn "检测到空的未确认回滚标记，已自动清理: ${unconfirmed_file}"
+        rm -f -- "$unconfirmed_file" 2>/dev/null || true
+        return 1
+    fi
+    return 0
 }
 
 # 识别防火墙端口类目标（含合法端口/端口段及手改畸形纯数字/端口段，防止误归类为 NPM 组）
