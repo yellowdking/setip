@@ -368,6 +368,15 @@ class TestSyncIpData(unittest.TestCase):
         self.assertFalse(ok_strict)
         self.assertTrue(ok_lenient)
 
+        # 6) Forged future commit timestamp (> 24h in future) must be rejected
+        import contextlib, io, json as _json
+        future_iso = (sync_ip_data.dt.datetime.now(sync_ip_data.dt.timezone.utc) + sync_ip_data.dt.timedelta(days=5)).isoformat()
+        fake_resp = io.BytesIO(_json.dumps([{"commit": {"committer": {"date": future_iso}}}]).encode("utf-8"))
+        with mock.patch.object(sync_ip_data, "_open_https_url", return_value=contextlib.nullcontext(fake_resp)):
+            ok_future, msg_future = sync_ip_data.check_metowolf_freshness(30)
+        self.assertFalse(ok_future)
+        self.assertIn("future", msg_future)
+
     def test_validate_dataset_rejects_bogon_canary_and_subset_violations(self) -> None:
         # 1) Foreign DNS canary 8.8.8.0/24 injected into Guangxi must fail validate_dataset
         ds_canary = _make_synthetic_dataset()

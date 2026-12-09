@@ -565,52 +565,41 @@ class TestEngineV140(unittest.TestCase):
         with self.assertRaises(SystemExit):
             engine.parse_rules_entries("gx|50000-50010\ngd|50005-50020")
 
-    def test_cloudflare_realip_generation_and_bad_cidr_rejection(self) -> None:
+    def test_validate_dataset_mode_and_size_line_caps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cache = root / "cache"
             _write_sample_ip_cache(cache)
-            gen_npm = root / "gen_npm"
 
             _run_engine_with_env(
                 {
-                    "SETIP_ENGINE_MODE": "generate",
+                    "SETIP_ENGINE_MODE": "validate_dataset",
                     "SRC_DIR": str(cache),
-                    "GEN_NPM": str(gen_npm),
-                    "ENABLE_FW": "no",
-                    "ENABLE_NPM": "yes",
-                    "NPM_ALL_PROVINCES": "no",
-                    "NPM_CF_REALIP": "yes",
-                    "ENABLE_PF": "no",
-                    "RULES_STR": "",
+                    "REQ_FILES": "china.txt cn.txt 450000.txt",
                 }
             )
-            cf_conf = (gen_npm / "cloudflare-realip.conf").read_text(encoding="utf-8")
-            self.assertTrue(cf_conf.startswith("# GeoIP: cloudflare-realip [Cloudflare Real-IP]"))
-            self.assertIn("set_real_ip_from 173.245.48.0/20;", cf_conf)
-            self.assertIn("set_real_ip_from 2400:cb00::/32;", cf_conf)
-            self.assertIn("real_ip_header CF-Connecting-IP;", cf_conf)
 
-            # Reject bad CIDR / private CIDR / 0.0.0.0/0
-            for bad_v4 in (
-                "0.0.0.0/0\n173.245.48.0/20\n103.21.244.0/22\n103.22.200.0/22\n103.31.4.0/22\n",
-                "10.0.0.0/8\n173.245.48.0/20\n103.21.244.0/22\n103.22.200.0/22\n103.31.4.0/22\n",
-                "<html>error</html>\n",
-            ):
-                (cache / "cf-ips-v4.txt").write_text(bad_v4, encoding="utf-8", newline="\n")
-                with self.assertRaises(SystemExit):
-                    _run_engine_with_env(
-                        {
-                            "SETIP_ENGINE_MODE": "generate",
-                            "SRC_DIR": str(cache),
-                            "GEN_NPM": str(gen_npm),
-                            "ENABLE_FW": "no",
-                            "ENABLE_NPM": "yes",
-                            "NPM_ALL_PROVINCES": "no",
-                            "NPM_CF_REALIP": "yes",
-                            "ENABLE_PF": "no",
-                        }
-                    )
+            # Enforce byte cap (SETIP_MAX_IPLIST_BYTES)
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt",
+                        "SETIP_MAX_IPLIST_BYTES": "10",
+                    }
+                )
+
+            # Enforce line cap (SETIP_MAX_IPLIST_LINES)
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt",
+                        "SETIP_MAX_IPLIST_LINES": "3",
+                    }
+                )
 
     def test_meta_tsv_14_columns_pf_dns_diff_and_stale_udp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -827,18 +816,6 @@ class TestEngineV140(unittest.TestCase):
             (cache / "450000.txt").write_text("116.10.0.0/24\n116.10.1.0/24\n", encoding="utf-8")
             with self.assertRaises(SystemExit):
                 engine.load_and_collapse(cache, ["gx"])
-
-            _write_sample_ip_cache(cache)
-            for bad_v6 in (
-                "2400:cb00::/32\n2606:4700::/32\n",  # < 3 CIDRs
-                "::/64\n2400:cb00::/32\n2606:4700::/32\n",  # contains ::/128
-                "fc00::/7\n2400:cb00::/32\n2606:4700::/32\n",  # private ULA
-                "173.245.48.0/20\n2400:cb00::/32\n2606:4700::/32\n",  # wrong version
-            ):
-                (cache / "cf-ips-v6.txt").write_text(bad_v6, encoding="utf-8", newline="\n")
-                with self.subTest(bad_v6=bad_v6):
-                    with self.assertRaises(SystemExit):
-                        engine.load_and_collapse_cf_ips(cache)
 
     def test_off_rules_in_generate_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

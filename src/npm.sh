@@ -528,10 +528,46 @@ _find_native_nginx_bin() {
     return 1
 }
 
-_has_live_npm_or_nginx_runtime() {
-    _resolve_npm_effective_vars
-    local rt="$_EFF_NPM_RUNTIME"
-    local ct="$_EFF_NPM_CONTAINER"
+_is_native_nginx_process_running() {
+    if [ -n "${SETIP_MOCK_NATIVE_NGINX_RUNNING:-}" ]; then
+        [ "$SETIP_MOCK_NATIVE_NGINX_RUNNING" = "1" ]
+        return $?
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        if pgrep -x 'nginx|openresty' >/dev/null 2>&1 || pgrep -x nginx >/dev/null 2>&1 || pgrep -x openresty >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    local pf="" pid="" comm_f="" comm_v=""
+    for pf in /run/nginx.pid /var/run/nginx.pid /www/server/nginx/logs/nginx.pid /usr/local/openresty/nginx/logs/nginx.pid /opt/1panel/apps/openresty/openresty/logs/nginx.pid; do
+        if [ -r "$pf" ] && [ ! -L "$pf" ]; then
+            IFS= read -r pid < "$pf" 2>/dev/null || true
+            pid="${pid//[[:space:]]/}"
+            if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+                return 0
+            fi
+        fi
+    done
+    local ng_was=0
+    shopt -q nullglob && ng_was=1
+    shopt -s nullglob
+    for comm_f in /proc/[0-9]*/comm; do
+        if [ -r "$comm_f" ]; then
+            IFS= read -r comm_v < "$comm_f" 2>/dev/null || true
+            comm_v="${comm_v%$'\r'}"
+            if [ "$comm_v" = "nginx" ] || [ "$comm_v" = "openresty" ]; then
+                [ "$ng_was" -eq 0 ] && shopt -u nullglob
+                return 0
+            fi
+        fi
+    done
+    [ "$ng_was" -eq 0 ] && shopt -u nullglob
+    return 1
+}
+
+_has_live_npm_or_nginx_runtime_for() {
+    local rt="${1:-}"
+    local ct="${2:-}"
     if [ "$rt" = "docker" ] || [ "$rt" = "podman" ]; then
         [ -n "$ct" ] \
             && validate_npm_container "$ct" "$rt" \
@@ -539,10 +575,15 @@ _has_live_npm_or_nginx_runtime() {
             && _run_no_lock_fd "$rt" inspect -f '{{.State.Running}}' "$ct" 2>/dev/null | grep -qx true
         return $?
     elif [ "$rt" = "native" ]; then
-        _find_native_nginx_bin >/dev/null 2>&1
+        _find_native_nginx_bin >/dev/null 2>&1 && _is_native_nginx_process_running
         return $?
     fi
     return 1
+}
+
+_has_live_npm_or_nginx_runtime() {
+    _resolve_npm_effective_vars
+    _has_live_npm_or_nginx_runtime_for "$_EFF_NPM_RUNTIME" "$_EFF_NPM_CONTAINER"
 }
 
 _reload_effective_npm_nginx() {
@@ -574,18 +615,22 @@ _reload_effective_npm_nginx() {
         return 4
     elif [ "$rt" = "native" ]; then
         local nginx_bin=""
-        if nginx_bin="$(_find_native_nginx_bin)"; then
-            if ! _run_no_lock_fd "$nginx_bin" -t; then
-                return 2
-            fi
-            if ! _run_no_lock_fd "$nginx_bin" -s reload 2>/dev/null; then
-                return 3
-            fi
-            log_ok "原生 Nginx 配置校验通过并已重载"
-            return 0
+        if ! nginx_bin="$(_find_native_nginx_bin)"; then
+            log_err "未检测到本机 nginx 可执行程序，NPM 规则无法生效"
+            return 4
         fi
-        log_err "未检测到本机 nginx 可执行程序，NPM 规则无法生效"
-        return 4
+        if ! _is_native_nginx_process_running; then
+            log_err "未检测到运行中的本机 Nginx 进程，NPM 规则尚未重载生效"
+            return 4
+        fi
+        if ! _run_no_lock_fd "$nginx_bin" -t; then
+            return 2
+        fi
+        if ! _run_no_lock_fd "$nginx_bin" -s reload 2>/dev/null; then
+            return 3
+        fi
+        log_ok "原生 Nginx 配置校验通过并已重载"
+        return 0
     fi
     log_err "未检测到运行中的 NPM 容器或本机 Nginx 环境，NPM 规则无法生效"
     return 4
@@ -613,6 +658,23 @@ deploy_npm_confs() {
         return 1
     fi
 
+    # shellcheck disable=SC2034
+    NPM_LAST_DEPLOY_RELOADED=0
+    NPM_LAST_REMOVED_CONFS=()
+    NPM_LAST_RETAINED_CONFS=()
+
+    # 改盘前先确认存在运行中的 NPM 容器或本机 Nginx 进程，防止无运行时先改写磁盘却报告失败
+    if ! _has_live_npm_or_nginx_runtime_for "$runtime" "$container"; then
+        if [ "$runtime" = "docker" ] || [ "$runtime" = "podman" ]; then
+            log_err "未检测到运行中的 ${runtime} 容器 '${container}'，已中止部署以保持磁盘状态一致"
+        elif [ "$runtime" = "native" ]; then
+            log_err "未检测到运行中的本机 Nginx 进程或可执行文件，已中止部署以保持磁盘状态一致"
+        else
+            log_err "未检测到运行中的 NPM 容器或本机 Nginx 环境，已中止部署"
+        fi
+        return 1
+    fi
+
     local target_dir_created=0
     if [ ! -d "$target_out_dir" ]; then
         target_dir_created=1
@@ -621,10 +683,6 @@ deploy_npm_confs() {
     if [ "$target_dir_created" -eq 1 ]; then
         chmod 0755 "$target_out_dir" 2>/dev/null || true
     fi
-    # shellcheck disable=SC2034
-    NPM_LAST_DEPLOY_RELOADED=0
-    NPM_LAST_REMOVED_CONFS=()
-    NPM_LAST_RETAINED_CONFS=()
 
     # 收集当前已有文件与待部署文件（调用其他函数前先恢复 nullglob 状态）
     local ng_was_set=0
@@ -675,13 +733,14 @@ deploy_npm_confs() {
         done
         if [ "$all_unchanged" -eq 1 ]; then
             if [ "$runtime" = "docker" ] || [ "$runtime" = "podman" ]; then
-                if ! { [ -n "$container" ] && validate_npm_container "$container" "$runtime" && command -v "$runtime" >/dev/null 2>&1 && _run_no_lock_fd "$runtime" inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -qx true; }; then
-                    log_err "未检测到运行中的 ${runtime} 容器 '${container}'，NPM 规则尚未生效"
+                if ! _run_no_lock_fd "$runtime" exec "$container" nginx -t >/dev/null 2>&1; then
+                    log_err "NPM (${runtime}:${container}) 当前 Nginx 配置校验未通过"
                     return 1
                 fi
             elif [ "$runtime" = "native" ]; then
-                if ! _find_native_nginx_bin >/dev/null 2>&1; then
-                    log_err "未检测到本机 nginx 可执行程序，NPM 规则无法生效"
+                local _unchg_ngx=""
+                if ! _unchg_ngx="$(_find_native_nginx_bin)" || ! _is_native_nginx_process_running || ! _run_no_lock_fd "$_unchg_ngx" -t >/dev/null 2>&1; then
+                    log_err "本机 Nginx 未运行或当前配置校验未通过"
                     return 1
                 fi
             else
@@ -695,7 +754,6 @@ deploy_npm_confs() {
                 [ -n "$detected_new_include_prefix" ] && NPM_INCLUDE_PREFIX="$detected_new_include_prefix"
                 save_config || true
             fi
-            _cleanup_stale_npm_backups
             log_ok "NPM 规则无变更，跳过重载"
             return 0
         fi
@@ -810,14 +868,25 @@ deploy_npm_confs() {
         _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
             "Nginx 配置校验失败，正在自动回滚 ${target_out_dir} ..." \
             "已回滚到之前的 NPM 规则文件，请检查 NPM 配置"
+        [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
+        NPM_LAST_REMOVED_CONFS=()
+        NPM_LAST_RETAINED_CONFS=()
         return 1
     elif [ "$reload_rc" -eq 3 ]; then
         _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
             "Nginx 重载失败，正在自动回滚 ${target_out_dir} ..." \
             "已回滚到之前的 NPM 规则文件，请检查 NPM/Nginx 进程状态"
+        [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
+        NPM_LAST_REMOVED_CONFS=()
+        NPM_LAST_RETAINED_CONFS=()
         return 1
     else
-        # reload_rc == 4: 无运行中的容器或本机未安装 nginx，不标记为已生效并返回非零
+        _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
+            "部署期间 NPM/Nginx 运行时不可用，正在自动回滚 ${target_out_dir} ..." \
+            "已回滚到之前的 NPM 规则文件"
+        [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
+        NPM_LAST_REMOVED_CONFS=()
+        NPM_LAST_RETAINED_CONFS=()
         # shellcheck disable=SC2034
         NPM_LAST_DEPLOY_RELOADED=0
         return 1
@@ -834,7 +903,6 @@ deploy_npm_confs() {
         save_config || true
     fi
 
-    _cleanup_stale_npm_backups
     return 0
 }
 
@@ -870,13 +938,13 @@ remove_specific_npm_confs() {
         log_err "NPM_OUT_DIR 无效或为受保护目录: '${target_out_dir}'"
         return 1
     fi
-    if [ ! -d "$target_out_dir" ]; then
-        if _has_live_npm_or_nginx_runtime; then
-            NPM_LAST_DEPLOY_RELOADED=1
-            return 0
-        fi
-        log_err "未检测到运行中的 NPM 容器或本机 Nginx 环境"
+    if ! _has_live_npm_or_nginx_runtime_for "$runtime" "$container"; then
+        log_err "未检测到运行中的 NPM 容器或本机 Nginx 进程"
         return 1
+    fi
+    if [ ! -d "$target_out_dir" ]; then
+        NPM_LAST_DEPLOY_RELOADED=1
+        return 0
     fi
 
     local -A ref_map=()
@@ -954,6 +1022,21 @@ if not mf.is_file():
 entries = json.loads(mf.read_text(encoding="utf-8"))
 errs = []
 
+def _merge_restore_text(cur_val: str, old_val: str, new_val: str, removed_Snippets) -> str:
+    if cur_val == new_val:
+        return old_val
+    # 并发修改保护：绝不覆盖用户并发编辑的内容，仅将缺失的原 include 语句重新补回
+    cur_s = cur_val if isinstance(cur_val, str) else ""
+    missing = []
+    for snip in (removed_Snippets or []):
+        s = snip.strip()
+        if s and s not in cur_s:
+            missing.append(s)
+    if not missing:
+        return cur_s
+    prefix = "\n".join(missing) + "\n"
+    return prefix + cur_s
+
 for item in reversed(entries):
     if isinstance(item, list) and len(item) == 2:
         item = {"kind": "file", "bak": item[0], "dst": item[1]}
@@ -961,66 +1044,95 @@ for item in reversed(entries):
     src_s = item.get("bak", "")
     dst_s = item.get("dst", "")
     if kind == "sqlite":
-        restored = False
+        # 严格行级增量回滚：绝不整库覆盖，彻底杜绝并发新建/修改的站点数据丢失
         rows = item.get("rows") or []
-        if rows and Path(dst_s).is_file():
-            conn = None
-            try:
-                conn = sqlite3.connect(dst_s, timeout=15.0, isolation_level=None)
-                conn.execute("BEGIN IMMEDIATE")
-                all_matched = True
-                for r in reversed(rows):
-                    tbl = r["table"]
-                    if tbl not in ("proxy_host", "redirection_host", "dead_host", "stream"):
-                        all_matched = False
-                        break
-                    cur = conn.execute(
-                        f"UPDATE {tbl} SET advanced_config = ? WHERE id = ? AND advanced_config = ?",
-                        (r["old"], r["id"], r["new"]),
-                    )
-                    if cur.rowcount != 1:
-                        all_matched = False
-                        break
-                if all_matched:
-                    conn.execute("COMMIT")
-                    restored = True
+        dst_p = Path(dst_s)
+        if not rows or not dst_p.is_file() or dst_p.is_symlink():
+            continue
+        conn = None
+        in_tx = False
+        try:
+            conn = sqlite3.connect(dst_s, timeout=15.0, isolation_level=None)
+            conn.execute("BEGIN IMMEDIATE")
+            in_tx = True
+            for r in reversed(rows):
+                tbl = r.get("table", "")
+                if tbl not in ("proxy_host", "redirection_host", "dead_host", "stream"):
+                    continue
+                row_id = r["id"]
+                has_loc = bool(r.get("loc_changed"))
+                if has_loc:
+                    cur_row = conn.execute(
+                        f"SELECT advanced_config, locations FROM {tbl} WHERE id = ?",
+                        (row_id,),
+                    ).fetchone()
                 else:
+                    cur_row = conn.execute(
+                        f"SELECT advanced_config FROM {tbl} WHERE id = ?",
+                        (row_id,),
+                    ).fetchone()
+                if cur_row is None:
+                    # 该主机已被用户并发删除，尊重删除操作，绝不复活
+                    continue
+                cur_adv = cur_row[0] if isinstance(cur_row[0], str) else ""
+                if r.get("adv_changed", True):
+                    restored_adv = _merge_restore_text(
+                        cur_adv,
+                        r.get("old", ""),
+                        r.get("new", ""),
+                        r.get("removed_snippets", []),
+                    )
+                else:
+                    restored_adv = cur_adv
+
+                if has_loc:
+                    cur_loc_raw = cur_row[1] if len(cur_row) > 1 and isinstance(cur_row[1], str) else ""
+                    if cur_loc_raw == r.get("new_loc", ""):
+                        restored_loc = r.get("old_loc", cur_loc_raw)
+                    else:
+                        restored_loc = cur_loc_raw
+                        try:
+                            loc_arr = json.loads(cur_loc_raw)
+                            loc_map = r.get("loc_removed") or {}
+                            if isinstance(loc_arr, list):
+                                loc_mod = False
+                                for k_idx, snips in loc_map.items():
+                                    ii = int(k_idx)
+                                    if 0 <= ii < len(loc_arr) and isinstance(loc_arr[ii], dict):
+                                        ca = loc_arr[ii].get("advanced_config")
+                                        if isinstance(ca, str):
+                                            na = _merge_restore_text(ca, "", "", snips)
+                                            if na != ca:
+                                                loc_arr[ii]["advanced_config"] = na
+                                                loc_mod = True
+                                if loc_mod:
+                                    restored_loc = json.dumps(loc_arr, ensure_ascii=False)
+                        except Exception:
+                            pass
+                    conn.execute(
+                        f"UPDATE {tbl} SET advanced_config = ?, locations = ? WHERE id = ?",
+                        (restored_adv, restored_loc, row_id),
+                    )
+                else:
+                    conn.execute(
+                        f"UPDATE {tbl} SET advanced_config = ? WHERE id = ?",
+                        (restored_adv, row_id),
+                    )
+            conn.execute("COMMIT")
+            in_tx = False
+        except Exception as exc:
+            if in_tx and conn is not None:
+                try:
                     conn.execute("ROLLBACK")
-            except Exception:
-                if conn is not None:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except Exception:
-                        pass
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-        if not restored:
-            if not Path(src_s).is_file():
-                errs.append(f"missing sqlite backup: {src_s}")
-                continue
-            src_conn = None
-            dst_conn = None
-            try:
-                src_conn = sqlite3.connect(src_s, timeout=15.0)
-                dst_conn = sqlite3.connect(dst_s, timeout=15.0)
-                src_conn.backup(dst_conn)
-            except Exception as exc:
-                errs.append(f"sqlite restore {dst_s}: {exc}")
-            finally:
-                if dst_conn is not None:
-                    try:
-                        dst_conn.close()
-                    except Exception:
-                        pass
-                if src_conn is not None:
-                    try:
-                        src_conn.close()
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
+            errs.append(f"sqlite row rollback {dst_s}: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
     else:
         src_p = Path(src_s)
         dst_p = Path(dst_s)
@@ -1130,38 +1242,47 @@ clean_npm_geoip_includes() {
         fi
     else
         data_dir="$(dirname "$out_dir")"
+        local has_npm_layout=0
         for d in proxy_host redirection_host dead_host stream custom; do
             if [ -d "${data_dir}/nginx/${d}" ]; then
+                has_npm_layout=1
                 for f in "${data_dir}/nginx/${d}"/*.conf; do
                     [ -f "$f" ] && ph_files+=("$f")
                 done
             fi
         done
         if [ -d "${data_dir}/custom_nginx" ]; then
+            has_npm_layout=1
             for f in "${data_dir}/custom_nginx"/*.conf; do
                 [ -f "$f" ] && ph_files+=("$f")
             done
         fi
-        [ -f "${data_dir}/database.sqlite" ] && db_files+=("${data_dir}/database.sqlite")
+        if [ "$has_npm_layout" -eq 1 ] && [ -f "${data_dir}/database.sqlite" ] && [ ! -L "${data_dir}/database.sqlite" ]; then
+            db_files+=("${data_dir}/database.sqlite")
+        fi
 
         if [ "${#ph_files[@]}" -eq 0 ] && [ "$runtime" != "native" ]; then
-            local insp_out="" insp_rt="" insp_data=""
+            local insp_out="" insp_rt="" insp_data="" insp_has_layout=0
             if insp_out="$(_inspect_container_npm_data "$out_dir" 2>/dev/null)"; then
                 IFS=$'\t' read -r insp_rt insp_data <<< "$insp_out"
                 if [ -n "$insp_data" ]; then
                     for d in proxy_host redirection_host dead_host stream custom; do
                         if [ -d "${insp_data}/nginx/${d}" ]; then
+                            insp_has_layout=1
                             for f in "${insp_data}/nginx/${d}"/*.conf; do
                                 [ -f "$f" ] && ph_files+=("$f")
                             done
                         fi
                     done
                     if [ -d "${insp_data}/custom_nginx" ]; then
+                        insp_has_layout=1
                         for f in "${insp_data}/custom_nginx"/*.conf; do
                             [ -f "$f" ] && ph_files+=("$f")
                         done
                     fi
-                    [ -f "${insp_data}/database.sqlite" ] && db_files+=("${insp_data}/database.sqlite")
+                    if [ "$insp_has_layout" -eq 1 ] && [ -f "${insp_data}/database.sqlite" ] && [ ! -L "${insp_data}/database.sqlite" ]; then
+                        db_files+=("${insp_data}/database.sqlite")
+                    fi
                 fi
             fi
         fi
@@ -1225,27 +1346,52 @@ env_ph_dir = os.environ.get("SETIP_INC_PH_DIR", "").strip()
 raw_db_files = [x.strip() for x in os.environ.get("SETIP_INC_DB_FILES", "").splitlines() if x.strip()]
 raw_host_files = [x for x in sys.argv[1:] if x]
 
-def _dedup_paths(items):
+def _is_forbidden_target_file(p: Path) -> bool:
+    s = str(p)
+    forbidden_prefixes = (
+        "/etc/ssh/", "/etc/pam.d/", "/etc/cron", "/etc/sudoers",
+        "/etc/security/", "/etc/systemd/", "/etc/sysctl", "/root/",
+        "/proc/", "/sys/", "/dev/", "/boot/", "/usr/bin/", "/usr/sbin/",
+        "/bin/", "/sbin/",
+    )
+    forbidden_exact = {"/etc/shadow", "/etc/gshadow", "/etc/passwd", "/etc/group", "/etc/sudoers"}
+    if s in forbidden_exact:
+        return True
+    return any(s.startswith(pfx) for pfx in forbidden_prefixes)
+
+def _resolve_host_files(items):
     seen = set()
     out = []
     for p in items:
+        rp = os.path.realpath(p)
+        if rp in seen:
+            continue
+        rp_path = Path(rp)
+        if not rp_path.is_file() or _is_forbidden_target_file(rp_path):
+            continue
+        seen.add(rp)
+        out.append(rp)
+    return out
+
+def _dedup_db_files(items):
+    seen = set()
+    out = []
+    for p in items:
+        pp = Path(p)
+        if pp.is_symlink() or not pp.is_file():
+            continue
         rp = os.path.realpath(p)
         if rp not in seen:
             seen.add(rp)
             out.append(p)
     return out
 
-host_files = _dedup_paths(raw_host_files)
-db_files = _dedup_paths(raw_db_files)
+host_files = _resolve_host_files(raw_host_files)
+db_files = _dedup_db_files(raw_db_files)
 
 valid_dirs = {inc_prefix}
 if out_dir:
     valid_dirs.add(out_dir)
-
-INC_STMT_RE = re.compile(
-    r"""(?P<lead>[ \t]*)include(?P<sep>[ \t]+|(?=["']))(?P<arg>"[^"\r\n;]+"|'[^'\r\n;]+'|[^\s;#{}]+)[ \t]*;""",
-    re.ASCII,
-)
 
 def is_target_include(raw_arg: str) -> bool:
     val = raw_arg.strip()
@@ -1263,54 +1409,125 @@ def is_target_include(raw_arg: str) -> bool:
         return True
     return base in targets
 
+def _skip_ws_and_comments(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t\r\n":
+            pos += 1
+        elif ch == "#":
+            nl = text.find("\n", pos)
+            pos = n if nl < 0 else nl + 1
+        else:
+            break
+    return pos
+
+def _read_nginx_token(text: str, pos: int):
+    n = len(text)
+    if pos >= n:
+        return "", pos
+    ch = text[pos]
+    if ch in ('"', "'"):
+        q = ch
+        j = pos + 1
+        while j < n:
+            c = text[j]
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == q:
+                return text[pos : j + 1], j + 1
+            j += 1
+        return text[pos:], n
+    j = pos
+    while j < n and text[j] not in " \t\r\n;{}#":
+        if text[j] == "\\" and j + 1 < n:
+            j += 2
+            continue
+        j += 1
+    return text[pos:j], j
+
+# 字符级 Nginx 词法扫描器：严格区分引号字符串、注释与跨行语句边界，绝不误删字符串字面量内的 include 文本，完整支持跨行 include
 def strip_includes_from_text(content: str):
-    removed_cnt = 0
-    out_lines = []
-    for raw_line in content.splitlines(keepends=True):
-        eol = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
-        body = raw_line[:-len(eol)] if eol else raw_line
-        q = ""
-        code_part = body
-        comment_part = ""
-        i = 0
-        while i < len(body):
-            ch = body[i]
-            if q:
-                if ch == "\\" and i + 1 < len(body):
-                    i += 2
-                    continue
-                if ch == q:
-                    q = ""
-            else:
-                if ch in ('"', "'"):
-                    q = ch
-                elif ch == "#":
-                    code_part = body[:i]
-                    comment_part = body[i:]
-                    break
+    n = len(content)
+    spans_to_remove = []
+    removed_snippets = []
+    i = 0
+    stmt_ready = True
+
+    while i < n:
+        ch = content[i]
+        if ch in " \t\r\n":
             i += 1
-
-        if "include" not in code_part:
-            out_lines.append(raw_line)
+            continue
+        if ch == "#":
+            nl = content.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch in ";{}":
+            stmt_ready = True
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            _, i = _read_nginx_token(content, i)
+            stmt_ready = False
             continue
 
-        line_hits = 0
-        def _repl(m):
-            nonlocal line_hits
-            if is_target_include(m.group("arg")):
-                line_hits += 1
-                return ""
-            return m.group(0)
+        tok_start = i
+        tok, tok_end = _read_nginx_token(content, i)
+        if stmt_ready and tok == "include" and tok_end < n and content[tok_end] in " \t\r\n\"'#":
+            arg_pos = _skip_ws_and_comments(content, tok_end)
+            if arg_pos < n and content[arg_pos] not in ";{}":
+                arg_tok, after_arg = _read_nginx_token(content, arg_pos)
+                semi_pos = _skip_ws_and_comments(content, after_arg)
+                if arg_tok and semi_pos < n and content[semi_pos] == ";":
+                    semi_end = semi_pos + 1
+                    if is_target_include(arg_tok):
+                        snippet = f"include {arg_tok};"
+                        # 若该语句独占一行（或跨多行但首尾无其他指令，仅跟可选行内注释），整行连同缩进与换行一并移除
+                        ls = content.rfind("\n", 0, tok_start)
+                        line_head = 0 if ls < 0 else ls + 1
+                        only_indent_before = all(c in " \t" for c in content[line_head:tok_start])
+                        k = semi_end
+                        while k < n and content[k] in " \t":
+                            k += 1
+                        if k < n and content[k] == "#":
+                            nl2 = content.find("\n", k)
+                            k = n if nl2 < 0 else nl2
+                        eol_end = k
+                        if eol_end < n and content[eol_end] == "\r":
+                            eol_end += 1
+                        if eol_end < n and content[eol_end] == "\n":
+                            eol_end += 1
+                        only_comment_or_eol_after = (k == n) or (k < n and content[k] in "\r\n")
+                        if only_indent_before and only_comment_or_eol_after:
+                            spans_to_remove.append((line_head, eol_end))
+                        else:
+                            end_trim = semi_end
+                            while end_trim < n and content[end_trim] in " \t":
+                                end_trim += 1
+                            spans_to_remove.append((tok_start, end_trim))
+                        removed_snippets.append(snippet)
+                    i = semi_end
+                    stmt_ready = True
+                    continue
+        i = tok_end if tok_end > tok_start else tok_start + 1
+        stmt_ready = False
 
-        new_code = INC_STMT_RE.sub(_repl, code_part)
-        if line_hits == 0:
-            out_lines.append(raw_line)
-            continue
-        removed_cnt += line_hits
-        if new_code.strip() == "":
-            continue
-        out_lines.append(new_code.rstrip() + (" " + comment_part if comment_part else "") + eol)
-    return "".join(out_lines), removed_cnt
+    if not spans_to_remove:
+        return content, 0, []
+
+    pieces = []
+    prev = 0
+    for s, e in spans_to_remove:
+        if s < prev:
+            s = prev
+        if s > prev:
+            pieces.append(content[prev:s])
+        prev = max(prev, e)
+    if prev < n:
+        pieces.append(content[prev:])
+    return "".join(pieces), len(spans_to_remove), removed_snippets
 
 manifest_path = bak_dir / "manifest.json"
 manifest = []
@@ -1334,7 +1551,7 @@ try:
         if not fpath.is_file():
             continue
         raw_text = fpath.read_text(encoding="utf-8", errors="surrogateescape")
-        new_text, cnt = strip_includes_from_text(raw_text)
+        new_text, cnt, _ = strip_includes_from_text(raw_text)
         if cnt <= 0 or new_text == raw_text:
             continue
         bak_path = bak_dir / f"host_{idx}.bak"
@@ -1370,7 +1587,7 @@ try:
 
     for d_idx, dpath_s in enumerate(db_files):
         dpath = Path(dpath_s)
-        if not dpath.is_file():
+        if dpath.is_symlink() or not dpath.is_file():
             continue
         conn = sqlite3.connect(str(dpath), timeout=15.0, isolation_level=None)
         try:
@@ -1381,7 +1598,14 @@ try:
                     "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('proxy_host','redirection_host','dead_host','stream')"
                 ).fetchall()
             }
-            valid_tables = []
+            # 校验数据库确实为 NPM 数据库（必须含带 id 与 advanced_config 列的 proxy_host 表）
+            if "proxy_host" not in existing_tables:
+                continue
+            ph_cols = {r[1] for r in cur.execute("PRAGMA table_info(proxy_host)").fetchall()}
+            if "id" not in ph_cols or "advanced_config" not in ph_cols:
+                continue
+
+            table_meta = {}
             need_write = False
             for tbl in ALLOWED_TABLES:
                 if tbl not in existing_tables:
@@ -1389,54 +1613,112 @@ try:
                 cols = {r[1] for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "id" not in cols or "advanced_config" not in cols:
                     continue
-                valid_tables.append(tbl)
+                has_loc_col = ("locations" in cols)
+                table_meta[tbl] = has_loc_col
                 if not need_write:
-                    rows = cur.execute(
-                        f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
-                    ).fetchall()
-                    for _, adv in rows:
+                    if has_loc_col:
+                        rows = cur.execute(
+                            f"SELECT id, advanced_config, locations FROM {tbl} WHERE (advanced_config IS NOT NULL AND advanced_config LIKE '%include%') OR (locations IS NOT NULL AND locations LIKE '%include%')"
+                        ).fetchall()
+                    else:
+                        rows = cur.execute(
+                            f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
+                        ).fetchall()
+                    for row in rows:
+                        adv = row[1]
                         if isinstance(adv, str):
-                            new_adv, c = strip_includes_from_text(adv)
+                            new_adv, c, _ = strip_includes_from_text(adv)
                             if c > 0 and new_adv != adv:
                                 need_write = True
                                 break
+                        if has_loc_col and len(row) > 2 and isinstance(row[2], str) and "include" in row[2]:
+                            try:
+                                locs = json.loads(row[2])
+                                if isinstance(locs, list):
+                                    for loc in locs:
+                                        if isinstance(loc, dict) and isinstance(loc.get("advanced_config"), str):
+                                            na, lc, _ = strip_includes_from_text(loc["advanced_config"])
+                                            if lc > 0 and na != loc["advanced_config"]:
+                                                need_write = True
+                                                break
+                                if need_write:
+                                    break
+                            except Exception:
+                                pass
 
             if not need_write:
                 continue
-
-            bak_db = bak_dir / f"db_{d_idx}.sqlite.bak"
-            bconn = sqlite3.connect(str(bak_db), timeout=15.0)
-            try:
-                conn.backup(bconn)
-            finally:
-                bconn.close()
 
             in_tx = False
             changed_rows = []
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 in_tx = True
-                for tbl in valid_tables:
-                    rows = cur.execute(
-                        f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
-                    ).fetchall()
-                    for row_id, adv in rows:
-                        if not isinstance(adv, str):
-                            continue
-                        new_adv, c = strip_includes_from_text(adv)
-                        if c > 0 and new_adv != adv:
-                            cur.execute(f"UPDATE {tbl} SET advanced_config = ? WHERE id = ?", (new_adv, row_id))
+                for tbl, has_loc_col in table_meta.items():
+                    if has_loc_col:
+                        rows = cur.execute(
+                            f"SELECT id, advanced_config, locations FROM {tbl} WHERE (advanced_config IS NOT NULL AND advanced_config LIKE '%include%') OR (locations IS NOT NULL AND locations LIKE '%include%')"
+                        ).fetchall()
+                    else:
+                        rows = cur.execute(
+                            f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
+                        ).fetchall()
+                    for row in rows:
+                        row_id = row[0]
+                        adv = row[1] if isinstance(row[1], str) else ""
+                        new_adv, c_adv, snips_adv = strip_includes_from_text(adv) if adv else ("", 0, [])
+                        adv_changed = (c_adv > 0 and new_adv != adv)
+
+                        loc_changed = False
+                        c_loc_total = 0
+                        old_loc_str = ""
+                        new_loc_str = ""
+                        loc_removed_map = {}
+                        if has_loc_col and len(row) > 2 and isinstance(row[2], str) and "include" in row[2]:
+                            old_loc_str = row[2]
+                            try:
+                                locs = json.loads(old_loc_str)
+                                if isinstance(locs, list):
+                                    for l_idx, loc in enumerate(locs):
+                                        if isinstance(loc, dict) and isinstance(loc.get("advanced_config"), str):
+                                            na, lc, l_snips = strip_includes_from_text(loc["advanced_config"])
+                                            if lc > 0 and na != loc["advanced_config"]:
+                                                loc["advanced_config"] = na
+                                                c_loc_total += lc
+                                                loc_removed_map[str(l_idx)] = l_snips
+                                                loc_changed = True
+                                    if loc_changed:
+                                        new_loc_str = json.dumps(locs, ensure_ascii=False)
+                            except Exception:
+                                loc_changed = False
+
+                        if adv_changed or loc_changed:
+                            if loc_changed:
+                                cur.execute(
+                                    f"UPDATE {tbl} SET advanced_config = ?, locations = ? WHERE id = ?",
+                                    (new_adv if adv_changed else adv, new_loc_str, row_id),
+                                )
+                            else:
+                                cur.execute(
+                                    f"UPDATE {tbl} SET advanced_config = ? WHERE id = ?",
+                                    (new_adv, row_id),
+                                )
                             changed_rows.append({
                                 "table": tbl,
                                 "id": row_id,
+                                "adv_changed": adv_changed,
                                 "old": adv,
-                                "new": new_adv,
-                                "count": c,
+                                "new": new_adv if adv_changed else adv,
+                                "removed_snippets": snips_adv,
+                                "loc_changed": loc_changed,
+                                "old_loc": old_loc_str,
+                                "new_loc": new_loc_str,
+                                "loc_removed": loc_removed_map,
+                                "count": (c_adv if adv_changed else 0) + c_loc_total,
                             })
                 if changed_rows:
                     manifest.append({
                         "kind": "sqlite",
-                        "bak": str(bak_db),
                         "dst": str(dpath),
                         "rows": changed_rows,
                     })
@@ -1446,8 +1728,6 @@ try:
                 else:
                     conn.execute("ROLLBACK")
                     in_tx = False
-                    if bak_db.exists():
-                        bak_db.unlink()
             except Exception:
                 if in_tx:
                     try:
@@ -1645,20 +1925,6 @@ show_npm_cheatsheet() {
         fi
         printf '  include %s/%s;%s # %s%s\n' "${inc_prefix%/}" "$fname" "$builtin_pad" "$builtin_desc" "$suffix"
     done
-    if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-        fname="cloudflare-realip.conf"
-        suffix=""
-        if [ ! -f "${out_dir%/}/${fname}" ]; then
-            suffix="${suffix} [待生成]"
-            has_pending=1
-        fi
-        ref_n="${ref_counts[$fname]:-0}"
-        if [ "$ref_n" -gt 0 ]; then
-            suffix="${suffix} (${ref_n} 个站点)"
-        fi
-        printf '  include %s/%s; # Cloudflare Real-IP%s\n' "${inc_prefix%/}" "$fname" "$suffix"
-        printf '  %s[!] 开启 CF 还原需限制源站 443 仅允许 CF 回源%s\n' "$C_YELLOW" "$C_RESET"
-    fi
     printf '\n'
 
     local r codes target r_state has_custom=0 max_custom_len=10
