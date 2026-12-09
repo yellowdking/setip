@@ -307,14 +307,22 @@ for i in range(158):
     gx_lines.append(f"116.{20 + (i // 100)}.{(i % 100) * 2}.0/24")
 (d / "450000.txt").write_text("\n".join(gx_lines) + "\n", encoding="utf-8")
 
+mainland_all = list(gx_lines)
+hkmotw_all = []
 for idx, c in enumerate(codes, start=1):
     if c == "450000":
         continue
     lines = [f"{40 + idx}.{j * 2}.0.0/24" for j in range(10)]
     (d / f"{c}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if c in ("710000", "810000", "820000"):
+        hkmotw_all.extend(lines)
+    else:
+        mainland_all.extend(lines)
 
-(d / "china.txt").write_text("\n".join(f"110.{j * 2}.0.0/24" for j in range(12)) + "\n", encoding="utf-8")
-(d / "cn.txt").write_text("\n".join(f"111.{j * 2}.0.0/24" for j in range(14)) + "\n", encoding="utf-8")
+china_lines = mainland_all + [f"110.{j * 2}.0.0/24" for j in range(12)]
+cn_lines = china_lines + hkmotw_all + [f"111.{j * 2}.0.0/24" for j in range(14)]
+(d / "china.txt").write_text("\n".join(china_lines) + "\n", encoding="utf-8")
+(d / "cn.txt").write_text("\n".join(cn_lines) + "\n", encoding="utf-8")
 (d / "cf-ips-v4.txt").write_text(
     "\n".join(
         [
@@ -2207,7 +2215,7 @@ assert_file_not_exists "${MOCK_SETIP_DIR}/.fw_unconfirmed" "输入 ok 确认后 
 
 # 仅新增非 SSH 端口 8096，SSH 端口 55822 放行策略不变 -> ssh_policy_hash 短路免弹确认
 write_conf "no" "yes" "no" "" '    "gx|55822"
-    "china|8096"' ""
+    "bj|8096"' ""
 sed -i 's/^SSH_ROLLBACK_TIMEOUT=.*/SSH_ROLLBACK_TIMEOUT="5"/' "${MOCK_SETIP_DIR}/geoip.conf"
 set +e
 pty_sc_err="$(python3 "$PTY_DRIVER" short_circuit "$SETIP_SH" "${MOCK_SETIP_DIR}/fw-rules.nft" "${MOCK_STATE}/nft_tables/inet_setip_geoip" "${MOCK_SETIP_DIR}/.fw_unconfirmed" 2>&1)"
@@ -2218,7 +2226,7 @@ assert_contains "$(< "${MOCK_SETIP_DIR}/fw-rules.nft")" "8096" "免回滚短路�
 
 # 修改 SSH 端口 55822 地区（新增广东 gd -> 59.0.0.0/24）且超时不输 ok -> 看门狗自动回滚
 write_conf "no" "yes" "no" "" '    "gx,gd|55822"
-    "china|8096"' ""
+    "bj|8096"' ""
 sed -i 's/^SSH_ROLLBACK_TIMEOUT=.*/SSH_ROLLBACK_TIMEOUT="5"/' "${MOCK_SETIP_DIR}/geoip.conf"
 set +e
 pty_to_err="$(python3 "$PTY_DRIVER" timeout_rollback "$SETIP_SH" "${MOCK_SETIP_DIR}/fw-rules.nft" "${MOCK_STATE}/nft_tables/inet_setip_geoip" "${MOCK_SETIP_DIR}/.fw_unconfirmed" 2>&1)"
@@ -3082,6 +3090,144 @@ else
     fail "JSON 契约或 --label --json / --help --json 校验失败"
 fi
 "$SETIP_SH" pf del 19090 </dev/null >/dev/null
+
+# 15) v2.3.0 深度回归：HTTP 源与投毒拦截、NPM 关闭真实状态与自动移除站点/SQLite include、保留地址探测、status --json、损坏配置只读失败、npm add 默认启用
+if SETIP_BASE_URL="http://127.0.0.1:18080/iplist" "$SETIP_SH" apply --fw --refresh </dev/null >/dev/null 2>&1; then
+    fail "明文 http:// SETIP_BASE_URL 应被拒绝"
+else
+    pass "明文 http:// SETIP_BASE_URL 已被拒绝"
+fi
+
+cp -a "${MOCK_SETIP_DIR}/cache/450000.txt" "${TEST_ROOT}/450000.txt.bak"
+printf '8.8.8.0/24\n116.10.0.0/24\n116.10.1.0/24\n116.10.2.0/24\n116.10.3.0/24\n116.20.0.0/24\n' > "${MOCK_SETIP_DIR}/cache/450000.txt"
+if "$SETIP_SH" test 8.8.8.8 55822 </dev/null >/dev/null 2>&1; then
+    fail "含 8.8.8.0/24 投毒网段的缓存文件应被 setip test 拒绝"
+else
+    pass "setip test 拒绝含 8.8.8.0/24 投毒网段的缓存文件"
+fi
+mv -f "${TEST_ROOT}/450000.txt.bak" "${MOCK_SETIP_DIR}/cache/450000.txt"
+
+# 验证配置损坏/未知键时只读命令返回非零且输出 ok:false（绝不伪装为空规则 ok:true）
+cp -a "${MOCK_SETIP_DIR}/geoip.conf" "${TEST_ROOT}/geoip.conf.good"
+printf 'UNKNOWN_ROGUE_KEY="1"\n' >> "${MOCK_SETIP_DIR}/geoip.conf"
+for _ro_cmd in "fw list --json" "pf list --json" "npm list --json" "status --json" "doctor --json"; do
+    read -ra _ro_args <<< "$_ro_cmd"
+    set +e
+    _ro_out="$("$SETIP_SH" "${_ro_args[@]}" </dev/null 2>/dev/null)"
+    _ro_rc=$?
+    set -e
+    if [ "$_ro_rc" -ne 0 ] && printf '%s' "$_ro_out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); assert d.get("ok") is False'; then
+        pass "配置含未知键时 setip ${_ro_cmd} 返回非零且 ok=false"
+    else
+        fail "配置含未知键时 setip ${_ro_cmd} 未按预期报错 (rc=${_ro_rc}, out='${_ro_out}')"
+    fi
+done
+mv -f "${TEST_ROOT}/geoip.conf.good" "${MOCK_SETIP_DIR}/geoip.conf"
+
+# 验证 doctor 对未 mock 的 RFC 5737 文档保留地址返回 reserved 而非已连通，且 status --json 与 status -v nft 错误语义准确
+write_conf "yes" "yes" "yes" "" '    "gx|55822"' '    "8096|198.51.100.10|8096|tcp|doc_srv"'
+"$SETIP_SH" apply </dev/null >/dev/null
+doc_res_json="$("$SETIP_SH" doctor --json </dev/null 2>/dev/null || true)"
+st_json="$("$SETIP_SH" status --json </dev/null 2>/dev/null)"
+if python3 - "$doc_res_json" "$st_json" <<'PY'; then
+import json, sys
+doc = json.loads(sys.argv[1])
+st = json.loads(sys.argv[2])
+assert any(p["resolved_ip"] == "198.51.100.10" and p["status"] == "reserved" and p["latency_ms"] is None for p in doc["probes"])
+assert st["ok"] is True and st["version"] == "2.3.0" and st["modules"]["fw"]["state"] == "active"
+PY
+    pass "doctor 识别 RFC 5737 保留地址 (status=reserved) 且 setip status --json 结构完整"
+else
+    fail "doctor 保留地址识别或 status --json 异常 (doc=${doc_res_json}, st=${st_json})"
+fi
+
+# 验证无本机 nginx 时 native 模式 apply --npm 失败且 status 不报“已生效”
+write_conf "yes" "no" "no" "" "" ""
+sed -i 's/^NPM_RUNTIME=.*/NPM_RUNTIME="native"/' "${MOCK_SETIP_DIR}/geoip.conf"
+NO_NGX_BIN="${TEST_ROOT}/no_ngx_bin"
+mkdir -p "$NO_NGX_BIN"
+for _tool in bash sh awk sed grep cut tr wc head tail sort uniq cat cp mv rm mkdir mktemp chmod stat date id realpath readlink dirname basename find cmp sha256sum python3 flock; do
+    _tp="$(command -v "$_tool" 2>/dev/null || true)"
+    [ -n "$_tp" ] && ln -sf "$_tp" "${NO_NGX_BIN}/${_tool}" 2>/dev/null || true
+done
+if PATH="$NO_NGX_BIN" SETIP_PRESERVE_PATH=1 "$SETIP_SH" apply --npm </dev/null >/dev/null 2>&1; then
+    fail "无 nginx 二进制时 native 模式 apply --npm 应返回非零"
+else
+    pass "无 nginx 二进制时 native 模式 apply --npm 返回非零"
+fi
+no_ngx_st="$(PATH="$NO_NGX_BIN" SETIP_PRESERVE_PATH=1 "$SETIP_SH" status </dev/null 2>&1)"
+assert_not_contains "$no_ngx_st" "NPM: ● 已生效" "无 nginx 时 status 不显示 NPM 已生效"
+
+# 验证 npm add 默认自动开启 ENABLE_NPM=yes（--no-enable 可保持关闭），以及站点/SQLite 引用时 off/del 假成功拦截与 --clean-includes 自动摘除 include
+write_conf "no" "no" "no" "" "" ""
+add_j1="$("$SETIP_SH" npm add gx,gd ref_grp --no-enable --json </dev/null)"
+add_j2="$("$SETIP_SH" npm add gx,gd ref_grp --replace --apply --json </dev/null)"
+"$SETIP_SH" npm cf-realip on --apply </dev/null >/dev/null
+REF_SITE_CONF="${MOCK_NPM_DATA}/nginx/proxy_host/99.conf"
+REF_SQLITE="${MOCK_NPM_DATA}/database.sqlite"
+cat > "$REF_SITE_CONF" <<'EOF'
+server {
+    listen 443 ssl;
+    include /data/geoip/cloudflare-realip.conf;
+    include "/data/geoip/ref_grp.conf"; # custom group
+    location / { return 200 "ok"; }
+}
+EOF
+python3 - "$REF_SQLITE" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("CREATE TABLE IF NOT EXISTS proxy_host (id INTEGER PRIMARY KEY, advanced_config TEXT)")
+conn.execute("DELETE FROM proxy_host")
+conn.execute(
+    "INSERT INTO proxy_host (id, advanced_config) VALUES (99, ?)",
+    ('include /data/geoip/cloudflare-realip.conf;\ninclude "/data/geoip/ref_grp.conf";\nadd_header X-Test 1;\n',),
+)
+conn.commit()
+conn.close()
+PY
+
+set +e
+ret_grp_j="$("$SETIP_SH" npm toggle ref_grp off --apply --json </dev/null 2>/dev/null)"
+ret_grp_rc=$?
+ret_cf_j="$("$SETIP_SH" npm cf-realip off --apply --json </dev/null 2>/dev/null)"
+ret_cf_rc=$?
+set -e
+if [ "$ret_grp_rc" -ne 0 ] && [ "$ret_cf_rc" -ne 0 ] && python3 - "$add_j1" "$add_j2" "$ret_grp_j" "$ret_cf_j" <<'PY'; then
+import json, sys
+a1, a2, rg, rc = [json.loads(x) for x in sys.argv[1:5]]
+assert a1["ok"] is True and a1["enable_npm"] is False and a1["applied"] is False
+assert a2["ok"] is True and a2["enable_npm"] is True and a2["applied"] is True
+assert rg["ok"] is False and rg["applied"] is False and "ref_grp.conf" in rg["retained"]
+assert rc["ok"] is False and rc["applied"] is False and "cloudflare-realip.conf" in rc["retained"]
+PY
+    pass "npm add 默认开启总开关，且被站点引用时 off --apply 诚实返回 ok=false 与 retained 列表"
+else
+    fail "npm add 或被引用 off --apply JSON 契约不符合预期 (a1=${add_j1}, a2=${add_j2}, rg=${ret_grp_j}, rc=${ret_cf_j})"
+fi
+
+clean_del_j="$("$SETIP_SH" npm del ref_grp --clean-includes --apply --json </dev/null)"
+clean_cf_j="$("$SETIP_SH" npm cf-realip off --clean-includes --apply --json </dev/null)"
+if python3 - "$clean_del_j" "$clean_cf_j" "$REF_SITE_CONF" "$REF_SQLITE" <<'PY'; then
+import json, sqlite3, sys
+from pathlib import Path
+dj = json.loads(sys.argv[1])
+cj = json.loads(sys.argv[2])
+site_txt = Path(sys.argv[3]).read_text(encoding="utf-8")
+conn = sqlite3.connect(sys.argv[4])
+adv_txt = conn.execute("SELECT advanced_config FROM proxy_host WHERE id = 99").fetchone()[0]
+conn.close()
+assert dj["ok"] is True and dj["applied"] is True and dj["includes_cleaned"] == 1 and "ref_grp.conf" in dj["removed"] and "ref_grp.conf" not in dj["retained"]
+assert cj["ok"] is True and cj["applied"] is True and cj["includes_cleaned"] == 1 and "cloudflare-realip.conf" in cj["removed"] and cj["retained"] == []
+assert "ref_grp.conf" not in site_txt and "cloudflare-realip.conf" not in site_txt and 'return 200 "ok";' in site_txt
+assert "ref_grp.conf" not in adv_txt and "cloudflare-realip.conf" not in adv_txt and "add_header X-Test 1;" in adv_txt
+PY
+    pass "--clean-includes 自动移除 NPM 站点 .conf 与 database.sqlite 中的 include 引用并清理规则文件"
+else
+    fail "--clean-includes 清理站点与 SQLite include 引用失败 (dj=${clean_del_j}, cj=${clean_cf_j})"
+fi
+assert_file_not_exists "${MOCK_NPM_DATA}/geoip/ref_grp.conf" "--clean-includes 删除后磁盘不再残留 ref_grp.conf"
+assert_file_not_exists "${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf" "--clean-includes 关闭后磁盘不再残留 cloudflare-realip.conf"
+rm -f "$REF_SITE_CONF" "$REF_SQLITE"
 
 # -------------------- 10.13 可选 CI 真实 nft / nginx 校验 --------------------
 if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] || [ "${SETIP_REAL_NGINX_CHECK:-0}" = "1" ]; then
