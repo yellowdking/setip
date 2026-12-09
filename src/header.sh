@@ -2716,7 +2716,7 @@ refresh_nft_rule_counters() {
                     if (has_tcp && has_udp) {
                         tp = pkts_map[lp, "tcp"] + pkts_map[lp, "udp"]
                         tb = bytes_map[lp, "tcp"] + bytes_map[lp, "udp"]
-                        printf "%s/both\t%s pkts / %s\n", lp, fmt_pkts(tp), fmt_bytes(bytes_map[lp, "udp"] + bytes_map[lp, "tcp"])
+                        printf "%s/both\t%s pkts / %s\n", lp, fmt_pkts(tp), fmt_bytes(tb)
                     }
                 }
             }
