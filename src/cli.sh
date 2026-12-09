@@ -43,23 +43,28 @@ _detect_scheduler_kind() {
 }
 
 show_status() {
-    local verbose=0
+    local verbose=0 json_out=0
+    _detect_json_flag_strict "" "$@" && json_out=1 || true
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --verbose|-v|--raw|--logs) verbose=1 ;;
-            -h|--help) print_help; return 0 ;;
+            --json) json_out=1 ;;
+            -h|--help) _print_help_maybe_json "$json_out"; return 0 ;;
             *)
-                log_err "未知参数: $1"
+                _cli_fail "$json_out" "未知参数: $1"
                 return 1
                 ;;
         esac
         shift
     done
 
-    if [ "$SETIP_NO_ROOT_CHECK" != "1" ] && [ "$(id -u)" -ne 0 ]; then
+    if [ "$json_out" -eq 0 ] && [ "$SETIP_NO_ROOT_CHECK" != "1" ] && [ "$(id -u)" -ne 0 ]; then
         log_warn "非 root 运行，部分内核或配置状态可能受限（建议使用 sudo setip status）"
     fi
-    load_config_readonly
+    if ! load_config_readonly; then
+        _cli_fail "$json_out" "${CONFIG_LOAD_ERR:-加载配置失败}"
+        return 1
+    fi
     read_applied_state
 
     if declare -F ensure_ssh_ports_cached >/dev/null 2>&1; then
@@ -79,11 +84,19 @@ show_status() {
     local _SETIP_NFT_TABLES_SNAPSHOT=""
     # shellcheck disable=SC2034
     local _SETIP_NFT_SNAPSHOT_SET=0
-    local fw_table_loaded=0 pf_table_loaded=0 nft_perm_err=0
+    local fw_table_loaded=0 pf_table_loaded=0 nft_perm_err=0 nft_err_msg=""
     if command -v nft >/dev/null 2>&1; then
-        local nft_rc=0
-        # shellcheck disable=SC2034
-        _SETIP_NFT_TABLES_SNAPSHOT="$(nft list tables 2>/dev/null)" || nft_rc=$?
+        local nft_rc=0 nft_err_tmp=""
+        nft_err_tmp="$(mktemp 2>/dev/null || true)"
+        if [ -n "$nft_err_tmp" ]; then
+            # shellcheck disable=SC2034
+            _SETIP_NFT_TABLES_SNAPSHOT="$(nft list tables 2>"$nft_err_tmp")" || nft_rc=$?
+            nft_err_msg="$(head -n 1 "$nft_err_tmp" 2>/dev/null | tr -d '\r\t' || true)"
+            rm -f -- "$nft_err_tmp" 2>/dev/null || true
+        else
+            # shellcheck disable=SC2034
+            _SETIP_NFT_TABLES_SNAPSHOT="$(nft list tables 2>/dev/null)" || nft_rc=$?
+        fi
         if [ "$nft_rc" -ne 0 ]; then
             nft_perm_err=1
             # shellcheck disable=SC2034
@@ -98,70 +111,98 @@ show_status() {
     fi
 
     local fw_status="" pf_status="" npm_status="" rem_str=""
+    local fw_state_code="pending" pf_state_code="pending" npm_state_code="pending"
     if _is_module_paused fw; then
         rem_str="$(_get_pause_remaining_str fw 2>/dev/null || true)"
         fw_status="${C_YELLOW}⏸ 已暂停${C_RESET}${rem_str:+ (${rem_str})}"
+        fw_state_code="paused"
     elif [ "$ENABLE_FW" != "yes" ]; then
         if [ "$nft_perm_err" -eq 1 ]; then
             fw_status="${C_DIM}○ 关闭${C_RESET}"
+            fw_state_code="disabled"
         elif [ "$fw_table_loaded" -eq 1 ]; then
             fw_status="${C_YELLOW}◐ 待应用${C_RESET}"
+            fw_state_code="pending"
         else
             fw_status="${C_DIM}○ 关闭${C_RESET}"
+            fw_state_code="disabled"
         fi
     elif [ "$has_fw_rules" -eq 0 ]; then
         if [ "$nft_perm_err" -eq 1 ]; then
             fw_status="${C_DIM}○ 无规则${C_RESET}"
+            fw_state_code="no_rules"
         elif [ "$fw_table_loaded" -eq 1 ]; then
             fw_status="${C_YELLOW}◐ 待应用${C_RESET}"
+            fw_state_code="pending"
         else
             fw_status="${C_DIM}○ 无规则${C_RESET}"
+            fw_state_code="no_rules"
         fi
     elif [ -f "$FW_UNCONFIRMED_FILE" ]; then
         fw_status="${C_RED}◐ 待应用${C_RESET}"
+        fw_state_code="unconfirmed"
     elif [ "$nft_perm_err" -eq 1 ]; then
         fw_status="${C_YELLOW}? 未知${C_RESET}"
+        fw_state_code="unknown"
     elif [ "$fw_table_loaded" -eq 1 ] && ! module_is_dirty fw; then
         fw_status="${C_GREEN}● 已生效${C_RESET}"
+        fw_state_code="active"
     else
         fw_status="${C_YELLOW}◐ 待应用${C_RESET}"
+        fw_state_code="pending"
     fi
 
     if _is_module_paused pf; then
         rem_str="$(_get_pause_remaining_str pf 2>/dev/null || true)"
         pf_status="${C_YELLOW}⏸ 已暂停${C_RESET}${rem_str:+ (${rem_str})}"
+        pf_state_code="paused"
     elif [ "$ENABLE_PF" != "yes" ]; then
         if [ "$nft_perm_err" -eq 1 ]; then
             pf_status="${C_DIM}○ 关闭${C_RESET}"
+            pf_state_code="disabled"
         elif [ "$pf_table_loaded" -eq 1 ]; then
             pf_status="${C_YELLOW}◐ 待应用${C_RESET}"
+            pf_state_code="pending"
         else
             pf_status="${C_DIM}○ 关闭${C_RESET}"
+            pf_state_code="disabled"
         fi
     elif [ "$has_pf_rules" -eq 0 ]; then
         if [ "$nft_perm_err" -eq 1 ]; then
             pf_status="${C_DIM}○ 无规则${C_RESET}"
+            pf_state_code="no_rules"
         elif [ "$pf_table_loaded" -eq 1 ]; then
             pf_status="${C_YELLOW}◐ 待应用${C_RESET}"
+            pf_state_code="pending"
         else
             pf_status="${C_DIM}○ 无规则${C_RESET}"
+            pf_state_code="no_rules"
         fi
     elif [ "$nft_perm_err" -eq 1 ]; then
         pf_status="${C_YELLOW}? 未知${C_RESET}"
+        pf_state_code="unknown"
     elif [ "$pf_table_loaded" -eq 1 ] && ! module_is_dirty pf; then
         pf_status="${C_GREEN}● 已生效${C_RESET}"
+        pf_state_code="active"
     else
         pf_status="${C_YELLOW}◐ 待应用${C_RESET}"
+        pf_state_code="pending"
     fi
 
-    local npm_out_clean=""
+    local npm_out_clean="" npm_live_rt=0
     npm_out_clean="$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
+    if declare -F _has_live_npm_or_nginx_runtime >/dev/null 2>&1 && _has_live_npm_or_nginx_runtime; then
+        npm_live_rt=1
+    fi
     if [ "$ENABLE_NPM" != "yes" ]; then
         npm_status="${C_DIM}○ 关闭${C_RESET}"
-    elif [ -n "$npm_out_clean" ] && [ -f "${npm_out_clean}/china.conf" ] && ! module_is_dirty npm; then
+        npm_state_code="disabled"
+    elif [ "$npm_live_rt" -eq 1 ] && [ -n "$npm_out_clean" ] && [ -f "${npm_out_clean}/china.conf" ] && ! module_is_dirty npm; then
         npm_status="${C_GREEN}● 已生效${C_RESET}"
+        npm_state_code="active"
     else
         npm_status="${C_YELLOW}◐ 待应用${C_RESET}"
+        npm_state_code="pending"
     fi
 
     local ip_fwd_disp="正常" ip_fwd_err=""
@@ -182,18 +223,136 @@ show_status() {
     local sched_disp=""
     sched_disp="$(_detect_scheduler_kind)"
 
-    local npm_conf_disp="0"
+    local npm_conf_disp="0" npm_conf_cnt=0
     if [ -d "$NPM_OUT_DIR" ]; then
         local ng_was_set=0
         shopt -q nullglob && ng_was_set=1
         shopt -s nullglob
         local files=("$NPM_OUT_DIR"/*.conf)
-        npm_conf_disp="${#files[@]}"
+        npm_conf_cnt="${#files[@]}"
+        npm_conf_disp="$npm_conf_cnt"
         if [ "$ng_was_set" -eq 0 ]; then
             shopt -u nullglob
         fi
     else
         npm_conf_disp="目录不存在"
+    fi
+
+    if [ "$json_out" -eq 1 ]; then
+        local dirty_mods_str=""
+        dirty_mods_str="$(get_dirty_modules 2>/dev/null || true)"
+        local fw_paused_b="0" pf_paused_b="0" fw_dirty_b="0" pf_dirty_b="0" npm_dirty_b="0" fw_unconf_b="0"
+        _is_module_paused fw && fw_paused_b="1"
+        _is_module_paused pf && pf_paused_b="1"
+        module_is_dirty fw && fw_dirty_b="1"
+        module_is_dirty pf && pf_dirty_b="1"
+        module_is_dirty npm && npm_dirty_b="1"
+        [ -f "$FW_UNCONFIRMED_FILE" ] && fw_unconf_b="1"
+        local raw_ip_fwd="unknown"
+        if [ -r /proc/sys/net/ipv4/ip_forward ]; then
+            read -r raw_ip_fwd < /proc/sys/net/ipv4/ip_forward || true
+            _trim_var raw_ip_fwd
+        fi
+        local rules_nl="" pf_rules_nl=""
+        [ "${#RULES[@]}" -gt 0 ] && rules_nl="$(printf '%s\n' "${RULES[@]}")"
+        [ "${#PF_RULES[@]}" -gt 0 ] && pf_rules_nl="$(printf '%s\n' "${PF_RULES[@]}")"
+        ST_VER="$SETIP_VERSION" \
+        ST_SSH="$ssh_ports" \
+        ST_NFT_ERR="$nft_perm_err" \
+        ST_NFT_MSG="$nft_err_msg" \
+        ST_IP_FWD="$raw_ip_fwd" \
+        ST_SCHED="$sched_disp" \
+        ST_DIRTY="$dirty_mods_str" \
+        ST_UNCONF="$fw_unconf_b" \
+        ST_FW_EN="$ENABLE_FW" ST_FW_PAUSED="$fw_paused_b" ST_FW_TBL="$fw_table_loaded" ST_FW_DIRTY="$fw_dirty_b" ST_FW_STATE="$fw_state_code" \
+        ST_PF_EN="$ENABLE_PF" ST_PF_PAUSED="$pf_paused_b" ST_PF_TBL="$pf_table_loaded" ST_PF_DIRTY="$pf_dirty_b" ST_PF_STATE="$pf_state_code" \
+        ST_NPM_EN="$ENABLE_NPM" ST_NPM_LIVE="$npm_live_rt" ST_NPM_DIRTY="$npm_dirty_b" ST_NPM_CNT="$npm_conf_cnt" ST_NPM_STATE="$npm_state_code" \
+        ST_NPM_ALL="$NPM_ALL_PROVINCES" ST_NPM_CF="${NPM_CF_REALIP:-no}" \
+        ST_RULES="$rules_nl" ST_PF_RULES="$pf_rules_nl" \
+        python3 - <<'PY'
+import json, os, re
+
+def is_port_tok(s: str) -> bool:
+    toks = [t for t in re.split(r"[\s,]+", s.strip()) if t]
+    return bool(toks) and all(re.fullmatch(r"[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?", t) for t in toks)
+
+fw_rules = []
+npm_groups = []
+fw_i = 0
+npm_i = 0
+for raw in os.environ.get("ST_RULES", "").splitlines():
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        continue
+    parts = [p.strip() for p in s.split("|")]
+    if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+        continue
+    st = parts[2].lower() if len(parts) == 3 else "on"
+    if is_port_tok(parts[1]):
+        fw_i += 1
+        fw_rules.append({"index": fw_i, "ports": " ".join(re.split(r"[\s,]+", parts[1])), "regions": parts[0], "enabled": st == "on", "state": st})
+    else:
+        npm_i += 1
+        npm_groups.append({"index": npm_i, "name": parts[1], "regions": parts[0], "enabled": st == "on", "state": st})
+
+pf_rules = []
+pf_i = 0
+for raw in os.environ.get("ST_PF_RULES", "").splitlines():
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        continue
+    parts = [p.strip() for p in s.split("|")]
+    if len(parts) not in (4, 5, 6):
+        continue
+    st = parts[5].lower() if len(parts) == 6 else "on"
+    lb = parts[4] if len(parts) >= 5 else ""
+    pf_i += 1
+    pf_rules.append({"index": pf_i, "lport": parts[0], "thost": parts[1], "tport": parts[2], "proto": parts[3].lower(), "label": lb, "enabled": st == "on", "state": st})
+
+ssh_ports = [int(p) for p in os.environ.get("ST_SSH", "").split() if p.isdigit()]
+dirty = [m for m in os.environ.get("ST_DIRTY", "").split() if m]
+payload = {
+    "ok": True,
+    "version": os.environ["ST_VER"],
+    "ssh_ports": ssh_ports,
+    "nft_readable": os.environ["ST_NFT_ERR"] == "0",
+    "nft_error": os.environ["ST_NFT_MSG"] if os.environ["ST_NFT_ERR"] != "0" else None,
+    "ip_forward": os.environ["ST_IP_FWD"],
+    "scheduler": os.environ["ST_SCHED"],
+    "dirty_modules": dirty,
+    "fw_unconfirmed": os.environ["ST_UNCONF"] == "1",
+    "modules": {
+        "fw": {
+            "enabled": os.environ["ST_FW_EN"] == "yes",
+            "paused": os.environ["ST_FW_PAUSED"] == "1",
+            "table_loaded": os.environ["ST_FW_TBL"] == "1",
+            "dirty": os.environ["ST_FW_DIRTY"] == "1",
+            "state": os.environ["ST_FW_STATE"],
+        },
+        "pf": {
+            "enabled": os.environ["ST_PF_EN"] == "yes",
+            "paused": os.environ["ST_PF_PAUSED"] == "1",
+            "table_loaded": os.environ["ST_PF_TBL"] == "1",
+            "dirty": os.environ["ST_PF_DIRTY"] == "1",
+            "state": os.environ["ST_PF_STATE"],
+        },
+        "npm": {
+            "enabled": os.environ["ST_NPM_EN"] == "yes",
+            "live_runtime": os.environ["ST_NPM_LIVE"] == "1",
+            "dirty": os.environ["ST_NPM_DIRTY"] == "1",
+            "conf_count": int(os.environ["ST_NPM_CNT"]),
+            "all_provinces": os.environ["ST_NPM_ALL"] == "yes",
+            "cf_realip": os.environ["ST_NPM_CF"] == "yes",
+            "state": os.environ["ST_NPM_STATE"],
+        },
+    },
+    "fw_rules": fw_rules,
+    "pf_rules": pf_rules,
+    "npm_groups": npm_groups,
+}
+print(json.dumps(payload, ensure_ascii=False))
+PY
+        return 0
     fi
 
     printf '%s=== setip v%s 状态 ===%s\n' "$C_CYAN" "$SETIP_VERSION" "$C_RESET"
@@ -320,7 +479,11 @@ show_status() {
         printf '\n%s[nftables 详情]%s\n' "$C_BOLD" "$C_RESET"
         if command -v nft >/dev/null 2>&1; then
             if [ "$nft_perm_err" -eq 1 ]; then
-                printf '  需要 root 权限读取 nftables\n'
+                if [ "$SETIP_NO_ROOT_CHECK" != "1" ] && [ "$(id -u)" -ne 0 ]; then
+                    printf '  权限不足，无法读取 nftables（建议 sudo）\n'
+                else
+                    printf '  读取 nftables 失败%s\n' "${nft_err_msg:+ (${nft_err_msg})}"
+                fi
             else
                 printf '  -- table inet %s --\n' "$NFT_TABLE"
                 if [ "$fw_table_loaded" -eq 1 ]; then
@@ -374,7 +537,10 @@ run_ip_test() {
         log_err "配置文件 ${CONF_FILE} 不可读（建议 sudo setip test ...）"
         return 1
     fi
-    load_config_readonly
+    if ! load_config_readonly; then
+        log_err "${CONFIG_LOAD_ERR:-加载配置失败}"
+        return 1
+    fi
 
     if [ ! -d "$CACHE_DIR" ] || [ ! -s "${CACHE_DIR}/china.txt" ]; then
         log_err "本地 IP 缓存不存在 (${CACHE_DIR}/china.txt)，请先执行 setip apply"
@@ -722,9 +888,15 @@ setip_npm_del_indices_locked() {
     _acquire_setip_lock || return 1
     local rc=0
     local -A del_map=()
-    local idx
+    local -a del_targets=()
+    local idx _dc _dt _ds
     for idx in $del_str; do
-        [[ "$idx" =~ ^[0-9]+$ ]] && del_map[$idx]=1
+        if [[ "$idx" =~ ^[0-9]+$ ]]; then
+            del_map[$idx]=1
+            if [ "$((10#$idx))" -lt "${#RULES[@]}" ] && _parse_fw_rule "${RULES[$idx]}" _dc _dt _ds; then
+                ! is_port_target "$_dt" && del_targets+=("${_dt}.conf")
+            fi
+        fi
     done
     local -a prev_rules=("${RULES[@]+"${RULES[@]}"}")
     local -a next_rules=()
@@ -742,8 +914,12 @@ setip_npm_del_indices_locked() {
         _release_setip_lock
         return 1
     fi
-    if [ "$do_apply" = "1" ] && [ "$ENABLE_NPM" = "yes" ]; then
-        apply_npm_only prefer_cache || rc=$?
+    if [ "$do_apply" = "1" ]; then
+        if [ "$ENABLE_NPM" = "yes" ]; then
+            apply_npm_only prefer_cache || rc=$?
+        elif [ "${#del_targets[@]}" -gt 0 ]; then
+            remove_specific_npm_confs "${del_targets[@]}" || rc=$?
+        fi
     fi
     _release_setip_lock
     return "$rc"
@@ -756,7 +932,7 @@ setip_npm_toggle_indices_locked() {
     require_root || return 1
     _acquire_setip_lock || return 1
     local rc=0
-    local -a prev_rules=("${RULES[@]+"${RULES[@]}"}") ok_msgs=()
+    local -a prev_rules=("${RULES[@]+"${RULES[@]}"}") ok_msgs=() off_targets=() on_targets=()
     # shellcheck disable=SC2034
     local idx codes target state new_state j oc ot os msg
     for idx in $tog_str; do
@@ -784,6 +960,11 @@ setip_npm_toggle_indices_locked() {
             done
         fi
         RULES[$idx]="$(_format_fw_rule "$codes" "$target" "$new_state")"
+        if [ "$new_state" = "off" ]; then
+            off_targets+=("${target}.conf")
+        else
+            on_targets+=("${target}.conf")
+        fi
         ok_msgs+=("NPM 组 ${target}.conf: ${new_state}")
     done
     if ! save_config; then
@@ -794,8 +975,15 @@ setip_npm_toggle_indices_locked() {
     for msg in ${ok_msgs[@]+"${ok_msgs[@]}"}; do
         log_ok "$msg"
     done
-    if [ "$do_apply" = "1" ] && [ "$ENABLE_NPM" = "yes" ]; then
-        apply_npm_only prefer_cache || rc=$?
+    if [ "$do_apply" = "1" ]; then
+        if [ "$ENABLE_NPM" = "yes" ]; then
+            apply_npm_only prefer_cache || rc=$?
+        elif [ "${#on_targets[@]}" -gt 0 ]; then
+            log_err "当前 ENABLE_NPM=no，无法应用启用规则（请先执行 setip npm toggle on）"
+            rc=1
+        elif [ "${#off_targets[@]}" -gt 0 ]; then
+            remove_specific_npm_confs "${off_targets[@]}" || rc=$?
+        fi
     fi
     _release_setip_lock
     return "$rc"
@@ -911,7 +1099,10 @@ _cli_fw() {
                 _cli_fail "$json_out" "配置文件 ${CONF_FILE} 不可读（建议 sudo）"
                 return 1
             fi
-            load_config_readonly
+            if ! load_config_readonly; then
+                _cli_fail "$json_out" "${CONFIG_LOAD_ERR:-加载配置失败}"
+                return 1
+            fi
             if [ "$json_out" -eq 1 ]; then
                 local fw_paused="false"
                 _is_module_paused fw && fw_paused="true"
@@ -1435,7 +1626,10 @@ _cli_pf() {
                 _cli_fail "$json_out" "配置文件 ${CONF_FILE} 不可读（建议 sudo）"
                 return 1
             fi
-            load_config_readonly
+            if ! load_config_readonly; then
+                _cli_fail "$json_out" "${CONFIG_LOAD_ERR:-加载配置失败}"
+                return 1
+            fi
             local -A pf_dns_map=()
             if [ -s "$PF_DNS_STATE" ]; then
                 local dk="" dv=""
@@ -1820,10 +2014,65 @@ _resolve_npm_rule_target_idx() {
     return 1
 }
 
+_print_npm_op_json() {
+    local ok_flag="$1"
+    local action="$2"
+    local applied_flag="$3"
+    local err_msg="${4:-}"
+    shift 4
+    local rem_nl="" ret_nl=""
+    [ "${#NPM_LAST_REMOVED_CONFS[@]}" -gt 0 ] && rem_nl="$(printf '%s\n' "${NPM_LAST_REMOVED_CONFS[@]}")"
+    [ "${#NPM_LAST_RETAINED_CONFS[@]}" -gt 0 ] && ret_nl="$(printf '%s\n' "${NPM_LAST_RETAINED_CONFS[@]}")"
+    J_OK="$ok_flag" \
+    J_ACT="$action" \
+    J_APPLIED="$applied_flag" \
+    J_RELOADED="${NPM_LAST_DEPLOY_RELOADED:-0}" \
+    J_REMOVED="$rem_nl" \
+    J_RETAINED="$ret_nl" \
+    J_INC_CLEANED="${NPM_LAST_CLEANED_INCLUDES_COUNT:-0}" \
+    J_ERR="$err_msg" \
+    python3 - "$@" <<'PY'
+import json, os, sys
+out = {
+    "ok": os.environ["J_OK"] == "true",
+    "action": os.environ["J_ACT"],
+    "applied": os.environ["J_APPLIED"] == "true",
+    "reloaded": os.environ["J_RELOADED"] == "1",
+    "removed": [x for x in os.environ.get("J_REMOVED", "").splitlines() if x],
+    "retained": [x for x in os.environ.get("J_RETAINED", "").splitlines() if x],
+    "includes_cleaned": int(os.environ.get("J_INC_CLEANED", "0") or 0),
+}
+for kv in sys.argv[1:]:
+    if "=" not in kv:
+        continue
+    k, v = kv.split("=", 1)
+    if v.startswith("bool:"):
+        out[k] = v[5:].lower() in ("true", "yes", "1", "on")
+    elif v.startswith("int:"):
+        out[k] = int(v[4:])
+    else:
+        out[k] = v
+if not out["ok"] and os.environ.get("J_ERR"):
+    out["error"] = os.environ["J_ERR"]
+print(json.dumps(out, ensure_ascii=False))
+PY
+}
+
+_npm_target_was_retained() {
+    local want="${1:-}"
+    local item=""
+    for item in ${NPM_LAST_RETAINED_CONFS[@]+"${NPM_LAST_RETAINED_CONFS[@]}"}; do
+        if [ -z "$want" ] || [ "${item,,}" = "${want,,}" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 _cli_npm() {
     local sub="${1:-list}"
     [ "$#" -gt 0 ] && shift
-    local do_apply=0 do_replace=0 do_enable=0 json_out=0
+    local do_apply=0 do_replace=0 do_enable=1 do_clean_includes=0 json_out=0
     if _detect_json_flag_strict "" "$sub" "$@"; then
         json_out=1
     fi
@@ -1831,6 +2080,12 @@ _cli_npm() {
         _print_help_maybe_json "$json_out"
         return 0
     fi
+
+    NPM_LAST_REMOVED_CONFS=()
+    NPM_LAST_RETAINED_CONFS=()
+    NPM_LAST_CLEANED_HOST_FILES=()
+    NPM_LAST_CLEANED_INCLUDES_COUNT=0
+    NPM_LAST_DEPLOY_RELOADED=0
 
     local -a pos=()
     while [ "$#" -gt 0 ]; do
@@ -1845,6 +2100,8 @@ _cli_npm() {
                 ;;
             --replace) do_replace=1 ;;
             --enable) do_enable=1 ;;
+            --no-enable) do_enable=0 ;;
+            --clean-includes) do_clean_includes=1 ;;
             --apply) do_apply=1 ;;
             --force|-f) SETIP_FORCE="1" ;;
             --json) json_out=1 ;;
@@ -1868,7 +2125,10 @@ _cli_npm() {
                 _cli_fail "$json_out" "配置文件 ${CONF_FILE} 不可读（建议 sudo）"
                 return 1
             fi
-            load_config_readonly
+            if ! load_config_readonly; then
+                _cli_fail "$json_out" "${CONFIG_LOAD_ERR:-加载配置失败}"
+                return 1
+            fi
             if [ "$json_out" -eq 1 ]; then
                 local -a npm_json_args=()
                 local i r codes target state idx_disp=0
@@ -1998,13 +2258,21 @@ PY
                 _cli_fail "$json_out" "保存配置失败"
                 return 1
             fi
-            _cli_log_ok "$json_out" "已保存 NPM 自定义组: ${gname}.conf -> $(format_regions_display "$parsed_regions")"
-            local apply_rc=0
+            if [ "$do_apply" -eq 1 ]; then
+                _cli_log_ok "$json_out" "已保存 NPM 自定义组: ${gname}.conf -> $(format_regions_display "$parsed_regions")"
+            else
+                _cli_log_ok "$json_out" "已保存 NPM 自定义组: ${gname}.conf -> $(format_regions_display "$parsed_regions")（待执行 setip apply --npm 生效）"
+            fi
+            local apply_rc=0 applied_str="false"
             if [ "$do_apply" -eq 1 ]; then
                 if [ "$ENABLE_NPM" = "yes" ]; then
-                    _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?
+                    if _cli_run_apply "$json_out" apply_npm_only prefer_cache; then
+                        applied_str="true"
+                    else
+                        apply_rc=$?
+                    fi
                 else
-                    _cli_fail "$json_out" "当前 ENABLE_NPM=no，配置已保存但无法应用（请加 --enable 或先执行 setip npm toggle on）"
+                    _cli_fail "$json_out" "当前 ENABLE_NPM=no（因传入 --no-enable），配置已保存但无法应用"
                     _release_setip_lock
                     return 1
                 fi
@@ -2012,16 +2280,16 @@ PY
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _json_print_kv "ok=true" "action=add" "name=${gname}" "regions=${parsed_regions}"
+                    _print_npm_op_json "true" "add" "$applied_str" "" "name=${gname}" "regions=${parsed_regions}" "enable_npm=bool:${ENABLE_NPM}"
                 else
-                    _json_print_kv "ok=false" "error=应用 NPM 规则失败"
+                    _print_npm_op_json "false" "add" "false" "应用 NPM 规则失败" "name=${gname}" "regions=${parsed_regions}" "enable_npm=bool:${ENABLE_NPM}"
                 fi
             fi
             return "$apply_rc"
             ;;
         del)
             if [ "${#pos[@]}" -ne 1 ]; then
-                _cli_fail "$json_out" "用法: setip npm del <组名|序号> [--apply] [--json]"
+                _cli_fail "$json_out" "用法: setip npm del <组名|序号> [--clean-includes] [--apply] [--json]"
                 return 1
             fi
             local target_arg="${pos[0]}"
@@ -2046,29 +2314,48 @@ PY
             fi
             local codes target state
             _parse_fw_rule "${RULES[$match_idx]}" codes target state
-            local ref_out="" rb rp
-            ref_out="$(collect_proxy_host_ref_map 2>/dev/null || true)"
-            if [ -n "$ref_out" ]; then
-                while IFS=$'\t' read -r rb rp; do
-                    if [ "$rb" = "${target}.conf" ] && [ -n "$rp" ]; then
-                        log_warn "${target}.conf 仍被 ${rp} 引用，将保留磁盘文件但停止更新"
-                    fi
-                done <<< "$ref_out"
+            if [ "$do_clean_includes" -eq 1 ]; then
+                _cli_run_apply "$json_out" clean_npm_geoip_includes "${target}.conf" || {
+                    _release_setip_lock
+                    [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "del" "false" "自动移除站点 include 引用失败" "name=${target}"
+                    return 1
+                }
+            else
+                local ref_out="" rb rp
+                ref_out="$(collect_proxy_host_ref_map 2>/dev/null || true)"
+                if [ -n "$ref_out" ]; then
+                    while IFS=$'\t' read -r rb rp; do
+                        if [ "$rb" = "${target}.conf" ] && [ -n "$rp" ]; then
+                            log_warn "${target}.conf 仍被 ${rp} 引用（可加 --clean-includes 自动移除站点 include）"
+                        fi
+                    done <<< "$ref_out"
+                fi
             fi
-            local del_rc=0
+            local del_rc=0 applied_str="false" err_msg=""
             _cli_run_apply "$json_out" setip_npm_del_indices_locked "$match_idx" "$do_apply" || del_rc=$?
+            if [ "$do_apply" -eq 1 ]; then
+                if [ "$del_rc" -ne 0 ]; then
+                    err_msg="应用删除 NPM 自定义组失败"
+                elif _npm_target_was_retained "${target}.conf"; then
+                    del_rc=1
+                    err_msg="${target}.conf 仍被站点引用而保留生效中（可加 --clean-includes 自动移除站点 include 引用）"
+                    [ "$json_out" -eq 0 ] && log_err "$err_msg"
+                else
+                    applied_str="true"
+                fi
+            fi
             _release_setip_lock
             if [ "$del_rc" -eq 0 ]; then
                 _cli_log_ok "$json_out" "已删除 NPM 组: ${target}.conf"
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=true" "action=del" "name=${target}"
+                [ "$json_out" -eq 1 ] && _print_npm_op_json "true" "del" "$applied_str" "" "name=${target}"
             elif [ "$json_out" -eq 1 ]; then
-                _json_print_kv "ok=false" "error=删除 NPM 自定义组失败"
+                _print_npm_op_json "false" "del" "false" "${err_msg:-删除 NPM 自定义组失败}" "name=${target}"
             fi
             return "$del_rc"
             ;;
         toggle)
             if [ "${#pos[@]}" -gt 2 ]; then
-                _cli_fail "$json_out" "用法: setip npm toggle [组名|序号] [on|off] [--apply] [--json]"
+                _cli_fail "$json_out" "用法: setip npm toggle [组名|序号] [on|off] [--clean-includes] [--apply] [--json]"
                 return 1
             fi
             if ! require_root; then
@@ -2111,13 +2398,28 @@ PY
                         return 1
                     fi
                     _cli_log_ok "$json_out" "NPM 开关: ${ENABLE_NPM}"
-                    local apply_rc=0
-                    if [ "$do_apply" -eq 1 ]; then
+                    local apply_rc=0 applied_str="false" err_msg=""
+                    if [ "$ENABLE_NPM" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
+                        _cli_run_apply "$json_out" clean_npm_geoip_includes --all || apply_rc=$?
+                    fi
+                    if [ "$apply_rc" -eq 0 ] && [ "$do_apply" -eq 1 ]; then
                         if [ "$ENABLE_NPM" = "yes" ]; then
-                            _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?
+                            if _cli_run_apply "$json_out" apply_npm_only prefer_cache; then
+                                applied_str="true"
+                            else
+                                apply_rc=$?
+                                err_msg="应用 NPM 规则失败"
+                            fi
                         else
                             _cli_run_apply "$json_out" cleanup_unreferenced_npm_confs || apply_rc=$?
-                            if [ "$apply_rc" -eq 0 ]; then
+                            if [ "$apply_rc" -ne 0 ]; then
+                                err_msg="清理或重载 NPM 规则失败"
+                            elif _npm_target_was_retained ""; then
+                                apply_rc=1
+                                err_msg="部分旧 .conf 仍被站点引用而保留生效中（可加 --clean-includes 自动移除站点 include 引用）"
+                                [ "$json_out" -eq 0 ] && log_err "$err_msg"
+                            else
+                                applied_str="true"
                                 local npm_off_h=""
                                 npm_off_h="$(compute_module_hash npm 2>/dev/null || true)"
                                 write_applied_state_field "APPLIED_NPM_HASH" "$npm_off_h" "APPLIED_NPM_CACHE_HASH" "" || true
@@ -2127,9 +2429,9 @@ PY
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "enable_npm=bool:${ENABLE_NPM}"
+                            _print_npm_op_json "true" "toggle" "$applied_str" "" "enable_npm=bool:${ENABLE_NPM}"
                         else
-                            _json_print_kv "ok=false" "error=应用 NPM 规则失败"
+                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-应用 NPM 规则失败}" "enable_npm=bool:${ENABLE_NPM}"
                         fi
                     fi
                     return "$apply_rc"
@@ -2151,14 +2453,39 @@ PY
                         _release_setip_lock
                         return 1
                     fi
-                    local tog_rc=0
-                    _cli_run_apply "$json_out" setip_npm_toggle_indices_locked "$match_idx" "$explicit" "$do_apply" || tog_rc=$?
+                    local _tc="" _tt="" _ts="" next_st=""
+                    _parse_fw_rule "${RULES[$match_idx]}" _tc _tt _ts || true
+                    if [ -n "$explicit" ]; then
+                        next_st="$explicit"
+                    elif [ "$_ts" = "off" ]; then
+                        next_st="on"
+                    else
+                        next_st="off"
+                    fi
+                    local tog_rc=0 applied_str="false" err_msg=""
+                    if [ "$next_st" = "off" ] && [ "$do_clean_includes" -eq 1 ]; then
+                        _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tt}.conf" || tog_rc=$?
+                    fi
+                    if [ "$tog_rc" -eq 0 ]; then
+                        _cli_run_apply "$json_out" setip_npm_toggle_indices_locked "$match_idx" "$explicit" "$do_apply" || tog_rc=$?
+                    fi
+                    if [ "$do_apply" -eq 1 ]; then
+                        if [ "$tog_rc" -ne 0 ]; then
+                            err_msg="应用 NPM 自定义组状态变更失败"
+                        elif [ "$next_st" = "off" ] && _npm_target_was_retained "${_tt}.conf"; then
+                            tog_rc=1
+                            err_msg="${_tt}.conf 仍被站点引用而保留生效中（可加 --clean-includes 自动移除站点 include 引用）"
+                            [ "$json_out" -eq 0 ] && log_err "$err_msg"
+                        else
+                            applied_str="true"
+                        fi
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$tog_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "target=${p0}"
+                            _print_npm_op_json "true" "toggle" "$applied_str" "" "target=${_tt}" "state=${next_st}" "enabled=bool:${next_st}"
                         else
-                            _json_print_kv "ok=false" "error=切换 NPM 自定义组状态失败"
+                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-切换 NPM 自定义组状态失败}" "target=${_tt}" "state=${next_st}" "enabled=bool:${next_st}"
                         fi
                     fi
                     return "$tog_rc"
@@ -2167,7 +2494,7 @@ PY
             ;;
         cf-realip)
             if [ "${#pos[@]}" -gt 1 ]; then
-                _cli_fail "$json_out" "用法: setip npm cf-realip [on|off|toggle] [--apply] [--json]"
+                _cli_fail "$json_out" "用法: setip npm cf-realip [on|off|toggle] [--clean-includes] [--apply] [--json]"
                 return 1
             fi
             if ! require_root; then
@@ -2207,20 +2534,83 @@ PY
                 return 1
             fi
             _cli_log_ok "$json_out" "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
-            local apply_rc=0
-            [ "$do_apply" -eq 1 ] && [ "$ENABLE_NPM" = "yes" ] && { _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?; }
+            local apply_rc=0 applied_str="false" err_msg=""
+            if [ "$NPM_CF_REALIP" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
+                _cli_run_apply "$json_out" clean_npm_geoip_includes "cloudflare-realip.conf" || apply_rc=$?
+            fi
+            if [ "$apply_rc" -eq 0 ] && [ "$do_apply" -eq 1 ]; then
+                if [ "$ENABLE_NPM" = "yes" ]; then
+                    _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?
+                elif [ "$NPM_CF_REALIP" = "no" ]; then
+                    _cli_run_apply "$json_out" remove_specific_npm_confs "cloudflare-realip.conf" || apply_rc=$?
+                else
+                    apply_rc=1
+                    err_msg="当前 ENABLE_NPM=no，无法应用开启 Cloudflare 真实 IP（请先执行 setip npm toggle on）"
+                    [ "$json_out" -eq 0 ] && log_err "$err_msg"
+                fi
+                if [ "$apply_rc" -ne 0 ]; then
+                    [ -z "$err_msg" ] && err_msg="应用 Cloudflare 真实 IP 配置失败"
+                elif [ "$NPM_CF_REALIP" = "no" ] && _npm_target_was_retained "cloudflare-realip.conf"; then
+                    apply_rc=1
+                    err_msg="cloudflare-realip.conf 仍被站点引用而保留生效中（可加 --clean-includes 自动移除站点 include 引用）"
+                    [ "$json_out" -eq 0 ] && log_err "$err_msg"
+                else
+                    applied_str="true"
+                fi
+            fi
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _json_print_kv "ok=true" "action=cf-realip" "cf_realip=${NPM_CF_REALIP}"
+                    _print_npm_op_json "true" "cf-realip" "$applied_str" "" "cf_realip=bool:${NPM_CF_REALIP}"
                 else
-                    _json_print_kv "ok=false" "error=应用 Cloudflare 真实 IP 配置失败"
+                    _print_npm_op_json "false" "cf-realip" "false" "${err_msg:-应用 Cloudflare 真实 IP 配置失败}" "cf_realip=bool:${NPM_CF_REALIP}"
                 fi
             fi
             return "$apply_rc"
             ;;
+        clean-includes)
+            if [ "${#pos[@]}" -eq 0 ]; then
+                pos=("--all")
+            fi
+            if ! require_root; then
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                return 1
+            fi
+            if ! _acquire_setip_lock; then
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                return 1
+            fi
+            if ! load_config; then
+                _release_setip_lock
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                return 1
+            fi
+            local clean_rc=0 applied_str="false"
+            if [ "$do_apply" -eq 1 ]; then
+                _cli_run_apply "$json_out" clean_npm_geoip_includes --reload "${pos[@]}" || clean_rc=$?
+                if [ "$clean_rc" -eq 0 ]; then
+                    if [ "$ENABLE_NPM" = "yes" ]; then
+                        _cli_run_apply "$json_out" apply_npm_only prefer_cache || clean_rc=$?
+                    else
+                        _cli_run_apply "$json_out" cleanup_unreferenced_npm_confs || clean_rc=$?
+                    fi
+                    [ "$clean_rc" -eq 0 ] && applied_str="true"
+                fi
+            else
+                _cli_run_apply "$json_out" clean_npm_geoip_includes "${pos[@]}" || clean_rc=$?
+            fi
+            _release_setip_lock
+            if [ "$json_out" -eq 1 ]; then
+                if [ "$clean_rc" -eq 0 ]; then
+                    _print_npm_op_json "true" "clean-includes" "$applied_str" ""
+                else
+                    _print_npm_op_json "false" "clean-includes" "false" "清理站点 include 引用或重载失败"
+                fi
+            fi
+            return "$clean_rc"
+            ;;
         *)
-            _cli_fail "$json_out" "未知 npm 操作: ${sub}（支持 add|del|toggle|list|cf-realip）"
+            _cli_fail "$json_out" "未知 npm 操作: ${sub}（支持 add|del|toggle|list|cf-realip|clean-includes）"
             return 1
             ;;
     esac
@@ -2291,7 +2681,8 @@ _cli_resume() {
 
 run_doctor() {
     local json_out="${1:-0}"
-    load_config_readonly
+    local cfg_load_ok=1
+    load_config_readonly || cfg_load_ok=0
     read_applied_state
 
     local -a check_rows=() probe_rows=()
@@ -2314,8 +2705,8 @@ run_doctor() {
     _has_pf_rules && has_pf_rules=1
 
     # 1. 配置文件与回滚/暂停/脏状态
-    if [ -f "$CONF_FILE" ] && [ ! -r "$CONF_FILE" ]; then
-        _doc_add_check "config" "error" "配置文件" "不可读 (${CONF_FILE})"
+    if [ "$cfg_load_ok" -eq 0 ]; then
+        _doc_add_check "config" "error" "配置文件" "${CONFIG_LOAD_ERR:-配置异常 (${CONF_FILE})}"
     else
         _doc_add_check "config" "ok" "配置文件" "正常"
     fi
@@ -2552,7 +2943,7 @@ run_doctor() {
                 [ -z "$pline" ] && continue
                 IFS="$sep" read -r lp pr th rip tp lb drift st lat _ <<< "${pline//$'\t'/$sep}${sep}"
                 probe_rows+=("${lp}"$'\t'"${pr}"$'\t'"${th}"$'\t'"${rip}"$'\t'"${tp}"$'\t'"${lb}"$'\t'"${drift}"$'\t'"${st}"$'\t'"${lat}")
-                if [ "$st" = "timeout" ] || [ "$st" = "refused" ] || [ "$st" = "dns_fail" ]; then
+                if [ "$st" = "timeout" ] || [ "$st" = "refused" ] || [ "$st" = "dns_fail" ] || [ "$st" = "reserved" ]; then
                     warn_cnt=$((warn_cnt + 1))
                 elif [ -n "$drift" ] && [ "$drift" != "-" ]; then
                     warn_cnt=$((warn_cnt + 1))
@@ -2629,6 +3020,7 @@ PY
                     timeout)  msg_disp="${C_YELLOW}超时${C_RESET}" ;;
                     refused)  msg_disp="${C_YELLOW}连接被拒绝${C_RESET}" ;;
                     dns_fail) msg_disp="${C_YELLOW}DNS 解析失败${C_RESET}" ;;
+                    reserved) msg_disp="${C_YELLOW}保留地址（跳过探测）${C_RESET}" ;;
                     udp_skip) msg_disp="${C_DIM}UDP 跳过${C_RESET}" ;;
                     *)        msg_disp="$st" ;;
                 esac
@@ -2713,7 +3105,7 @@ self_update() {
     SELF_UPDATE_CHANGED=0
     SELF_UPDATE_NEW_VER=""
     require_root
-    load_config_readonly
+    load_config_readonly || true
 
     if [ "$do_rollback" -eq 1 ]; then
         _acquire_setip_lock || return 1
@@ -2762,9 +3154,19 @@ self_update() {
 
     local -a update_urls=()
     if [ -n "${_SETIP_CUSTOM_UPDATE_URL:-}" ]; then
+        if ! validate_https_url "$SETIP_UPDATE_URL"; then
+            _cleanup_work_from_index "$clean_mark"
+            log_err "安全校验失败：SETIP_UPDATE_URL 必须使用 https:// 地址"
+            return 1
+        fi
         update_urls=("$SETIP_UPDATE_URL")
     else
         if [ -n "${SETIP_GH_MIRROR:-}" ]; then
+            if ! validate_https_url "${SETIP_GH_MIRROR%/}"; then
+                _cleanup_work_from_index "$clean_mark"
+                log_err "安全校验失败：SETIP_GH_MIRROR 必须使用 https:// 地址"
+                return 1
+            fi
             local m="${SETIP_GH_MIRROR%/}"
             update_urls+=(
                 "${m}/https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh"
@@ -2929,6 +3331,7 @@ uninstall_setip() {
     local auto_yes="${1:-0}"
     local force_uninstall="${2:-0}"
     local purge_npm="${3:-0}"
+    local clean_inc="${4:-0}"
     local uninst_err=0
     [ "$force_uninstall" = "1" ] && SETIP_FORCE="1"
 
@@ -3023,6 +3426,9 @@ uninstall_setip() {
         log_warn "清空端口转发表失败，继续卸载"
         uninst_err=1
     fi
+    if [ "$clean_inc" = "1" ]; then
+        NPM_OUT_DIR="$npm_out_dir_hint" clean_npm_geoip_includes --all || uninst_err=1
+    fi
     if [ "$purge_npm" = "1" ] && [ -d "$npm_out_dir_hint" ]; then
         NPM_OUT_DIR="$npm_out_dir_hint" cleanup_unreferenced_npm_confs || uninst_err=1
     fi
@@ -3090,19 +3496,20 @@ setip v${SETIP_VERSION}
   setip pf-refresh                             刷新域名转发 DNS 解析
   setip fw <add|del|toggle|list> ...           非交互管理端口限制规则 [--replace|--apply|--force|--json]
   setip pf <add|del|toggle|list> ...           非交互管理端口转发规则 [--proto|--tport|--label|--geoip|--no-probe|--apply|--force|--json]
-  setip npm <add <地区> [组名]|del|toggle|list|cf-realip> [--apply|--force|--json]
-                                               非交互管理 NPM 自定义组与 Cloudflare 真实 IP
+  setip npm <add|del|toggle|list|cf-realip|clean-includes> [--replace|--no-enable|--clean-includes|--apply|--force|--json]
+                                               非交互管理 NPM 规则与清理站点 include
   setip pause [fw|pf|all] [--minutes N]        应急暂停规则
   setip resume [fw|pf|all] [--if-expired]      恢复已暂停规则
   setip doctor [--json]                        全链路健康体检
   setip test <IP> [端口]                       离线测试 IP 归属与放行结果
   setip npm-list                               查看 NPM 引用清单
-  setip status [--verbose|-v]                  查看状态（-v 输出 nftables 详情与日志）
+  setip status [--verbose|-v] [--json]         查看状态（-v 输出 nftables 详情与日志）
   setip detect-npm                             检测 NPM 环境
   setip cleanup-legacy                         清理旧版残留
   setip self-update [--rollback] [--allow-downgrade] [--skip-verify]
                                                更新或回滚 setip
-  setip uninstall [--yes] [--force]            完全卸载 setip
+  setip uninstall [--yes] [--purge-npm] [--clean-includes] [--force]
+                                               完全卸载 setip
   setip --version                              显示版本
   setip --help                                 显示帮助
 EOF
@@ -3258,7 +3665,10 @@ main() {
                 log_err "配置文件 ${CONF_FILE} 不可读（建议 sudo setip npm-list）"
                 return 1
             fi
-            load_config_readonly
+            if ! load_config_readonly; then
+                log_err "${CONFIG_LOAD_ERR:-加载配置失败}"
+                return 1
+            fi
             show_npm_cheatsheet
             ;;
         status)
@@ -3278,7 +3688,7 @@ main() {
             _check_no_extra_args "cleanup-legacy" "$@" || arg_rc=$?
             if [ "$arg_rc" -eq 2 ]; then return 0; elif [ "$arg_rc" -ne 0 ]; then return 1; fi
             require_root
-            load_config_readonly
+            load_config_readonly || true
             cleanup_legacy
             ;;
         self-update)
@@ -3287,18 +3697,19 @@ main() {
             ;;
         uninstall)
             shift
-            local auto_yes="0" force_uninst="0" purge_npm="0"
+            local auto_yes="0" force_uninst="0" purge_npm="0" clean_inc="0"
             while [ "$#" -gt 0 ]; do
                 case "$1" in
                     --yes|-y) auto_yes="1" ;;
                     --force|-f) force_uninst="1" ;;
                     --purge-npm) purge_npm="1" ;;
+                    --clean-includes) clean_inc="1"; purge_npm="1" ;;
                     -h|--help) print_help; return 0 ;;
                     *) log_err "未知参数: $1"; return 1 ;;
                 esac
                 shift
             done
-            uninstall_setip "$auto_yes" "$force_uninst" "$purge_npm"
+            uninstall_setip "$auto_yes" "$force_uninst" "$purge_npm" "$clean_inc"
             ;;
         --version|-v|version)
             shift
