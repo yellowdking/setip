@@ -2411,7 +2411,10 @@ menu_manage_npm() {
                 fi
                 if [ "$has_del_refs" -eq 1 ]; then
                     if prompt_confirm "同步移除站点 include 引用？ [Y/n]: " y; then
-                        clean_npm_geoip_includes "${del_conf_names[@]}" || true
+                        if ! clean_npm_geoip_includes "${del_conf_names[@]}"; then
+                            set_last_notice err "清理站点 include 引用失败，已取消删除"
+                            continue
+                        fi
                     fi
                 fi
 
@@ -2513,7 +2516,9 @@ menu_manage_npm() {
                 log_ok "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
                 if [ "$NPM_CF_REALIP" = "no" ] && find_proxy_host_refs "cloudflare-realip.conf" >/dev/null 2>&1; then
                     if prompt_confirm "同步移除站点 cloudflare-realip.conf 引用？ [Y/n]: " y; then
-                        clean_npm_geoip_includes "cloudflare-realip.conf" || true
+                        if ! clean_npm_geoip_includes "cloudflare-realip.conf"; then
+                            log_warn "清理站点 cloudflare-realip.conf 引用失败"
+                        fi
                     fi
                 fi
                 if [ "$ENABLE_NPM" = "yes" ]; then
