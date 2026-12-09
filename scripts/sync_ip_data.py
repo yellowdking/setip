@@ -19,9 +19,13 @@ Outputs 36 pure-LF CIDR files matching setip's URL layout:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
+import hashlib
 import ipaddress
 import json
+import os
+import secrets
 import sys
 import tempfile
 import urllib.error
@@ -93,8 +97,11 @@ EXCLUDED_V4_SPANS: tuple[tuple[int, int], ...] = tuple(
             ipaddress.IPv4Network("172.16.0.0/12"),
             ipaddress.IPv4Network("192.0.0.0/24"),
             ipaddress.IPv4Network("192.0.2.0/24"),
+            ipaddress.IPv4Network("192.31.196.0/24"),
+            ipaddress.IPv4Network("192.52.193.0/24"),
             ipaddress.IPv4Network("192.88.99.0/24"),
             ipaddress.IPv4Network("192.168.0.0/16"),
+            ipaddress.IPv4Network("192.175.48.0/24"),
             ipaddress.IPv4Network("198.18.0.0/15"),
             ipaddress.IPv4Network("198.51.100.0/24"),
             ipaddress.IPv4Network("203.0.113.0/24"),
@@ -146,10 +153,148 @@ MIN_CHINA_IPS = 200_000_000
 MAX_CHINA_IPS = 680_000_000
 MAX_NATIONAL_SHRINK_RATIO = 0.30
 MAX_PROVINCE_SHRINK_RATIO = 0.50
+MAX_NATIONAL_EXPAND_RATIO = 0.45
+MAX_PROVINCE_EXPAND_RATIO = 0.60
 
-USER_AGENT = "setip-ipdata-sync/2.1"
+USER_AGENT = "setip-ipdata-sync/2.5"
 
 Span = tuple[int, int]
+
+# Pure-Python RFC 8032 Ed25519 (zero external dependencies)
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_recover_x(y: int, sign: int) -> int | None:
+    if y >= _ED_P:
+        return None
+    x2 = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - x2) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if (x * x - x2) % _ED_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_BX = _ed_recover_x(_ED_BY, 0)
+_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
+
+
+def _ed_point_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * _ED_D * t1 * t2) % _ED_P
+    d = (2 * z1 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed_point_mul(s: int, p: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    q = (0, 1, 1, 0)
+    r = p
+    while s > 0:
+        if s & 1:
+            q = _ed_point_add(q, r)
+        r = _ed_point_add(r, r)
+        s >>= 1
+    return q
+
+
+def _ed_point_compress(p: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = p
+    zinv = pow(z, _ED_P - 2, _ED_P)
+    x = (x * zinv) % _ED_P
+    y = (y * zinv) % _ED_P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_point_decompress(b: bytes) -> tuple[int, int, int, int] | None:
+    if len(b) != 32:
+        return None
+    y = int.from_bytes(b, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+def _ed_clamp_scalar(seed: bytes) -> tuple[int, bytes]:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def parse_ed25519_key_bytes(raw: str, expected_len: int = 32) -> bytes:
+    """Decode a hex or base64 Ed25519 32-byte key/seed (or 64-byte signature)."""
+    s = raw.strip()
+    if not s:
+        raise ValueError("Empty Ed25519 key material")
+    if len(s) == expected_len * 2:
+        try:
+            data = bytes.fromhex(s)
+            if len(data) == expected_len:
+                return data
+        except ValueError:
+            pass
+    try:
+        data = base64.b64decode(s, validate=True)
+        if len(data) == expected_len:
+            return data
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"Invalid Ed25519 key encoding: {exc}") from exc
+    raise ValueError(f"Ed25519 key must decode to exactly {expected_len} bytes")
+
+
+def ed25519_public_from_seed(seed: bytes) -> bytes:
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    a, _ = _ed_clamp_scalar(seed)
+    return _ed_point_compress(_ed_point_mul(a, _ED_B))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    a, prefix = _ed_clamp_scalar(seed)
+    pub = _ed_point_compress(_ed_point_mul(a, _ED_B))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED_L
+    r_enc = _ed_point_compress(_ed_point_mul(r, _ED_B))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + message).digest(), "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def ed25519_verify(pub: bytes, message: bytes, sig: bytes) -> bool:
+    if len(pub) != 32 or len(sig) != 64:
+        return False
+    a_pt = _ed_point_decompress(pub)
+    r_pt = _ed_point_decompress(sig[:32])
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(sig[32:], "little")
+    if s >= _ED_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pub + message).digest(), "little") % _ED_L
+    lhs = _ed_point_mul(s, _ED_B)
+    rhs = _ed_point_add(r_pt, _ed_point_mul(k, a_pt))
+    return _ed_point_compress(lhs) == _ed_point_compress(rhs)
 
 
 def merge_spans(spans: list[Span]) -> list[Span]:
@@ -271,7 +416,18 @@ def parse_cidr_text_to_spans(text: str, source_label: str = "<text>") -> list[Sp
         net_int = ip_int & mask
         bcast_int = net_int | (~mask & 0xFFFFFFFF)
         spans.append((net_int, bcast_int))
-    return sanitize_public_v4_spans(spans)
+    raw_merged = merge_spans(spans)
+    clean_spans = sanitize_public_v4_spans(raw_merged)
+    raw_ips = sum(e - s + 1 for s, e in raw_merged)
+    clean_ips = sum(e - s + 1 for s, e in clean_spans)
+    if raw_ips > 0:
+        dropped_ips = raw_ips - clean_ips
+        if dropped_ips > max(65536, int(raw_ips * 0.05)):
+            raise ValueError(
+                f"Excessive private/bogon IPv4 space in {source_label}: "
+                f"{dropped_ips}/{raw_ips} IPs excluded"
+            )
+    return clean_spans
 
 
 def normalize_province_code(raw_prov: str, raw_country: str = "") -> str | None:
@@ -667,6 +823,7 @@ def validate_dataset(
     dataset: dict[str, list[Span]],
     prev_dir: Path | None = None,
     allow_shrink: bool = False,
+    require_disjoint: bool = False,
 ) -> dict[str, dict[str, int]]:
     """Enforce completeness, minimum CIDR/IP thresholds, and anti-shrink guards."""
     expected_keys = {"special/china.txt", "country/CN.txt"} | {
@@ -736,6 +893,17 @@ def validate_dataset(
             "(Mainland + HK/MO/TW)"
         )
 
+    if require_disjoint:
+        seen_prov_spans: list[Span] = []
+        for code, _, _ in PROVINCES:
+            p_key = f"cncity/{code}.txt"
+            p_spans = sanitized_map[p_key]
+            if seen_prov_spans and subtract_spans(p_spans, seen_prov_spans) != p_spans:
+                raise ValueError(
+                    f"Dataset invariant violated: {p_key} overlaps another province span"
+                )
+            seen_prov_spans = merge_spans(seen_prov_spans + p_spans)
+
     if prev_dir is not None and prev_dir.is_dir() and not allow_shrink:
         for rel_path in sorted(expected_keys):
             prev_file = prev_dir / rel_path
@@ -749,16 +917,20 @@ def validate_dataset(
             if prev_ips <= 0:
                 continue
             new_ips = stats[rel_path]["ips"]
-            max_drop = (
-                MAX_NATIONAL_SHRINK_RATIO
-                if rel_path in ("special/china.txt", "country/CN.txt")
-                else MAX_PROVINCE_SHRINK_RATIO
-            )
+            is_national = rel_path in ("special/china.txt", "country/CN.txt")
+            max_drop = MAX_NATIONAL_SHRINK_RATIO if is_national else MAX_PROVINCE_SHRINK_RATIO
             if new_ips < prev_ips * (1.0 - max_drop):
                 drop_pct = (1.0 - (new_ips / prev_ips)) * 100.0
                 raise ValueError(
                     f"Anti-shrink guard triggered on {rel_path}: "
                     f"prev_ips={prev_ips}, new_ips={new_ips} (-{drop_pct:.1f}% > {max_drop * 100:.0f}%)"
+                )
+            max_expand = MAX_NATIONAL_EXPAND_RATIO if is_national else MAX_PROVINCE_EXPAND_RATIO
+            if new_ips > prev_ips * (1.0 + max_expand):
+                grow_pct = ((new_ips / prev_ips) - 1.0) * 100.0
+                raise ValueError(
+                    f"Anti-expansion guard triggered on {rel_path}: "
+                    f"prev_ips={prev_ips}, new_ips={new_ips} (+{grow_pct:.1f}% > {max_expand * 100:.0f}%)"
                 )
 
     return stats
@@ -769,9 +941,12 @@ def write_dataset(
     dataset: dict[str, list[Span]],
     stats: dict[str, dict[str, int]],
     upstream_info: dict[str, str],
+    disjoint_provinces: bool = False,
+    signing_seed: bytes | None = None,
 ) -> None:
-    """Atomically write all 36 CIDR text files (pure LF, no BOM) and manifest.json."""
+    """Atomically write all 36 CIDR text files (pure LF, no BOM), manifest.json, and optional manifest.json.sig."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_files: dict[str, dict[str, int | str]] = {}
     for rel_path in sorted(stats.keys()):
         target = out_dir / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -781,13 +956,18 @@ def write_dataset(
             tf.write(payload)
             tmp_name = tf.name
         Path(tmp_name).replace(target)
+        entry: dict[str, int | str] = dict(stats[rel_path])
+        entry["bytes"] = len(payload)
+        entry["sha256"] = hashlib.sha256(payload).hexdigest()
+        manifest_files[rel_path] = entry
 
-    manifest = {
-        "schema_version": 1,
+    manifest: dict[str, object] = {
+        "schema_version": 2,
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "upstream": upstream_info,
-        "total_files": len(stats),
-        "files": stats,
+        "disjoint_provinces": bool(disjoint_provinces),
+        "total_files": len(manifest_files),
+        "files": manifest_files,
     }
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     manifest_target = out_dir / "manifest.json"
@@ -795,6 +975,17 @@ def write_dataset(
         tf.write(manifest_bytes)
         tmp_manifest = tf.name
     Path(tmp_manifest).replace(manifest_target)
+
+    sig_target = out_dir / "manifest.json.sig"
+    if signing_seed is not None:
+        sig_raw = ed25519_sign(signing_seed, manifest_bytes)
+        sig_payload = (base64.b64encode(sig_raw).decode("ascii") + "\n").encode("ascii")
+        with tempfile.NamedTemporaryFile(dir=out_dir, delete=False) as tf:
+            tf.write(sig_payload)
+            tmp_sig = tf.name
+        Path(tmp_sig).replace(sig_target)
+    elif sig_target.exists():
+        sig_target.unlink()
 
 
 def datasets_txt_equal(dir_a: Path, dir_b: Path) -> bool:
@@ -821,14 +1012,17 @@ def sync_ip_data(
     max_stale_days: int = 30,
     allow_shrink: bool = False,
     timeout: float = 45.0,
+    signing_seed: bytes | None = None,
 ) -> tuple[dict[str, str], dict[str, dict[str, int]], bool]:
     """Run sync/compile pipeline, returning (upstream_info, stats, changed_vs_prev)."""
+    disjoint_provinces = False
     if source == "metowolf":
         dataset, info = build_from_metowolf(max_stale_days=max_stale_days, timeout=timeout)
-        stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
+        stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink, require_disjoint=False)
     elif source == "ip2region":
         dataset, info = build_from_ip2region(timeout=max(timeout, 60.0))
-        stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
+        disjoint_provinces = True
+        stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink, require_disjoint=True)
     elif source in ("auto", "hybrid"):
         mw_ds: dict[str, list[Span]] | None = None
         mw_info: dict[str, str] = {}
@@ -856,6 +1050,7 @@ def sync_ip_data(
 
         if mw_ds is not None and i2_ds is not None:
             dataset = fuse_datasets(mw_ds, i2_ds)
+            disjoint_provinces = True
             info = {
                 "source": "metowolf+ip2region+mayaxcn",
                 "primary_url": mw_info.get("primary_url", ""),
@@ -863,13 +1058,14 @@ def sync_ip_data(
                 "ip2region_url": i2_info.get("primary_url", ""),
                 "apnic_enrichment": i2_info.get("apnic_enrichment", ""),
             }
-            stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
+            stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink, require_disjoint=True)
         elif i2_ds is not None:
             dataset = i2_ds
+            disjoint_provinces = True
             info = dict(i2_info)
             if mw_exc is not None:
                 info["fallback_reason"] = str(mw_exc)
-            stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
+            stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink, require_disjoint=True)
         elif mw_ds is not None:
             if prev_dir is not None and not allow_shrink:
                 prev_manifest = prev_dir / "manifest.json"
@@ -889,7 +1085,7 @@ def sync_ip_data(
             info = dict(mw_info)
             if i2_exc is not None:
                 info["degraded_reason"] = str(i2_exc)
-            stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink)
+            stats = validate_dataset(dataset, prev_dir=prev_dir, allow_shrink=allow_shrink, require_disjoint=False)
         else:
             raise RuntimeError(
                 f"Both GeoIP upstreams failed: metowolf=({mw_exc}); ip2region=({i2_exc})"
@@ -897,8 +1093,28 @@ def sync_ip_data(
     else:
         raise ValueError(f"Unsupported source mode: {source!r}")
 
-    write_dataset(out_dir, dataset, stats, info)
+    write_dataset(
+        out_dir,
+        dataset,
+        stats,
+        info,
+        disjoint_provinces=disjoint_provinces,
+        signing_seed=signing_seed,
+    )
     changed = True if prev_dir is None else not datasets_txt_equal(prev_dir, out_dir)
+    if not changed and prev_dir is not None:
+        prev_mf_path = prev_dir / "manifest.json"
+        if not prev_mf_path.is_file():
+            changed = True
+        else:
+            try:
+                prev_mf = json.loads(prev_mf_path.read_text(encoding="utf-8"))
+                if int(prev_mf.get("schema_version", 1)) < 2:
+                    changed = True
+            except Exception:  # noqa: BLE001
+                changed = True
+        if signing_seed is not None and not (prev_dir / "manifest.json.sig").is_file():
+            changed = True
     return info, stats, changed
 
 
@@ -907,8 +1123,13 @@ def main(argv: list[str] | None = None) -> int:
         description="Sync or compile setip's 36-file GeoIP CIDR dataset."
     )
     parser.add_argument(
+        "--keygen",
+        action="store_true",
+        help="Generate a new Ed25519 signing keypair (seed + public key) and exit.",
+    )
+    parser.add_argument(
         "--out-dir",
-        required=True,
+        default="",
         help="Destination directory for special/, country/, cncity/, and manifest.json.",
     )
     parser.add_argument(
@@ -931,7 +1152,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--allow-shrink",
         action="store_true",
-        help="Bypass anti-shrink comparison against --prev-dir.",
+        help="Bypass anti-shrink/anti-expansion comparison against --prev-dir.",
+    )
+    parser.add_argument(
+        "--signing-key-env",
+        default="SETIP_DATA_SIGNING_KEY",
+        help="Environment variable carrying the 32-byte Ed25519 seed (hex or base64) to sign manifest.json.",
     )
     parser.add_argument(
         "--timeout",
@@ -941,8 +1167,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.keygen:
+        seed = secrets.token_bytes(32)
+        pub = ed25519_public_from_seed(seed)
+        print(f"SETIP_DATA_SIGNING_KEY={seed.hex()}")
+        print(f"SETIP_DATA_PUBKEY={pub.hex()}")
+        return 0
+
+    if not args.out_dir:
+        parser.error("--out-dir is required unless --keygen is specified")
+
     out_dir = Path(args.out_dir).resolve()
     prev_dir = Path(args.prev_dir).resolve() if args.prev_dir else None
+
+    signing_seed: bytes | None = None
+    raw_key = os.environ.get(args.signing_key_env, "").strip() if args.signing_key_env else ""
+    if raw_key:
+        try:
+            signing_seed = parse_ed25519_key_bytes(raw_key, expected_len=32)
+        except ValueError as exc:
+            print(f"ERROR: invalid {args.signing_key_env}: {exc}", file=sys.stderr)
+            return 1
 
     try:
         info, stats, changed = sync_ip_data(
@@ -952,6 +1197,7 @@ def main(argv: list[str] | None = None) -> int:
             max_stale_days=args.max_stale_days,
             allow_shrink=args.allow_shrink,
             timeout=args.timeout,
+            signing_seed=signing_seed,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -959,8 +1205,9 @@ def main(argv: list[str] | None = None) -> int:
 
     china_s = stats["special/china.txt"]
     cn_s = stats["country/CN.txt"]
+    signed_flag = "true" if signing_seed is not None else "false"
     print(
-        f"OK: source={info['source']} changed={str(changed).lower()} "
+        f"OK: source={info['source']} changed={str(changed).lower()} signed={signed_flag} "
         f"files={len(stats)} china={china_s['cidrs']}cidrs/{china_s['ips']}ips "
         f"CN={cn_s['cidrs']}cidrs/{cn_s['ips']}ips"
     )
