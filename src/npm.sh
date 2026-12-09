@@ -529,7 +529,7 @@ _find_native_nginx_bin() {
 }
 
 _is_native_nginx_process_running() {
-    if [ -n "${SETIP_MOCK_NATIVE_NGINX_RUNNING:-}" ]; then
+    if [ "${SETIP_NO_ROOT_CHECK:-0}" = "1" ] && [ -n "${SETIP_MOCK_NATIVE_NGINX_RUNNING:-}" ]; then
         [ "$SETIP_MOCK_NATIVE_NGINX_RUNNING" = "1" ]
         return $?
     fi
@@ -1134,17 +1134,65 @@ for item in reversed(entries):
                 except Exception:
                     pass
     else:
+        import hashlib
         src_p = Path(src_s)
         dst_p = Path(dst_s)
-        if not src_p.is_file():
-            errs.append(f"missing file backup: {src_s}")
-            continue
+        expected_new_sha = item.get("new_sha256", "")
+        removed_snippets = item.get("removed_snippets") or []
+        orig_uid = item.get("uid", -1)
+        orig_gid = item.get("gid", -1)
+        orig_mode = item.get("mode", -1)
         tmp_name = ""
         try:
-            with tempfile.NamedTemporaryFile(dir=str(dst_p.parent), prefix=f".{dst_p.name}.rb.", delete=False) as tf:
-                tmp_name = tf.name
-            shutil.copy2(src_p, tmp_name)
-            os.replace(tmp_name, dst_p)
+            cur_st = dst_p.stat() if dst_p.is_file() else None
+            use_uid = orig_uid if isinstance(orig_uid, int) and orig_uid >= 0 else (cur_st.st_uid if cur_st else -1)
+            use_gid = orig_gid if isinstance(orig_gid, int) and orig_gid >= 0 else (cur_st.st_gid if cur_st else -1)
+            use_mode = orig_mode if isinstance(orig_mode, int) and orig_mode >= 0 else ((cur_st.st_mode & 0o7777) if cur_st else 0o644)
+
+            cur_bytes = dst_p.read_bytes() if dst_p.is_file() else b""
+            cur_sha = hashlib.sha256(cur_bytes).hexdigest() if dst_p.is_file() else ""
+            if expected_new_sha and cur_sha and cur_sha != expected_new_sha and removed_snippets:
+                # 并发编辑保护：仅补回被清理的 include 片段，保留回滚窗口内的并发修改
+                cur_text = cur_bytes.decode("utf-8", errors="surrogateescape")
+                missing = [s for s in removed_snippets if s and s not in cur_text]
+                if missing:
+                    add_block = "\n".join(missing) + "\n"
+                    rbrace = cur_text.rfind("}")
+                    if rbrace != -1:
+                        merged = cur_text[:rbrace] + ("\n" if rbrace > 0 and not cur_text[:rbrace].endswith("\n") else "") + add_block + cur_text[rbrace:]
+                    else:
+                        merged = cur_text + ("\n" if cur_text and not cur_text.endswith("\n") else "") + add_block
+                    with tempfile.NamedTemporaryFile(
+                        "w",
+                        encoding="utf-8",
+                        errors="surrogateescape",
+                        dir=str(dst_p.parent),
+                        prefix=f".{dst_p.name}.rb.",
+                        delete=False,
+                    ) as tf:
+                        tf.write(merged)
+                        tmp_name = tf.name
+                    os.chmod(tmp_name, use_mode)
+                    if use_uid >= 0 and use_gid >= 0:
+                        try:
+                            os.chown(tmp_name, use_uid, use_gid)
+                        except PermissionError:
+                            pass
+                    os.replace(tmp_name, dst_p)
+            else:
+                if not src_p.is_file():
+                    errs.append(f"missing file backup: {src_s}")
+                    continue
+                with tempfile.NamedTemporaryFile(dir=str(dst_p.parent), prefix=f".{dst_p.name}.rb.", delete=False) as tf:
+                    tmp_name = tf.name
+                shutil.copy2(src_p, tmp_name)
+                os.chmod(tmp_name, use_mode)
+                if use_uid >= 0 and use_gid >= 0:
+                    try:
+                        os.chown(tmp_name, use_uid, use_gid)
+                    except PermissionError:
+                        pass
+                os.replace(tmp_name, dst_p)
         except Exception as exc:
             if tmp_name:
                 try:
@@ -1287,20 +1335,18 @@ clean_npm_geoip_includes() {
             fi
         fi
 
-        if [ "$runtime" = "native" ] || [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]]; then
-            [ -f "/etc/nginx/nginx.conf" ] && ph_files+=("/etc/nginx/nginx.conf")
-            for f in /etc/nginx/conf.d/*.conf /etc/nginx/snippets/*.conf /etc/nginx/sites-enabled/*; do
-                [ -f "$f" ] && ph_files+=("$f")
-            done
-        fi
-        if [ "$runtime" = "native" ] || [[ "$out_dir" == /opt/1panel/* ]]; then
+        if [[ "$out_dir" == /opt/1panel/* ]]; then
             for f in /opt/1panel/apps/openresty/openresty/conf/conf.d/*.conf /opt/1panel/www/sites/*/proxy/*.conf; do
                 [ -f "$f" ] && ph_files+=("$f")
             done
-        fi
-        if [ "$runtime" = "native" ] || [[ "$out_dir" == /www/server/* ]]; then
+        elif [[ "$out_dir" == /www/server/* ]]; then
             [ -f "/www/server/nginx/conf/nginx.conf" ] && ph_files+=("/www/server/nginx/conf/nginx.conf")
             for f in /www/server/panel/vhost/nginx/*.conf; do
+                [ -f "$f" ] && ph_files+=("$f")
+            done
+        elif [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]] || { [ "$runtime" = "native" ] && [ "$has_npm_layout" -eq 0 ]; }; then
+            [ -f "/etc/nginx/nginx.conf" ] && ph_files+=("/etc/nginx/nginx.conf")
+            for f in /etc/nginx/conf.d/*.conf /etc/nginx/snippets/*.conf /etc/nginx/sites-enabled/*; do
                 [ -f "$f" ] && ph_files+=("$f")
             done
         fi
@@ -1328,6 +1374,7 @@ clean_npm_geoip_includes() {
         SETIP_INC_DB_FILES="$(printf '%s\n' "${db_files[@]+"${db_files[@]}"}")" \
         python3 - "${ph_files[@]+"${ph_files[@]}"}" <<'PY'
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -1449,6 +1496,10 @@ def _read_nginx_token(text: str, pos: int):
 
 # 字符级 Nginx 词法扫描器：严格区分引号字符串、注释与跨行语句边界，绝不误删字符串字面量内的 include 文本，完整支持跨行 include
 def strip_includes_from_text(content: str):
+    bom_prefix = ""
+    if content.startswith("\ufeff"):
+        bom_prefix = "\ufeff"
+        content = content[1:]
     n = len(content)
     spans_to_remove = []
     removed_snippets = []
@@ -1515,7 +1566,7 @@ def strip_includes_from_text(content: str):
         stmt_ready = False
 
     if not spans_to_remove:
-        return content, 0, []
+        return bom_prefix + content, 0, []
 
     pieces = []
     prev = 0
@@ -1527,7 +1578,7 @@ def strip_includes_from_text(content: str):
         prev = max(prev, e)
     if prev < n:
         pieces.append(content[prev:])
-    return "".join(pieces), len(spans_to_remove), removed_snippets
+    return bom_prefix + "".join(pieces), len(spans_to_remove), removed_snippets
 
 manifest_path = bak_dir / "manifest.json"
 manifest = []
@@ -1551,27 +1602,42 @@ try:
         if not fpath.is_file():
             continue
         raw_text = fpath.read_text(encoding="utf-8", errors="surrogateescape")
-        new_text, cnt, _ = strip_includes_from_text(raw_text)
+        new_text, cnt, removed_snips = strip_includes_from_text(raw_text)
         if cnt <= 0 or new_text == raw_text:
             continue
+        st = fpath.stat()
+        st_mode = st.st_mode & 0o7777
+        st_uid = st.st_uid
+        st_gid = st.st_gid
         bak_path = bak_dir / f"host_{idx}.bak"
         shutil.copy2(fpath, bak_path)
-        manifest.append({"kind": "file", "bak": str(bak_path), "dst": str(fpath)})
+        new_bytes = new_text.encode("utf-8", errors="surrogateescape")
+        manifest.append({
+            "kind": "file",
+            "bak": str(bak_path),
+            "dst": str(fpath),
+            "new_sha256": hashlib.sha256(new_bytes).hexdigest(),
+            "removed_snippets": removed_snips,
+            "uid": st_uid,
+            "gid": st_gid,
+            "mode": st_mode,
+        })
         flush_manifest()
-        st_mode = fpath.stat().st_mode & 0o7777
         tmp_name = ""
         try:
             with tempfile.NamedTemporaryFile(
-                "w",
-                encoding="utf-8",
-                errors="surrogateescape",
+                "wb",
                 dir=str(fpath.parent),
                 prefix=f".{fpath.name}.tmp.",
                 delete=False,
             ) as tf:
-                tf.write(new_text)
+                tf.write(new_bytes)
                 tmp_name = tf.name
             os.chmod(tmp_name, st_mode)
+            try:
+                os.chown(tmp_name, st_uid, st_gid)
+            except PermissionError:
+                pass
             os.replace(tmp_name, fpath)
         except Exception:
             if tmp_name:
