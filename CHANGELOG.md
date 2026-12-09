@@ -2,6 +2,17 @@
 
 本项目遵循语义化版本。日期为 UTC。
 
+## v2.5.4 — 2026-12-09
+
+修复 v2.5.3 中防回滚基线主路径与端口转发备份/回滚的 5 项回归与隐患。
+
+### 修复
+
+- **防回滚基线真正生效且防环境变量注入**：`header.sh` 启动时显式初始化 `APPLIED_DATA_TS=""` 与 `PENDING_DATA_TS=""`（防止 `APPLIED_DATA_TS=...` 环境变量注入拉低/拉高基线）；`sync_ip_lists` 在任何校验前调用 `read_applied_state` 从 `.applied_state` 加载真实基线；新时间戳暂存至 `PENDING_DATA_TS`，仅在防火墙/NPM 规则实际应用成功后随 `write_applied_state_field` 原子持久化（移除 `|| true` 吞错，应用失败不再提前推进基线）。
+- **防回滚基线缺失或损坏均 fail-closed**：`PREV_MANIFEST_TS` 格式非法时直接拒绝，不再静默跳过；严格模式下本地缓存已有旧名单/签名却缺少 `manifest.json` 时直接拒绝，杜绝“删除缓存 `manifest.json` 绕过基线”。
+- **镜像探活彻底摘除防回滚时间戳**：`_validate_ip_dataset_dir` 改为显式读取 `_VALIDATE_PREV_MANIFEST_TS`，`_probe_base_url_mirror` 探活时置空 `_VALIDATE_PREV_MANIFEST_TS=""`，确保滞后镜像探活不被误拒，与真实拉取的严格防回滚不再冲突。
+- **端口转发备份失败立即中止且回滚原子化**：`_apply_pf_nft_payload` 在备份现有 `$PF_NFT`/`$PF_DNS_STATE` 失败时直接报错返回，不再误判为“文件原本不存在”导致回滚 `rm -f` 删掉完好原文件；规则与 DNS 状态写入及回滚还原均改为同目录临时文件 + `mv -f` 原子替换，回滚失败显式输出错误日志。
+
 ## v2.5.3 — 2026-12-09
 
 修复 v2.5.2 引入的回归，并补上最后一条未修 P1。

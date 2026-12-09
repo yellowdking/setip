@@ -542,6 +542,22 @@ sync_pf_forward_compat() {
     fi
 }
 
+_atomic_install_file() {
+    local src="$1"
+    local dst="$2"
+    local mode="${3:-0644}"
+    local dst_dir="" dst_base="" tmp_f=""
+    dst_dir="$(dirname "$dst")"
+    dst_base="$(basename "$dst")"
+    [ -d "$dst_dir" ] || mkdir -p "$dst_dir" || return 1
+    tmp_f="$(mktemp "${dst_dir}/.${dst_base}.tmp.XXXXXX")" || return 1
+    if ! cp -f -- "$src" "$tmp_f" || ! chmod "$mode" "$tmp_f" || ! mv -f -- "$tmp_f" "$dst"; then
+        rm -f -- "$tmp_f" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
 _apply_pf_nft_payload() {
     local work_dir="$1"
     local out_pf_nft="$2"
@@ -557,23 +573,38 @@ _apply_pf_nft_payload() {
     }
     local prev_pf_existed=0 prev_pf_bak="${work_dir}/prev_pf.nft"
     if _nft_table_exists ip "$PF_NFT_TABLE" && [ -s "$PF_NFT" ]; then
-        cp -a "$PF_NFT" "$prev_pf_bak" 2>/dev/null && prev_pf_existed=1 || true
+        if ! cp -a "$PF_NFT" "$prev_pf_bak"; then
+            log_err "备份现有端口转发内核规则失败，已中止应用"
+            return 1
+        fi
+        prev_pf_existed=1
     fi
-    # 同步备份已落盘的规则与 DNS 状态：回滚必须同时还原内核与磁盘，否则重启会加载被否决的规则，
-    # 且 pf-refresh 会以被否决后的新状态为基线、不再自愈
+    # 同步备份已落盘的规则与 DNS 状态：备份失败立即中止，绝不把备份失败误判为“文件原本不存在”
     local prev_pf_file_bak="${work_dir}/prev_pf_file.nft"
     local prev_pf_state_bak="${work_dir}/prev_pf_state.json"
     local had_pf_file=0 had_pf_state=0
-    [ -s "$PF_NFT" ] && cp -a "$PF_NFT" "$prev_pf_file_bak" 2>/dev/null && had_pf_file=1
-    [ -s "$PF_DNS_STATE" ] && cp -a "$PF_DNS_STATE" "$prev_pf_state_bak" 2>/dev/null && had_pf_state=1
+    if [ -e "$PF_NFT" ]; then
+        if ! cp -a "$PF_NFT" "$prev_pf_file_bak"; then
+            log_err "备份现有端口转发规则文件失败 (${PF_NFT})，已中止应用"
+            return 1
+        fi
+        had_pf_file=1
+    fi
+    if [ -e "$PF_DNS_STATE" ]; then
+        if ! cp -a "$PF_DNS_STATE" "$prev_pf_state_bak"; then
+            log_err "备份现有端口转发 DNS 状态失败 (${PF_DNS_STATE})，已中止应用"
+            return 1
+        fi
+        had_pf_state=1
+    fi
     _run_no_lock_fd nft -f "$final_pf_nft" || {
         log_err "加载端口转发 nftables 规则失败"
         return 1
     }
     local post_err=0
-    install -m 0644 "$final_pf_nft" "$PF_NFT" || post_err=1
+    _atomic_install_file "$final_pf_nft" "$PF_NFT" 0644 || post_err=1
     if [ "$post_err" -eq 0 ] && [ -f "$out_pf_dns_state" ]; then
-        install -m 0644 "$out_pf_dns_state" "$PF_DNS_STATE" || post_err=1
+        _atomic_install_file "$out_pf_dns_state" "$PF_DNS_STATE" 0644 || post_err=1
     fi
     if [ "$post_err" -eq 0 ]; then
         sync_forward_sysctl 1 || post_err=1
@@ -587,19 +618,31 @@ _apply_pf_nft_payload() {
     if [ "$post_err" -ne 0 ]; then
         log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE} 与已落盘文件"
         if [ "$prev_pf_existed" -eq 1 ] && [ -s "$prev_pf_bak" ]; then
-            _run_no_lock_fd nft -f "$prev_pf_bak" >/dev/null 2>&1 || true
+            if ! _run_no_lock_fd nft -f "$prev_pf_bak" >/dev/null 2>&1; then
+                log_err "回滚内核端口转发表失败 (table ip ${PF_NFT_TABLE})"
+            fi
         else
-            _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE" >/dev/null 2>&1 || true
+            if ! _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE" >/dev/null 2>&1; then
+                log_err "回滚清理内核端口转发表失败 (table ip ${PF_NFT_TABLE})"
+            fi
         fi
-        if [ "$had_pf_file" -eq 1 ] && [ -s "$prev_pf_file_bak" ]; then
-            install -m 0644 "$prev_pf_file_bak" "$PF_NFT" >/dev/null 2>&1 || true
+        if [ "$had_pf_file" -eq 1 ]; then
+            if ! _atomic_install_file "$prev_pf_file_bak" "$PF_NFT" 0644; then
+                log_err "回滚恢复端口转发规则文件失败 (${PF_NFT})"
+            fi
         else
-            rm -f -- "$PF_NFT" 2>/dev/null || true
+            if ! rm -f -- "$PF_NFT"; then
+                log_err "回滚清理临时端口转发规则文件失败 (${PF_NFT})"
+            fi
         fi
-        if [ "$had_pf_state" -eq 1 ] && [ -s "$prev_pf_state_bak" ]; then
-            install -m 0644 "$prev_pf_state_bak" "$PF_DNS_STATE" >/dev/null 2>&1 || true
+        if [ "$had_pf_state" -eq 1 ]; then
+            if ! _atomic_install_file "$prev_pf_state_bak" "$PF_DNS_STATE" 0644; then
+                log_err "回滚恢复端口转发 DNS 状态文件失败 (${PF_DNS_STATE})"
+            fi
         else
-            rm -f -- "$PF_DNS_STATE" 2>/dev/null || true
+            if ! rm -f -- "$PF_DNS_STATE"; then
+                log_err "回滚清理临时端口转发 DNS 状态文件失败 (${PF_DNS_STATE})"
+            fi
         fi
         return 1
     fi
@@ -2361,7 +2404,7 @@ _validate_ip_dataset_dir() {
     REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-1}" \
     REQUIRE_DISJOINT_PROVINCES="${SETIP_REQUIRE_DISJOINT_PROVINCES:-0}" \
     PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
-    PREV_MANIFEST_TS="${APPLIED_DATA_TS:-}" \
+    PREV_MANIFEST_TS="${_VALIDATE_PREV_MANIFEST_TS:-}" \
     ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
     ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-${SETIP_ALLOW_STALE_MANIFEST:-0}}" \
     SETIP_MAX_IPLIST_BYTES="$max_bytes" \
@@ -2463,7 +2506,7 @@ _probe_base_url_mirror() {
                 rm -f -- "${probe_dir}/manifest.json" 2>/dev/null || true
             fi
         fi
-        if [ "$probe_ok" -eq 1 ] && _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
+        if [ "$probe_ok" -eq 1 ] && _VALIDATE_PREV_CACHE_DIR="" _VALIDATE_PREV_MANIFEST_TS="" _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
             rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" \
                 "${probe_dir}/manifest.json" "${probe_dir}/manifest.json.sig" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
@@ -2487,6 +2530,8 @@ _probe_base_url_mirror() {
 sync_ip_lists() {
     local src_dir="$1"
     local mode="${2:-prefer_cache}"
+    PENDING_DATA_TS=""
+    read_applied_state
     local eff_base_url="${RUNTIME_BASE_URL:-$BASE_URL}"
     eff_base_url="${eff_base_url%/}"
     if ! validate_https_url "$eff_base_url"; then
@@ -2564,7 +2609,11 @@ sync_ip_lists() {
         done
         [ -f "${CACHE_DIR}/manifest.json" ] && cp -a "${CACHE_DIR}/manifest.json" "${src_dir}/manifest.json" 2>/dev/null || true
         [ -f "${CACHE_DIR}/manifest.json.sig" ] && cp -a "${CACHE_DIR}/manifest.json.sig" "${src_dir}/manifest.json.sig" 2>/dev/null || true
-        if [ "$cache_cp_ok" -eq 1 ] && _VALIDATE_ALLOW_STALE_MANIFEST=1 _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+        if [ "$cache_cp_ok" -eq 1 ] && _VALIDATE_ALLOW_STALE_MANIFEST=1 _VALIDATE_PREV_MANIFEST_TS="${APPLIED_DATA_TS:-}" _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+            local _cached_ts=""
+            if [ -f "${src_dir}/manifest.json" ] && _cached_ts="$(_manifest_generated_at "${src_dir}/manifest.json")"; then
+                PENDING_DATA_TS="$_cached_ts"
+            fi
             _warn_if_cache_stale "${req_files[@]}"
             log_info "已复用本地 IP 缓存（${#req_files[@]} 个名单文件，零网络等待）"
             return 0
@@ -2685,7 +2734,7 @@ sync_ip_lists() {
             [ -f "${dl_dir}/manifest.json" ] && cp -a "${dl_dir}/manifest.json" "${cand_set_dir}/manifest.json" 2>/dev/null || true
             [ -f "${dl_dir}/manifest.json.sig" ] && cp -a "${dl_dir}/manifest.json.sig" "${cand_set_dir}/manifest.json.sig" 2>/dev/null || true
         fi
-        if [ "$dl_ok" -eq 1 ] && ! _VALIDATE_PREV_CACHE_DIR="$CACHE_DIR" _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+        if [ "$dl_ok" -eq 1 ] && ! _VALIDATE_PREV_CACHE_DIR="$CACHE_DIR" _VALIDATE_PREV_MANIFEST_TS="${APPLIED_DATA_TS:-}" _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
             if [ "${#download_files[@]}" -lt "${#req_files[@]}" ]; then
                 log_warn "增量补拉名单与旧缓存存在版本跨度，正在全量同步整套名单..."
                 rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
@@ -2698,7 +2747,7 @@ sync_ip_lists() {
                     done
                     [ -f "${dl_dir}/manifest.json" ] && cp -a "${dl_dir}/manifest.json" "${cand_set_dir}/manifest.json" 2>/dev/null || true
                     [ -f "${dl_dir}/manifest.json.sig" ] && cp -a "${dl_dir}/manifest.json.sig" "${cand_set_dir}/manifest.json.sig" 2>/dev/null || true
-                    if [ "$dl_ok" -eq 1 ] && ! _VALIDATE_PREV_CACHE_DIR="$CACHE_DIR" _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+                    if [ "$dl_ok" -eq 1 ] && ! _VALIDATE_PREV_CACHE_DIR="$CACHE_DIR" _VALIDATE_PREV_MANIFEST_TS="${APPLIED_DATA_TS:-}" _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
                         dl_ok=0
                     fi
                 else
@@ -2793,9 +2842,8 @@ sync_ip_lists() {
         done
         local _new_data_ts=""
         if _new_data_ts="$(_manifest_generated_at "${cand_set_dir}/manifest.json")"; then
-            # 记录已通过验签的 manifest 时间戳，作为下一次的防回滚基线：
-            # 基线不再依赖磁盘上未验签的旧 manifest，删除 .sig 无法让重放检查失效
-            write_applied_state_field "APPLIED_DATA_TS" "$_new_data_ts" || true
+            # 暂存新基线时间戳，待防火墙/NPM 规则实际应用成功后再持久化至 .applied_state
+            PENDING_DATA_TS="$_new_data_ts"
         fi
         rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
         if [ "$mode" != "force_refresh" ]; then
@@ -2831,7 +2879,7 @@ sync_ip_lists() {
     done
     [ -f "${CACHE_DIR}/manifest.json" ] && cp -a "${CACHE_DIR}/manifest.json" "${src_dir}/manifest.json" 2>/dev/null || true
     [ -f "${CACHE_DIR}/manifest.json.sig" ] && cp -a "${CACHE_DIR}/manifest.json.sig" "${src_dir}/manifest.json.sig" 2>/dev/null || true
-    if ! _VALIDATE_ALLOW_STALE_MANIFEST=1 _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+    if ! _VALIDATE_ALLOW_STALE_MANIFEST=1 _VALIDATE_PREV_MANIFEST_TS="${APPLIED_DATA_TS:-}" _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
         rm -f -- "${src_dir}"/*.txt "${src_dir}/manifest.json" "${src_dir}/manifest.json.sig" 2>/dev/null || true
         log_err "本地缓存未通过签名或跨文件一致性校验，无法降级回退"
         return 1
@@ -3975,7 +4023,9 @@ _apply_fw_only_locked() {
     local fw_hash="" fw_cache_fp=""
     fw_hash="$(compute_module_hash fw)" || return 1
     fw_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
-    write_applied_state_field "APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp" || return 1
+    local -a fw_state_kv=("APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp")
+    [ -n "${PENDING_DATA_TS:-}" ] && fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+    write_applied_state_field "${fw_state_kv[@]}" || return 1
     save_fw_last_good || return 1
     invalidate_session_caches || true
     if [ -z "$(get_dirty_modules)" ]; then
@@ -4075,7 +4125,9 @@ _apply_npm_only_locked() {
     if [ "${NPM_LAST_DEPLOY_RELOADED:-1}" -eq 1 ]; then
         npm_hash="$(compute_module_hash npm)" || return 1
         npm_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
-        write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp" || return 1
+        local -a npm_state_kv=("APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp")
+        [ -n "${PENDING_DATA_TS:-}" ] && npm_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+        write_applied_state_field "${npm_state_kv[@]}" || return 1
     else
         write_applied_state_field "APPLIED_NPM_HASH" "" "APPLIED_NPM_CACHE_HASH" "" || return 1
     fi
@@ -4201,7 +4253,9 @@ _apply_all_locked_impl() {
         local fw_hash="" fw_cache_fp=""
         fw_hash="$(compute_module_hash fw)" || return 1
         fw_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
-        write_applied_state_field "APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp" || return 1
+        local -a fw_state_kv=("APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp")
+    [ -n "${PENDING_DATA_TS:-}" ] && fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+    write_applied_state_field "${fw_state_kv[@]}" || return 1
         save_fw_last_good || return 1
     fi
 
@@ -4315,7 +4369,9 @@ _apply_all_locked_impl() {
             npm_hash="$(compute_module_hash npm)" || npm_failed=1
             npm_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
             if [ "$npm_failed" -eq 0 ]; then
-                write_applied_state_field "APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp" || npm_failed=1
+                local -a npm_all_kv=("APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp")
+                [ -n "${PENDING_DATA_TS:-}" ] && npm_all_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+                write_applied_state_field "${npm_all_kv[@]}" || npm_failed=1
             fi
         else
             write_applied_state_field "APPLIED_NPM_HASH" "" "APPLIED_NPM_CACHE_HASH" "" || npm_failed=1

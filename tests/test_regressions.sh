@@ -446,6 +446,74 @@ fi
 unset -f realpath
 _destructive_target_reason "/data/geoip" >/dev/null && fail "/data/geoip 不应被拒绝" || pass "/data/geoip 仍允许"
 
+# ==================== 21. v2.5.4: APPLIED_DATA_TS 防环境注入 & 探活不传 PREV_MANIFEST_TS ====================
+_inj_ts="$(APPLIED_DATA_TS="2000-01-01T00:00:00Z" SETIP_LIB_ONLY=1 bash -c 'source "$1"; printf "%s" "$APPLIED_DATA_TS"' _ "$SETIP_SH")"
+assert_eq "环境变量 APPLIED_DATA_TS 启动时被清空（防注入）" "$_inj_ts" ""
+
+SEEN_PROBE_TS_FILE="${WORK}/seen_probe_ts"
+rm -f "$SEEN_PROBE_TS_FILE"
+_probe_ts_check() {
+    local _p_out=""
+    APPLIED_DATA_TS="2099-01-01T00:00:00Z"
+    _run_curl_no_lock() {
+        local url="" out="" prev="" a=""
+        for a in "$@"; do
+            [ "$prev" = "-o" ] && out="$a"
+            [[ "$a" == https://* ]] && url="$a"
+            prev="$a"
+        done
+        [[ "$url" == https://primary.invalid/* ]] && return 22
+        case "$url" in
+            */manifest.json) cp "$FIX/manifest.json" "$out" ;;
+            */manifest.json.sig) cp "$FIX/manifest.json.sig" "$out" ;;
+            *) cp "$FIX/china.txt" "$out" ;;
+        esac
+        return 0
+    }
+    _validate_ip_dataset_dir() {
+        printf '%s' "${_VALIDATE_PREV_MANIFEST_TS:-}" > "$SEEN_PROBE_TS_FILE"
+        return 0
+    }
+    SETIP_BASE_URL_MIRRORS="https://primary.invalid/data https://mirror.invalid/data"
+    _p_out="$(_probe_base_url_mirror "https://primary.invalid/data" "${WORK}/probe_ts")"
+    [ "$_p_out" = "https://mirror.invalid/data" ]
+}
+if (_probe_ts_check); then
+    pass "存在 APPLIED_DATA_TS 时探活仍能切换镜像"
+else
+    fail "存在 APPLIED_DATA_TS 时探活未能切换镜像"
+fi
+assert_eq "探活不传 _VALIDATE_PREV_MANIFEST_TS" "$(cat "$SEEN_PROBE_TS_FILE" 2>/dev/null)" ""
+
+# ==================== 22. v2.5.4: PF 备份 cp 失败立即中止且绝不删除原有规则文件 ====================
+_pf_bak_fail_test() {
+    local d="${WORK}/pf_bak_fail"
+    mkdir -p "$d"
+    PF_NFT="${d}/pf-rules.nft"
+    PF_DNS_STATE="${d}/pf-dns.json"
+    printf 'good-existing-pf-rules\n' > "$PF_NFT"
+    printf '{"a":"1.2.3.4"}\n' > "$PF_DNS_STATE"
+    local new_nft="${d}/new.nft" new_dns="${d}/new.json"
+    printf 'table ip setip_forward {}\n' > "$new_nft"
+    printf '{"a":"5.6.7.8"}\n' > "$new_dns"
+    _wrap_nft_atomic_table() { cp "$3" "$4"; }
+    _nft_table_exists() { return 1; }
+    _run_no_lock_fd() { return 0; }
+    _CP_FAIL=1
+    _apply_pf_nft_payload "$d" "$new_nft" "$new_dns" 0 >/dev/null 2>&1
+    local rc=$?
+    _CP_FAIL=0
+    [ "$rc" -ne 0 ] || return 1
+    [ -f "$PF_NFT" ] && grep -qx 'good-existing-pf-rules' "$PF_NFT" || return 2
+    [ -f "$PF_DNS_STATE" ] && grep -qx '{"a":"1.2.3.4"}' "$PF_DNS_STATE" || return 3
+    return 0
+}
+if (_pf_bak_fail_test); then
+    pass "PF 备份 cp 失败立即中止并完整保留原有 PF_NFT 与 PF_DNS_STATE"
+else
+    fail "PF 备份 cp 失败时误删或破坏了原有 PF 文件"
+fi
+
 echo
 echo "回归测试: ${PASS_CNT} 通过, ${FAIL_CNT} 失败"
 [ "$FAIL_CNT" -eq 0 ]

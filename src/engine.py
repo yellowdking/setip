@@ -2739,15 +2739,18 @@ def run_validate_dataset_mode():
     prev_baseline_ts = None
     if manifest_ts is not None and prev_ts_raw:
         # 首选基线：上次“已通过验签并应用”的 manifest 时间戳（由 .applied_state 持久化），
-        # 不依赖磁盘上未验签的旧 manifest —— 删除旧 .sig 无法让重放检查失效
+        # 格式损坏时 fail-closed 拒绝，绝不静默跳过防回滚检查
         try:
             prev_baseline_ts = _parse_iso_utc_ts(prev_ts_raw)
-        except Exception:
-            prev_baseline_ts = None
+        except Exception as exc:
+            raise SystemExit(
+                f"本地防回滚基线 APPLIED_DATA_TS 格式无效 ({prev_ts_raw!r}): {exc}"
+            )
     elif manifest_ts is not None and prev_cache_str:
-        # 兜底（首次升级、尚无 APPLIED_DATA_TS 时）：读缓存内旧 manifest，但仍要求签名有效；
-        # 签名缺失/无效时不再静默放行，而是拒绝以免形成“删签名即绕过”的路径
-        prev_mf = Path(prev_cache_str) / "manifest.json"
+        # 兜底（首次升级、尚无 APPLIED_DATA_TS 时）：读缓存内旧 manifest，但仍要求文件存在且签名有效；
+        # 缓存内已有旧名单或旧签名却缺少 manifest.json 时同样 fail-closed 拒绝，杜绝“删 manifest 绕过基线”
+        prev_dir_p = Path(prev_cache_str)
+        prev_mf = prev_dir_p / "manifest.json"
         if prev_mf.is_file():
             baseline_ok = False
             prev_bytes = None
@@ -2758,7 +2761,7 @@ def run_validate_dataset_mode():
             if prev_bytes is not None:
                 if require_sig and data_pubkey:
                     try:
-                        prev_sig_path = Path(prev_cache_str) / "manifest.json.sig"
+                        prev_sig_path = prev_dir_p / "manifest.json.sig"
                         prev_sig = _parse_ed25519_bytes(
                             prev_sig_path.read_text(encoding="ascii", errors="strict"), 64
                         )
@@ -2777,10 +2780,26 @@ def run_validate_dataset_mode():
             if baseline_ok:
                 try:
                     prev_obj = json.loads(prev_bytes.decode("utf-8"))
-                    if isinstance(prev_obj, dict) and "generated_at" in prev_obj:
-                        prev_baseline_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
-                except Exception:
+                    if not isinstance(prev_obj, dict) or "generated_at" not in prev_obj:
+                        raise ValueError("missing generated_at")
+                    prev_baseline_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
+                except Exception as exc:
+                    if require_sig:
+                        raise SystemExit(
+                            f"本地缓存 manifest.json 时间戳无效，无法建立防回滚基线: {exc}"
+                        )
                     prev_baseline_ts = None
+        elif require_sig and prev_dir_p.is_dir():
+            has_existing_cache = (
+                (prev_dir_p / "manifest.json.sig").is_file()
+                or (prev_dir_p / "china.txt").is_file()
+                or (prev_dir_p / "cn.txt").is_file()
+            )
+            if has_existing_cache:
+                raise SystemExit(
+                    "本地缓存缺少 manifest.json，无法建立防回滚基线"
+                    "（如确认可丢弃缓存，请删除缓存目录后重试）"
+                )
 
     if prev_baseline_ts is not None and manifest_ts is not None and manifest_ts < prev_baseline_ts:
         raise SystemExit("manifest.json generated_at 早于本地已应用版本，拒绝重放回滚")

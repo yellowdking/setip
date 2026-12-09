@@ -1162,6 +1162,38 @@ class TestEngineV140(unittest.TestCase):
                     }
                 )
 
+            # 10) Corrupted PREV_MANIFEST_TS fails closed (must not skip anti-rollback)
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt cn.txt 450000.txt 440000.txt",
+                        "MANIFEST_FILE": str(mf_path),
+                        "MANIFEST_SIG_FILE": str(sig_path),
+                        "DATA_PUBKEY": pub.hex(),
+                        "REQUIRE_DATA_SIG": "1",
+                        "PREV_MANIFEST_TS": "not-a-valid-timestamp",
+                    }
+                )
+
+            # 11) Deleting manifest.json from an existing strict-mode cache dir fails closed (must not bypass baseline)
+            deleted_mf_cache = root / "deleted_mf_cache"
+            _write_sample_ip_cache(deleted_mf_cache)
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt cn.txt 450000.txt 440000.txt",
+                        "MANIFEST_FILE": str(mf_path),
+                        "MANIFEST_SIG_FILE": str(sig_path),
+                        "DATA_PUBKEY": pub.hex(),
+                        "REQUIRE_DATA_SIG": "1",
+                        "PREV_CACHE_DIR": str(deleted_mf_cache),
+                    }
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
