@@ -13,15 +13,28 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.0"
+SETIP_VERSION="2.5.1"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 SETIP_BASE_URL_MIRRORS="${SETIP_BASE_URL_MIRRORS:-}"
 SETIP_GH_MIRROR="${SETIP_GH_MIRROR:-}"
 SETIP_UPDATE_SHA256_URL="${SETIP_UPDATE_SHA256_URL:-}"
-SETIP_DATA_PUBKEY="${SETIP_DATA_PUBKEY:-4f71fe53510731f4ff8efb9ab40c843b3fa25c1aea6d756f57f7e211f8d47863}"
-SETIP_REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-0}"
+_SETIP_BUILTIN_DATA_PUBKEY="4f71fe53510731f4ff8efb9ab40c843b3fa25c1aea6d756f57f7e211f8d47863"
+SETIP_NO_ROOT_CHECK="${SETIP_NO_ROOT_CHECK:-0}"
+if [ "$SETIP_NO_ROOT_CHECK" = "1" ]; then
+    SETIP_DATA_PUBKEY="${SETIP_DATA_PUBKEY:-$_SETIP_BUILTIN_DATA_PUBKEY}"
+else
+    # 生产模式下锁死仓库内置公钥，防止环境变量替换验签公钥
+    SETIP_DATA_PUBKEY="$_SETIP_BUILTIN_DATA_PUBKEY"
+    unset SETIP_MOCK_NATIVE_NGINX_RUNNING SETIP_MOCK_DNS_MAP SETIP_MOCK_TCP_PROBE SETIP_MOCK_SYSTEMD_TIMERS 2>/dev/null || true
+fi
+SETIP_ALLOW_UNSIGNED_DATA="${SETIP_ALLOW_UNSIGNED_DATA:-0}"
+if [ "$SETIP_ALLOW_UNSIGNED_DATA" = "1" ]; then
+    SETIP_REQUIRE_DATA_SIG="0"
+else
+    SETIP_REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-1}"
+fi
 SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-1048576}"
 [[ "$SETIP_MAX_IPLIST_BYTES" =~ ^[1-9][0-9]*$ ]] || SETIP_MAX_IPLIST_BYTES="1048576"
 SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-25000}"
@@ -33,10 +46,6 @@ SETIP_BIN_PATH="${SETIP_BIN_PATH:-/usr/local/bin/setip}"
 SETIP_SYSTEMD_DIR="${SETIP_SYSTEMD_DIR:-/etc/systemd/system}"
 SETIP_SYSCTL_DIR="${SETIP_SYSCTL_DIR:-/etc/sysctl.d}"
 SETIP_LEGACY_ROOT_DIR="${SETIP_LEGACY_ROOT_DIR:-/root/geoip}"
-SETIP_NO_ROOT_CHECK="${SETIP_NO_ROOT_CHECK:-0}"
-if [ "$SETIP_NO_ROOT_CHECK" != "1" ]; then
-    unset SETIP_MOCK_NATIVE_NGINX_RUNNING SETIP_MOCK_DNS_MAP SETIP_MOCK_TCP_PROBE SETIP_MOCK_SYSTEMD_TIMERS 2>/dev/null || true
-fi
 SETIP_SKIP_DEPS="${SETIP_SKIP_DEPS:-0}"
 SETIP_SKIP_CRON="${SETIP_SKIP_CRON:-0}"
 SETIP_SKIP_SYSTEMD="${SETIP_SKIP_SYSTEMD:-0}"
@@ -3230,23 +3239,38 @@ _release_setip_lock() {
     return 0
 }
 
-# 只读共享锁（供 setip test 等只读查询避免与缓存整集切换竞争）
+# 只读共享锁（供 setip test / lookup_ip_province 等只读查询避免与缓存整集切换竞争；超时时 fail-closed 返回非零）
 _acquire_setip_shared_lock() {
     if [ "${_SETIP_LOCK_DEPTH:-0}" -gt 0 ] || [ -n "${_SETIP_SHARED_LOCK_FD:-}" ]; then
         return 0
     fi
     command -v flock >/dev/null 2>&1 || return 0
     local lock_file="${LOCK_FILE:-${SETIP_DIR}/.setip.lock}"
-    [ -r "$lock_file" ] && [ ! -L "$lock_file" ] || return 0
+    local lock_dir=""
+    lock_dir="$(dirname "$lock_file")"
+    if [ -L "$lock_dir" ] || [ -L "$lock_file" ]; then
+        log_err "安全校验失败：并发锁路径不能为符号链接: ${lock_file}"
+        return 1
+    fi
+    [ -d "$lock_dir" ] || return 0
+    if [ ! -e "$lock_file" ]; then
+        if [ -w "$lock_dir" ]; then
+            : >> "$lock_file" 2>/dev/null || true
+        fi
+    fi
+    [ -r "$lock_file" ] || return 0
     local new_fd=""
     if exec {new_fd}<"$lock_file" 2>/dev/null; then
         if flock -s -w 10 "$new_fd" 2>/dev/null; then
             _SETIP_SHARED_LOCK_FD="$new_fd"
+            return 0
         else
             exec {new_fd}<&- 2>/dev/null || true
+            log_err "等待只读共享锁超时 (10s): ${lock_file}"
+            return 1
         fi
     fi
-    return 0
+    return 1
 }
 
 _release_setip_shared_lock() {
@@ -5395,10 +5419,11 @@ _validate_ip_dataset_dir() {
     MANIFEST_FILE="$mf_path" \
     MANIFEST_SIG_FILE="$mf_sig_path" \
     DATA_PUBKEY="${SETIP_DATA_PUBKEY:-}" \
-    REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-0}" \
+    REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-1}" \
     REQUIRE_DISJOINT_PROVINCES="${SETIP_REQUIRE_DISJOINT_PROVINCES:-0}" \
     PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
     ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
+    ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-0}" \
     SETIP_MAX_IPLIST_BYTES="$max_bytes" \
     SETIP_MAX_IPLIST_LINES="$max_lines" \
     run_engine_mode "validate_dataset" >/dev/null 2>&1
@@ -5434,6 +5459,13 @@ _probe_base_url_mirror() {
     if [ -n "${SETIP_BASE_URL_MIRRORS:-}" ]; then
         m_raw="$(normalize_list_input "$SETIP_BASE_URL_MIRRORS")"
         IFS=' ' read -ra raw_list <<< "$m_raw" || true
+    elif [ "${SETIP_REQUIRE_DATA_SIG:-1}" = "1" ] && [ "${SETIP_ALLOW_UNSIGNED_DATA:-0}" != "1" ]; then
+        # 默认严格验签模式：仅在已签名的自托管 ip-data 镜像间切换，绝不静默降级至无签名的上游源
+        raw_list=(
+            "${DEFAULT_IP_BASE_URL%/}"
+            "https://cdn.jsdelivr.net/gh/${SETIP_REPO}@ip-data"
+            "https://fastly.jsdelivr.net/gh/${SETIP_REPO}@ip-data"
+        )
     else
         raw_list=(
             "${DEFAULT_IP_BASE_URL%/}"
@@ -5566,7 +5598,7 @@ sync_ip_lists() {
         fi
     done
 
-    # 缓存优先模式：全部所需文件均合法命中本地缓存且通过引擎跨文件一致性校验时，零网络等待直接复用
+    # 缓存优先模式：全部所需文件均合法命中本地缓存且通过引擎签名/哈希与跨文件一致性校验时，零网络等待直接复用
     if [ "$mode" != "force_refresh" ] && [ "${#missing_in_cache[@]}" -eq 0 ]; then
         local cache_cp_ok=1
         for rf in "${req_files[@]}"; do
@@ -5575,13 +5607,15 @@ sync_ip_lists() {
                 break
             fi
         done
-        if [ "$cache_cp_ok" -eq 1 ] && _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+        [ -f "${CACHE_DIR}/manifest.json" ] && cp -a "${CACHE_DIR}/manifest.json" "${src_dir}/manifest.json" 2>/dev/null || true
+        [ -f "${CACHE_DIR}/manifest.json.sig" ] && cp -a "${CACHE_DIR}/manifest.json.sig" "${src_dir}/manifest.json.sig" 2>/dev/null || true
+        if [ "$cache_cp_ok" -eq 1 ] && _VALIDATE_ALLOW_STALE_MANIFEST=1 _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
             _warn_if_cache_stale "${req_files[@]}"
             log_info "已复用本地 IP 缓存（${#req_files[@]} 个名单文件，零网络等待）"
             return 0
         fi
-        rm -f -- "${src_dir}"/*.txt 2>/dev/null || true
-        log_warn "本地 IP 缓存未通过跨文件一致性校验，正在全量重新下载..."
+        rm -f -- "${src_dir}"/*.txt "${src_dir}/manifest.json" "${src_dir}/manifest.json.sig" 2>/dev/null || true
+        log_warn "本地 IP 缓存未通过签名或跨文件一致性校验，正在全量重新下载..."
         missing_in_cache=("${req_files[@]}")
     fi
 
@@ -5834,9 +5868,11 @@ sync_ip_lists() {
             return 1
         }
     done
-    if ! _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
-        rm -f -- "${src_dir}"/*.txt 2>/dev/null || true
-        log_err "本地缓存未通过跨文件一致性校验，无法降级回退"
+    [ -f "${CACHE_DIR}/manifest.json" ] && cp -a "${CACHE_DIR}/manifest.json" "${src_dir}/manifest.json" 2>/dev/null || true
+    [ -f "${CACHE_DIR}/manifest.json.sig" ] && cp -a "${CACHE_DIR}/manifest.json.sig" "${src_dir}/manifest.json.sig" 2>/dev/null || true
+    if ! _VALIDATE_ALLOW_STALE_MANIFEST=1 _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+        rm -f -- "${src_dir}"/*.txt "${src_dir}/manifest.json" "${src_dir}/manifest.json.sig" 2>/dev/null || true
+        log_err "本地缓存未通过签名或跨文件一致性校验，无法降级回退"
         return 1
     fi
     # shellcheck disable=SC2034
@@ -5852,6 +5888,7 @@ run_engine_mode() {
     SETIP_ENGINE_MODE="$mode" python3 - <<'PY'
 import base64
 import bisect
+import datetime as dt
 import errno
 import hashlib
 import ipaddress
@@ -6013,10 +6050,11 @@ META_TSV_FIELDS = (
 
 MAX_IPLIST_FILE_BYTES = 1 * 1024 * 1024
 MAX_IPLIST_LINES = 25_000
-MAX_PROVINCE_IPLIST_LINES = 10_000
-MAX_DATASET_TOTAL_LINES = 120_000
+MAX_PROVINCE_IPLIST_LINES = 20_000
+MAX_DATASET_TOTAL_LINES = 160_000
 MAX_NATIONAL_EXPAND_RATIO = 0.45
 MAX_PROVINCE_EXPAND_RATIO = 0.60
+MAX_MANIFEST_AGE_DAYS = 90
 
 _GEOIP_BOGON_SPANS = tuple(
     sorted((int(n.network_address), int(n.broadcast_address)) for n in GEOIP_BOGON_V4_NETS)
@@ -8495,6 +8533,18 @@ def _local_name_to_manifest_rel(fname: str) -> str:
     return ""
 
 
+def _parse_iso_utc_ts(raw_val) -> float:
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        raise ValueError("missing or non-string timestamp")
+    s = raw_val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(s)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
 def run_validate_dataset_mode():
     src = Path(os.environ.get("SRC_DIR", "").strip())
     if not src.is_dir():
@@ -8508,10 +8558,15 @@ def run_validate_dataset_mode():
     require_disjoint = os.environ.get("REQUIRE_DISJOINT_PROVINCES", "0").strip() == "1"
     prev_cache_str = os.environ.get("PREV_CACHE_DIR", "").strip()
     allow_expansion = os.environ.get("ALLOW_EXPANSION", "0").strip() == "1"
+    allow_stale_manifest = os.environ.get("ALLOW_STALE_MANIFEST", "0").strip() == "1"
 
     manifest_files_meta = None
+    manifest_ts = None
     if manifest_file and Path(manifest_file).is_file():
-        mf_bytes = Path(manifest_file).read_bytes()
+        try:
+            mf_bytes = Path(manifest_file).read_bytes()
+        except OSError as exc:
+            raise SystemExit(f"读取 manifest.json 失败: {exc}")
         if len(mf_bytes) > 512 * 1024:
             raise SystemExit("manifest.json 体积超出安全上限")
         has_sig = bool(manifest_sig_file and Path(manifest_sig_file).is_file())
@@ -8539,8 +8594,36 @@ def run_validate_dataset_mode():
         manifest_files_meta = mf_obj["files"]
         if mf_obj.get("disjoint_provinces") is True:
             require_disjoint = True
+        if "generated_at" in mf_obj or require_sig:
+            try:
+                manifest_ts = _parse_iso_utc_ts(mf_obj.get("generated_at"))
+            except Exception as exc:
+                raise SystemExit(f"manifest.json generated_at 字段无效: {exc}")
+            now_ts = time.time()
+            if manifest_ts > now_ts + 86400:
+                raise SystemExit("manifest.json generated_at 指向未来时间，已拒绝")
+            if not allow_stale_manifest and (now_ts - manifest_ts) > MAX_MANIFEST_AGE_DAYS * 86400:
+                raise SystemExit(
+                    f"manifest.json 已过期超过 {MAX_MANIFEST_AGE_DAYS} 天，疑似重放旧快照"
+                )
     elif require_sig:
         raise SystemExit("严格验签模式要求提供 manifest.json 与 manifest.json.sig")
+
+    if manifest_ts is not None and prev_cache_str:
+        prev_mf = Path(prev_cache_str) / "manifest.json"
+        if prev_mf.is_file():
+            try:
+                prev_obj = json.loads(prev_mf.read_text(encoding="utf-8"))
+                if isinstance(prev_obj, dict) and "generated_at" in prev_obj:
+                    prev_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
+                    if manifest_ts < prev_ts:
+                        raise SystemExit(
+                            "manifest.json generated_at 早于本地已缓存版本，拒绝重放回滚"
+                        )
+            except SystemExit:
+                raise
+            except Exception:
+                pass
 
     loaded_names = set()
     total_lines = 0
@@ -8572,17 +8655,35 @@ def run_validate_dataset_mode():
     for p in target_files:
         if manifest_files_meta is not None:
             rel_key = _local_name_to_manifest_rel(p.name)
-            if rel_key and rel_key in manifest_files_meta:
+            if rel_key:
+                if rel_key not in manifest_files_meta:
+                    raise SystemExit(
+                        f"manifest.json 缺少必需文件条目: {rel_key}"
+                    )
                 meta = manifest_files_meta[rel_key]
-                expected_sha = str(meta.get("sha256", "")).strip().lower()
-                if expected_sha:
-                    raw_b = p.read_bytes()
-                    actual_sha = hashlib.sha256(raw_b).hexdigest()
-                    if actual_sha != expected_sha:
-                        raise SystemExit(
-                            f"名单文件 {p.name} SHA-256 与 manifest.json 不一致（疑似传输损坏或投毒）"
-                        )
-                    if "bytes" in meta and int(meta["bytes"]) != len(raw_b):
+                if not isinstance(meta, dict):
+                    raise SystemExit(
+                        f"manifest.json 条目格式无效 ({rel_key}): 必须为对象"
+                    )
+                expected_sha = meta.get("sha256")
+                if (
+                    not isinstance(expected_sha, str)
+                    or len(expected_sha.strip()) != 64
+                    or not all(c in "0123456789abcdefABCDEF" for c in expected_sha.strip())
+                ):
+                    raise SystemExit(
+                        f"manifest.json 缺少有效的 sha256 哈希 ({rel_key})"
+                    )
+                expected_sha = expected_sha.strip().lower()
+                raw_b = p.read_bytes()
+                actual_sha = hashlib.sha256(raw_b).hexdigest()
+                if actual_sha != expected_sha:
+                    raise SystemExit(
+                        f"名单文件 {p.name} SHA-256 与 manifest.json 不一致（疑似传输损坏或投毒）"
+                    )
+                if "bytes" in meta:
+                    exp_bytes = meta["bytes"]
+                    if isinstance(exp_bytes, bool) or not isinstance(exp_bytes, int) or exp_bytes != len(raw_b):
                         raise SystemExit(
                             f"名单文件 {p.name} 字节数与 manifest.json 不一致"
                         )
@@ -8673,9 +8774,11 @@ lookup_ip_province() {
     [ -n "$ip" ] || return 0
     [ -d "${CACHE_DIR:-}" ] || return 0
     command -v python3 >/dev/null 2>&1 || return 0
+    _acquire_setip_shared_lock || return 0
     TEST_IP="$ip" \
     SRC_DIR="$CACHE_DIR" \
     run_engine_mode "lookup_ip_province" 2>/dev/null || true
+    _release_setip_shared_lock
 }
 
 run_python_generator() {
@@ -11421,17 +11524,89 @@ for item in reversed(entries):
 
             cur_bytes = dst_p.read_bytes() if dst_p.is_file() else b""
             cur_sha = hashlib.sha256(cur_bytes).hexdigest() if dst_p.is_file() else ""
-            if expected_new_sha and cur_sha and cur_sha != expected_new_sha and removed_snippets:
-                # 并发编辑保护：仅补回被清理的 include 片段，保留回滚窗口内的并发修改
+            removed_entries = item.get("removed_entries") or []
+            if expected_new_sha and cur_sha and cur_sha != expected_new_sha and (removed_entries or removed_snippets):
+                # 并发编辑保护：词法级忽略注释与引号检测缺失的 include，并按原行号位置精准补回
                 cur_text = cur_bytes.decode("utf-8", errors="surrogateescape")
-                missing = [s for s in removed_snippets if s and s not in cur_text]
-                if missing:
-                    add_block = "\n".join(missing) + "\n"
-                    rbrace = cur_text.rfind("}")
-                    if rbrace != -1:
-                        merged = cur_text[:rbrace] + ("\n" if rbrace > 0 and not cur_text[:rbrace].endswith("\n") else "") + add_block + cur_text[rbrace:]
-                    else:
-                        merged = cur_text + ("\n" if cur_text and not cur_text.endswith("\n") else "") + add_block
+
+                def _active_includes(txt: str):
+                    found = set()
+                    t = txt[1:] if txt.startswith("\ufeff") else txt
+                    n_t = len(t)
+                    pos = 0
+                    stmt_ok = True
+                    while pos < n_t:
+                        c = t[pos]
+                        if c in " \t\r\n":
+                            pos += 1
+                            continue
+                        if c == "#":
+                            nl = t.find("\n", pos)
+                            pos = n_t if nl < 0 else nl + 1
+                            continue
+                        if c in ";{}":
+                            stmt_ok = True
+                            pos += 1
+                            continue
+                        if c in ('"', "'"):
+                            q = c
+                            j = pos + 1
+                            while j < n_t:
+                                if t[j] == "\\" and j + 1 < n_t:
+                                    j += 2
+                                    continue
+                                if t[j] == q:
+                                    j += 1
+                                    break
+                                j += 1
+                            pos = j
+                            stmt_ok = False
+                            continue
+                        j = pos
+                        while j < n_t and t[j] not in " \t\r\n;{}#":
+                            j += 1
+                        tok = t[pos:j]
+                        if stmt_ok and tok == "include":
+                            k = j
+                            while k < n_t and t[k] in " \t\r\n":
+                                k += 1
+                            if k < n_t and t[k] not in ";{}#":
+                                a_s = k
+                                if t[k] in ('"', "'"):
+                                    q = t[k]
+                                    k += 1
+                                    while k < n_t and t[k] != q:
+                                        k += 2 if (t[k] == "\\" and k + 1 < n_t) else 1
+                                    k = min(n_t, k + 1)
+                                else:
+                                    while k < n_t and t[k] not in " \t\r\n;{}#":
+                                        k += 1
+                                arg = t[a_s:k]
+                                s_p = k
+                                while s_p < n_t and t[s_p] in " \t\r\n":
+                                    s_p += 1
+                                if arg and s_p < n_t and t[s_p] == ";":
+                                    found.add(f"include {arg};")
+                                    pos = s_p + 1
+                                    stmt_ok = True
+                                    continue
+                        pos = j if j > pos else pos + 1
+                        stmt_ok = False
+                    return found
+
+                active_set = _active_includes(cur_text)
+                entries_to_use = removed_entries if removed_entries else [{"snippet": s, "line": -1} for s in removed_snippets]
+                missing_entries = [e for e in entries_to_use if e.get("snippet") and e["snippet"] not in active_set]
+                if missing_entries:
+                    cur_lines = cur_text.splitlines(keepends=True)
+                    for ent in sorted(missing_entries, key=lambda x: int(x.get("line", -1)), reverse=True):
+                        snip = ent["snippet"] + "\n"
+                        lno = int(ent.get("line", -1))
+                        if 0 <= lno <= len(cur_lines):
+                            cur_lines.insert(lno, snip)
+                        else:
+                            cur_lines.append(snip)
+                    merged = "".join(cur_lines)
                     with tempfile.NamedTemporaryFile(
                         "w",
                         encoding="utf-8",
@@ -11875,6 +12050,17 @@ try:
         new_text, cnt, removed_snips = strip_includes_from_text(raw_text)
         if cnt <= 0 or new_text == raw_text:
             continue
+        removed_entries = []
+        raw_lines_list = raw_text.splitlines()
+        search_from = 0
+        for rs in removed_snips:
+            found_lno = -1
+            for li in range(search_from, len(raw_lines_list)):
+                if rs.rstrip(";") in raw_lines_list[li]:
+                    found_lno = li
+                    search_from = li + 1
+                    break
+            removed_entries.append({"snippet": rs, "line": found_lno})
         st = fpath.stat()
         st_mode = st.st_mode & 0o7777
         st_uid = st.st_uid
@@ -11888,6 +12074,7 @@ try:
             "dst": str(fpath),
             "new_sha256": hashlib.sha256(new_bytes).hexdigest(),
             "removed_snippets": removed_snips,
+            "removed_entries": removed_entries,
             "uid": st_uid,
             "gid": st_gid,
             "mode": st_mode,
@@ -16149,7 +16336,7 @@ run_ip_test() {
         detected_ssh_ports="$(detect_ssh_ports_cached 2>/dev/null || true)"
     fi
 
-    _acquire_setip_shared_lock
+    _acquire_setip_shared_lock || return 1
     local test_rc=0
     SETIP_ENGINE_MODE="test_ip" \
     TEST_IP="$ip" \
@@ -18325,6 +18512,20 @@ run_doctor() {
         fi
     fi
 
+    # 3b. 旧版已废弃配置/残留文件检测
+    local cf_legacy_notes=()
+    if [ -f "$CONF_FILE" ] && grep -qE '^[[:space:]]*NPM_CF_REALIP=' "$CONF_FILE" 2>/dev/null; then
+        cf_legacy_notes+=("geoip.conf 含旧键 NPM_CF_REALIP")
+    fi
+    if [ -n "${NPM_OUT_DIR:-}" ] && [ -f "${NPM_OUT_DIR%/}/cloudflare-realip.conf" ]; then
+        cf_legacy_notes+=("残留 ${NPM_OUT_DIR%/}/cloudflare-realip.conf")
+    fi
+    if [ "${#cf_legacy_notes[@]}" -gt 0 ]; then
+        local cf_joined=""
+        cf_joined="$(IFS='; '; printf '%s' "${cf_legacy_notes[*]}")"
+        _doc_add_check "cf_legacy" "warn" "旧版残留" "$cf_joined"
+    fi
+
     # 3. IP 缓存时效
     if [ "$ENABLE_FW" = "yes" ] || [ "$ENABLE_NPM" = "yes" ]; then
         if [ ! -s "${CACHE_DIR}/china.txt" ]; then
@@ -19125,6 +19326,7 @@ main() {
                     --npm) do_npm=1 ;;
                     --refresh) cache_mode="force_refresh" ;;
                     --strict-refresh) cache_mode="force_refresh"; SETIP_STRICT_REFRESH="1" ;;
+                    --allow-unsigned) SETIP_ALLOW_UNSIGNED_DATA="1"; SETIP_REQUIRE_DATA_SIG="0" ;;
                     --cache) cache_mode="prefer_cache" ;;
                     -h|--help) print_help; return 0 ;;
                     *) log_err "未知参数: $1"; return 1 ;;
