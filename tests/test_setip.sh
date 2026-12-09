@@ -3134,7 +3134,7 @@ import json, sys
 doc = json.loads(sys.argv[1])
 st = json.loads(sys.argv[2])
 assert any(p["resolved_ip"] == "198.51.100.10" and p["status"] == "reserved" and p["latency_ms"] is None for p in doc["probes"])
-assert st["ok"] is True and st["version"] == "2.3.0" and st["modules"]["fw"]["state"] == "active"
+assert st["ok"] is True and st["version"] == "2.3.1" and st["modules"]["fw"]["state"] == "active"
 PY
     pass "doctor 识别 RFC 5737 保留地址 (status=reserved) 且 setip status --json 结构完整"
 else
@@ -3228,6 +3228,96 @@ fi
 assert_file_not_exists "${MOCK_NPM_DATA}/geoip/ref_grp.conf" "--clean-includes 删除后磁盘不再残留 ref_grp.conf"
 assert_file_not_exists "${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf" "--clean-includes 关闭后磁盘不再残留 cloudflare-realip.conf"
 rm -f "$REF_SITE_CONF" "$REF_SQLITE"
+
+# 16) v2.3.1 回归：SQLite WAL 在线备份与回滚、仅 DB 含 include 时精确计数与触发 reload、SQLite 异常禁止吞错并回滚已改站点 .conf
+python3 - "$REF_SQLITE" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("CREATE TABLE IF NOT EXISTS proxy_host (id INTEGER PRIMARY KEY, advanced_config TEXT)")
+conn.execute("DELETE FROM proxy_host")
+conn.execute(
+    "INSERT INTO proxy_host (id, advanced_config) VALUES (101, ?)",
+    ("include /data/geoip/db_only_grp.conf;\nadd_header X-DB-Only 1;\n",),
+)
+conn.execute(
+    "INSERT INTO proxy_host (id, advanced_config) VALUES (102, ?)",
+    ("include /data/geoip/rb_grp.conf;\nadd_header X-Rollback 1;\n",),
+)
+conn.commit()
+conn.close()
+PY
+
+# 16a: 仅 DB 有 include（无对应站点 .conf）时，clean-includes --apply 精确计入 cleaned=1 / db_includes_cleaned=1 并触发 Nginx reload
+rm -f "${MOCK_STATE}/nginx_reloaded"
+db_only_j="$("$SETIP_SH" npm clean-includes db_only_grp --apply --json </dev/null)"
+if [ -f "${MOCK_STATE}/nginx_reloaded" ] && python3 - "$db_only_j" "$REF_SQLITE" <<'PY'; then
+import json, sqlite3, sys
+j = json.loads(sys.argv[1])
+assert j["ok"] is True and j["applied"] is True and j["reloaded"] is True
+assert j["includes_cleaned"] == 1 and j["host_includes_cleaned"] == 0 and j["db_includes_cleaned"] == 1
+conn = sqlite3.connect(sys.argv[2])
+adv101 = conn.execute("SELECT advanced_config FROM proxy_host WHERE id = 101").fetchone()[0]
+integ = conn.execute("PRAGMA integrity_check").fetchone()[0]
+conn.close()
+assert "db_only_grp.conf" not in adv101 and "add_header X-DB-Only 1;" in adv101
+assert integ == "ok"
+PY
+    pass "仅 database.sqlite 含 include 时精确计数 (includes_cleaned=1, db=1) 且触发 Nginx reload"
+else
+    fail "仅 database.sqlite 含 include 清理计数或 reload 异常 (j=${db_only_j})"
+fi
+
+# 16b: 仅 DB 修改后若 Nginx 校验失败 (nginx -t fail)，同样触发 SQLite 事务/在线备份回滚，保持 WAL 库完整性
+touch "${MOCK_STATE}/nginx_fail"
+set +e
+rb_db_j="$("$SETIP_SH" npm clean-includes rb_grp --apply --json </dev/null 2>/dev/null)"
+rb_db_rc=$?
+set -e
+rm -f "${MOCK_STATE}/nginx_fail"
+if [ "$rb_db_rc" -ne 0 ] && python3 - "$rb_db_j" "$REF_SQLITE" <<'PY'; then
+import json, sqlite3, sys
+j = json.loads(sys.argv[1])
+assert j["ok"] is False and j["includes_cleaned"] == 0
+conn = sqlite3.connect(sys.argv[2])
+adv102 = conn.execute("SELECT advanced_config FROM proxy_host WHERE id = 102").fetchone()[0]
+integ = conn.execute("PRAGMA integrity_check").fetchone()[0]
+conn.close()
+assert "include /data/geoip/rb_grp.conf;" in adv102 and "add_header X-Rollback 1;" in adv102
+assert integ == "ok"
+PY
+    pass "仅 DB 修改后 nginx -t 失败时完整回滚 WAL 模式 database.sqlite 且 integrity_check=ok"
+else
+    fail "仅 DB 修改后 nginx -t 失败未正确回滚 SQLite (rc=${rb_db_rc}, j=${rb_db_j})"
+fi
+
+# 16c: database.sqlite 损坏/报错时绝不吞错 (no except: pass)，且自动回滚已先行修改的站点 .conf
+cat > "$REF_SITE_CONF" <<'EOF'
+server {
+    listen 443 ssl;
+    include /data/geoip/err_grp.conf;
+    location / { return 200 "ok"; }
+}
+EOF
+rm -f "${REF_SQLITE}" "${REF_SQLITE}-wal" "${REF_SQLITE}-shm"
+printf 'CORRUPT_NOT_SQLITE_BINARY_DATA\n' > "$REF_SQLITE"
+set +e
+err_db_j="$("$SETIP_SH" npm clean-includes err_grp --json </dev/null 2>/dev/null)"
+err_db_rc=$?
+set -e
+if [ "$err_db_rc" -ne 0 ] && python3 - "$err_db_j" "$REF_SITE_CONF" <<'PY'; then
+import json, sys
+from pathlib import Path
+j = json.loads(sys.argv[1])
+site_txt = Path(sys.argv[2]).read_text(encoding="utf-8")
+assert j["ok"] is False
+assert "include /data/geoip/err_grp.conf;" in site_txt
+PY
+    pass "SQLite 读写异常不静默吞错，并原子回滚已修改的站点 .conf"
+else
+    fail "SQLite 异常未报错或未回滚已修改的站点 .conf (rc=${err_db_rc}, j=${err_db_j})"
+fi
+rm -f "$REF_SITE_CONF" "$REF_SQLITE" "${REF_SQLITE}-wal" "${REF_SQLITE}-shm"
 
 # -------------------- 10.13 可选 CI 真实 nft / nginx 校验 --------------------
 if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] || [ "${SETIP_REAL_NGINX_CHECK:-0}" = "1" ]; then
