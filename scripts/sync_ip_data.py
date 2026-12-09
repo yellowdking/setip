@@ -91,7 +91,29 @@ EXCLUDED_V4_SPANS: tuple[tuple[int, int], ...] = tuple(
             ipaddress.IPv4Network("127.0.0.0/8"),
             ipaddress.IPv4Network("169.254.0.0/16"),
             ipaddress.IPv4Network("172.16.0.0/12"),
+            ipaddress.IPv4Network("192.0.0.0/24"),
+            ipaddress.IPv4Network("192.0.2.0/24"),
+            ipaddress.IPv4Network("192.88.99.0/24"),
             ipaddress.IPv4Network("192.168.0.0/16"),
+            ipaddress.IPv4Network("198.18.0.0/15"),
+            ipaddress.IPv4Network("198.51.100.0/24"),
+            ipaddress.IPv4Network("203.0.113.0/24"),
+        )
+    )
+)
+
+FOREIGN_CANARY_V4_SPANS: tuple[tuple[int, int], ...] = tuple(
+    sorted(
+        (int(net.network_address), int(net.broadcast_address))
+        for net in (
+            ipaddress.IPv4Network("1.0.0.0/24"),
+            ipaddress.IPv4Network("1.1.1.0/24"),
+            ipaddress.IPv4Network("8.8.4.0/24"),
+            ipaddress.IPv4Network("8.8.8.0/24"),
+            ipaddress.IPv4Network("9.9.9.0/24"),
+            ipaddress.IPv4Network("149.112.112.0/24"),
+            ipaddress.IPv4Network("208.67.220.0/24"),
+            ipaddress.IPv4Network("208.67.222.0/24"),
         )
     )
 )
@@ -118,8 +140,10 @@ MAYAXCN_URLS = (
 
 MIN_PROVINCE_CIDRS = 20
 MIN_PROVINCE_IPS = 4096
+MAX_PROVINCE_IPS = 160_000_000
 MIN_CHINA_CIDRS = 1500
 MIN_CHINA_IPS = 200_000_000
+MAX_CHINA_IPS = 680_000_000
 MAX_NATIONAL_SHRINK_RATIO = 0.30
 MAX_PROVINCE_SHRINK_RATIO = 0.50
 
@@ -651,8 +675,20 @@ def validate_dataset(
         raise ValueError(f"Dataset missing required files: {missing}")
 
     stats: dict[str, dict[str, int]] = {}
+    sanitized_map: dict[str, list[Span]] = {}
+    canary_list = list(FOREIGN_CANARY_V4_SPANS)
     for rel_path in sorted(expected_keys):
-        spans = sanitize_public_v4_spans(dataset[rel_path])
+        raw_merged = merge_spans(dataset[rel_path])
+        for rs, re_ in raw_merged:
+            if rs < V4_MIN_VALID_INT or re_ > V4_MAX_VALID_INT:
+                raise ValueError(f"{rel_path} contains reserved/multicast span ({rs}..{re_})")
+        if subtract_spans(raw_merged, list(EXCLUDED_V4_SPANS)) != raw_merged:
+            raise ValueError(f"{rel_path} contains private/reserved/bogon IPv4 ranges")
+        if subtract_spans(raw_merged, canary_list) != raw_merged:
+            raise ValueError(f"{rel_path} poisoned with foreign public DNS canary IPv4 range")
+
+        spans = sanitize_public_v4_spans(raw_merged)
+        sanitized_map[rel_path] = spans
         cidrs = spans_to_cidrs(spans)
         ips = count_span_ips(spans)
         stats[rel_path] = {"cidrs": len(cidrs), "ips": ips}
@@ -663,12 +699,34 @@ def validate_dataset(
                     f"{rel_path} below national threshold: cidrs={len(cidrs)} (min {MIN_CHINA_CIDRS}), "
                     f"ips={ips} (min {MIN_CHINA_IPS})"
                 )
+            if ips > MAX_CHINA_IPS:
+                raise ValueError(
+                    f"{rel_path} exceeds national ceiling: ips={ips} (max {MAX_CHINA_IPS})"
+                )
         else:
             if len(cidrs) < MIN_PROVINCE_CIDRS or ips < MIN_PROVINCE_IPS:
                 raise ValueError(
                     f"{rel_path} below province threshold: cidrs={len(cidrs)} (min {MIN_PROVINCE_CIDRS}), "
                     f"ips={ips} (min {MIN_PROVINCE_IPS})"
                 )
+            if ips > MAX_PROVINCE_IPS:
+                raise ValueError(
+                    f"{rel_path} exceeds province ceiling: ips={ips} (max {MAX_PROVINCE_IPS})"
+                )
+
+    china_spans = sanitized_map["special/china.txt"]
+    cn_spans = sanitized_map["country/CN.txt"]
+    if subtract_spans(china_spans, cn_spans):
+        raise ValueError("Dataset invariant violated: special/china.txt must be a subset of country/CN.txt")
+
+    for code, _, _ in PROVINCES:
+        p_key = f"cncity/{code}.txt"
+        p_spans = sanitized_map[p_key]
+        if subtract_spans(p_spans, cn_spans):
+            raise ValueError(f"Dataset invariant violated: {p_key} must be a subset of country/CN.txt")
+        if code in MAINLAND_CODES:
+            if subtract_spans(p_spans, china_spans):
+                raise ValueError(f"Dataset invariant violated: {p_key} must be a subset of special/china.txt")
 
     if stats["country/CN.txt"]["ips"] <= stats["special/china.txt"]["ips"]:
         raise ValueError(
