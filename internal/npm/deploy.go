@@ -129,32 +129,40 @@ func FindNativeNginxBin(outDir string) (string, error) {
 	return "", fmt.Errorf("未检测到本机 nginx 可执行程序")
 }
 
-// ResolveRuntime determines effective runtime ("docker" | "podman" | "native") and container name.
-func ResolveRuntime(ctx context.Context, cfg *config.Config) (string, string, error) {
+// ResolveRuntimeInstance determines effective runtime ("docker" | "podman" | "native"),
+// container name, and (for native) verified running NativeInstance with -c/-p.
+func ResolveRuntimeInstance(ctx context.Context, cfg *config.Config) (string, string, *NativeInstance, error) {
 	rt := cfg.NPM.Runtime
 	ct := cfg.NPM.Container
 	if rt == "docker" || rt == "podman" {
 		if containerRunning(ctx, rt, ct) {
-			return rt, ct, nil
+			return rt, ct, nil, nil
 		}
-		return rt, ct, fmt.Errorf("未检测到运行中的 %s 容器 '%s'", rt, ct)
+		return rt, ct, nil, fmt.Errorf("未检测到运行中的 %s 容器 '%s'", rt, ct)
 	}
 	if rt == "native" {
-		if _, err := FindNativeNginxBin(cfg.NPM.OutDir); err != nil {
-			return "native", "", err
+		inst, err := ResolveNativeInstance(ctx, cfg.NPM.OutDir)
+		if err != nil {
+			return "native", "", nil, err
 		}
-		return "native", "", nil
+		return "native", "", &inst, nil
 	}
 	// auto detection
 	for _, candRT := range []string{"docker", "podman"} {
 		if ct != "" && containerRunning(ctx, candRT, ct) {
-			return candRT, ct, nil
+			return candRT, ct, nil, nil
 		}
 	}
-	if _, err := FindNativeNginxBin(cfg.NPM.OutDir); err == nil {
-		return "native", "", nil
+	if inst, err := ResolveNativeInstance(ctx, cfg.NPM.OutDir); err == nil {
+		return "native", "", &inst, nil
 	}
-	return "", "", fmt.Errorf("未检测到运行中的 NPM 容器或本机 Nginx")
+	return "", "", nil, fmt.Errorf("未检测到运行中的 NPM 容器或本机 Nginx 主进程")
+}
+
+// ResolveRuntime keeps compatibility for simple callers.
+func ResolveRuntime(ctx context.Context, cfg *config.Config) (string, string, error) {
+	rt, ct, _, err := ResolveRuntimeInstance(ctx, cfg)
+	return rt, ct, err
 }
 
 func containerRunning(ctx context.Context, rt, name string) bool {
@@ -166,20 +174,22 @@ func containerRunning(ctx context.Context, rt, name string) bool {
 }
 
 // DeployConfs atomically deploys managed .conf files from genDir to cfg.NPM.OutDir,
+// cleans up stale custom group .conf files (strip includes -> reload -> delete; never presets),
 // validates & reloads Nginx, and rolls back completely on any failure.
-func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, error) {
+func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, CleanResult, error) {
+	var cleanRes CleanResult
 	if reason := state.DestructiveTargetReason(cfg.NPM.OutDir); reason != "" {
-		return false, fmt.Errorf("NPM_OUT_DIR 路径不安全 (%s): %s", cfg.NPM.OutDir, reason)
+		return false, cleanRes, fmt.Errorf("NPM_OUT_DIR 路径不安全 (%s): %s", cfg.NPM.OutDir, reason)
 	}
-	rt, ct, err := ResolveRuntime(ctx, cfg)
+	rt, ct, nativeInst, err := ResolveRuntimeInstance(ctx, cfg)
 	if err != nil {
-		return false, err
+		return false, cleanRes, err
 	}
 
 	// Collect & strictly validate all candidate generated files (reject empty or unmanaged bogus files)
 	genEntries, err := os.ReadDir(genDir)
 	if err != nil {
-		return false, err
+		return false, cleanRes, err
 	}
 	newFiles := map[string][]byte{}
 	for _, e := range genEntries {
@@ -188,28 +198,29 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 		}
 		full := filepath.Join(genDir, e.Name())
 		if !IsManagedConf(full) {
-			return false, fmt.Errorf("待部署文件非受管或为空: %s", e.Name())
+			return false, cleanRes, fmt.Errorf("待部署文件非受管或为空: %s", e.Name())
 		}
 		b, err := os.ReadFile(full)
 		if err != nil {
-			return false, err
+			return false, cleanRes, err
 		}
 		newFiles[e.Name()] = b
 	}
 	if len(newFiles) == 0 {
-		return false, fmt.Errorf("待部署的 NPM 规则目录为空，拒绝清空现有规则")
+		return false, cleanRes, fmt.Errorf("待部署的 NPM 规则目录为空，拒绝清空现有规则")
 	}
 
 	if err := os.MkdirAll(cfg.NPM.OutDir, 0o755); err != nil {
-		return false, err
+		return false, cleanRes, err
 	}
 
-	// Check existing managed files & detect zero-change short-circuit
+	// Check existing managed files & identify stale custom group files (never presets!)
 	curEntries, err := os.ReadDir(cfg.NPM.OutDir)
 	if err != nil {
-		return false, err
+		return false, cleanRes, err
 	}
 	backup := map[string][]byte{}
+	var staleCustom []string
 	changed := false
 	for _, e := range curEntries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".conf") {
@@ -218,31 +229,42 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 		full := filepath.Join(cfg.NPM.OutDir, e.Name())
 		if !IsManagedConf(full) {
 			if _, conflict := newFiles[e.Name()]; conflict {
-				return false, fmt.Errorf("拒绝覆盖非受管同名文件: %s", full)
+				return false, cleanRes, fmt.Errorf("拒绝覆盖非受管同名文件: %s", full)
 			}
 			continue
 		}
 		b, err := os.ReadFile(full)
 		if err != nil {
-			return false, err
+			return false, cleanRes, err
 		}
 		backup[e.Name()] = b
-		if nb, ok := newFiles[e.Name()]; !ok || !bytes.Equal(b, nb) {
+		nb, ok := newFiles[e.Name()]
+		if !ok {
+			stem := strings.TrimSuffix(e.Name(), ".conf")
+			if !region.IsReservedNPMName(stem) {
+				staleCustom = append(staleCustom, stem)
+			}
+			continue
+		}
+		if !bytes.Equal(b, nb) {
 			changed = true
 		}
 	}
-	if len(backup) != len(newFiles) {
-		changed = true
-	}
-
-	if !changed {
-		if err := testNginx(ctx, rt, ct, cfg.NPM.OutDir); err != nil {
-			return false, err
+	for name := range newFiles {
+		if _, existed := backup[name]; !existed {
+			changed = true
+			break
 		}
-		return false, nil
 	}
 
-	// Atomic write all new files
+	if !changed && len(staleCustom) == 0 {
+		if err := testNginxInst(ctx, rt, ct, nativeInst); err != nil {
+			return false, cleanRes, err
+		}
+		return false, cleanRes, nil
+	}
+
+	// Atomic write all new/updated files
 	rollback := func() {
 		for name, orig := range backup {
 			_ = state.AtomicWriteFile(filepath.Join(cfg.NPM.OutDir, name), orig, 0o644)
@@ -254,39 +276,56 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 		}
 	}
 
-	for name, data := range newFiles {
-		if err := state.AtomicWriteFile(filepath.Join(cfg.NPM.OutDir, name), data, 0o644); err != nil {
-			rollback()
-			return false, fmt.Errorf("部署 %s 失败（已回滚）: %w", name, err)
+	reloaded := false
+	if changed {
+		for name, data := range newFiles {
+			if err := state.AtomicWriteFile(filepath.Join(cfg.NPM.OutDir, name), data, 0o644); err != nil {
+				rollback()
+				return false, cleanRes, fmt.Errorf("部署 %s 失败（已回滚）: %w", name, err)
+			}
 		}
+		if err := testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix); err != nil {
+			rollback()
+			return false, cleanRes, fmt.Errorf("Nginx 校验或重载失败（已回滚）: %w", err)
+		}
+		reloaded = true
 	}
 
-	if err := testAndReloadNginx(ctx, rt, ct, cfg.NPM.OutDir, cfg.NPM.IncludePrefix); err != nil {
-		rollback()
-		return false, fmt.Errorf("Nginx 校验或重载失败（已回滚）: %w", err)
+	// Safely prune stale custom group .conf files (strip includes -> reload -> delete; never presets)
+	if len(staleCustom) > 0 {
+		cr, err := RemoveCustomGroupConfs(ctx, cfg, staleCustom)
+		if err != nil {
+			if changed {
+				rollback()
+				_ = testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix)
+			}
+			return false, cr, err
+		}
+		cleanRes = cr
+		reloaded = true
 	}
-	return true, nil
+	return reloaded, cleanRes, nil
 }
 
-func testNginx(ctx context.Context, rt, ct, outDir string) error {
+func testNginxInst(ctx context.Context, rt, ct string, nativeInst *NativeInstance) error {
 	if rt == "docker" || rt == "podman" {
 		if out, err := exec.CommandContext(ctx, rt, "exec", ct, "nginx", "-t").CombinedOutput(); err != nil {
 			return fmt.Errorf("%s:%s nginx -t 失败: %s", rt, ct, strings.TrimSpace(string(out)))
 		}
 		return nil
 	}
-	bin, err := FindNativeNginxBin(outDir)
-	if err != nil {
-		return err
+	if nativeInst == nil || nativeInst.Bin == "" {
+		return fmt.Errorf("未找到运行中的本机 Nginx 实例")
 	}
-	if out, err := exec.CommandContext(ctx, bin, "-t").CombinedOutput(); err != nil {
+	args := append(nativeInst.baseArgs(), "-t")
+	if out, err := exec.CommandContext(ctx, nativeInst.Bin, args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("nginx -t 失败: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-func testAndReloadNginx(ctx context.Context, rt, ct, outDir, incPrefix string) error {
-	if err := testNginx(ctx, rt, ct, outDir); err != nil {
+func testAndReloadNginxInst(ctx context.Context, rt, ct string, nativeInst *NativeInstance, incPrefix string) error {
+	if err := testNginxInst(ctx, rt, ct, nativeInst); err != nil {
 		return err
 	}
 	if rt == "docker" || rt == "podman" {
@@ -299,11 +338,11 @@ func testAndReloadNginx(ctx context.Context, rt, ct, outDir, incPrefix string) e
 		}
 		return nil
 	}
-	bin, err := FindNativeNginxBin(outDir)
-	if err != nil {
-		return err
+	if nativeInst == nil || nativeInst.Bin == "" {
+		return fmt.Errorf("未找到运行中的本机 Nginx 实例")
 	}
-	if out, err := exec.CommandContext(ctx, bin, "-s", "reload").CombinedOutput(); err != nil {
+	args := append(nativeInst.baseArgs(), "-s", "reload")
+	if out, err := exec.CommandContext(ctx, nativeInst.Bin, args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("nginx 重载失败: %s", strings.TrimSpace(string(out)))
 	}
 	return nil

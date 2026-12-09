@@ -46,7 +46,7 @@ func TestDeployConfsRejectsEmptyOrUnmanagedGenDir(t *testing.T) {
 	genDir := t.TempDir()
 
 	// Empty genDir rejected
-	if _, err := DeployConfs(context.Background(), cfg, genDir); err == nil {
+	if _, _, err := DeployConfs(context.Background(), cfg, genDir); err == nil {
 		t.Fatalf("expected empty genDir to be rejected")
 	}
 
@@ -54,7 +54,17 @@ func TestDeployConfsRejectsEmptyOrUnmanagedGenDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(genDir, "bogus.conf"), []byte("deny all;\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DeployConfs(context.Background(), cfg, genDir); err == nil {
+	if _, _, err := DeployConfs(context.Background(), cfg, genDir); err == nil {
 		t.Fatalf("expected unmanaged bogus.conf to be rejected")
+	}
+}
+
+func TestRemoveCustomGroupConfsNeverDeletesPresets(t *testing.T) {
+	cfg := config.Default()
+	cfg.NPM.OutDir = filepath.Join(t.TempDir(), "geoip")
+	for _, preset := range []string{"china", "cn", "gx", "450000"} {
+		if _, err := RemoveCustomGroupConfs(context.Background(), cfg, []string{preset}); err == nil {
+			t.Fatalf("expected preset %q deletion to be refused", preset)
+		}
 	}
 }
