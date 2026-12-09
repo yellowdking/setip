@@ -81,7 +81,7 @@ jobs:
               }
           }
           EOF
-          nft -c -f "$TMPD/fw.nft"
+          sudo nft -c -f "$TMPD/fw.nft"
 
           # Verify Nginx allow/deny conf syntax with real nginx -t
           mkdir -p "$TMPD/nginx"
@@ -92,15 +92,17 @@ jobs:
           EOF
           cat > "$TMPD/nginx/nginx.conf" << EOF
           pid $TMPD/nginx/nginx.pid;
+          error_log $TMPD/nginx/error.log;
           events {}
           http {
+              access_log off;
               server {
                   listen 127.0.0.1:18080;
                   include $TMPD/nginx/gx.conf;
               }
           }
           EOF
-          nginx -t -c "$TMPD/nginx/nginx.conf" -p "$TMPD/nginx/"
+          sudo nginx -t -c "$TMPD/nginx/nginx.conf" -p "$TMPD/nginx/"
 
       - name: Upload dist artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
