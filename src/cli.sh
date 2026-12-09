@@ -605,6 +605,8 @@ run_ip_test() {
         detected_ssh_ports="$(detect_ssh_ports_cached 2>/dev/null || true)"
     fi
 
+    _acquire_setip_shared_lock
+    local test_rc=0
     SETIP_ENGINE_MODE="test_ip" \
     TEST_IP="$ip" \
     TEST_PORT="$port" \
@@ -617,7 +619,9 @@ run_ip_test() {
     ENABLE_NPM="$ENABLE_NPM" \
     NPM_ALL_PROVINCES="$NPM_ALL_PROVINCES" \
     DETECTED_SSH_PORTS="$detected_ssh_ports" \
-    run_engine_mode "test_ip"
+    run_engine_mode "test_ip" || test_rc=$?
+    _release_setip_shared_lock
+    return "$test_rc"
 }
 
 # ==================== 共享加锁 CRUD 辅助与非交互子命令 ====================
@@ -689,7 +693,7 @@ _cli_fail() {
     local msg="$2"
     log_err "$msg"
     if [ "$json_out" -eq 1 ]; then
-        _json_print_kv "ok:bool=false" "error=${msg}"
+        _json_print_kv "ok:bool=false" "changed:bool=false" "error=${msg}"
     fi
 }
 
@@ -2106,6 +2110,7 @@ out = {
     "includes_cleaned": int(os.environ.get("J_INC_CLEANED", "0") or 0),
     "host_includes_cleaned": int(os.environ.get("J_HOST_INC_CLEANED", "0") or 0),
     "db_includes_cleaned": int(os.environ.get("J_DB_INC_CLEANED", "0") or 0),
+    "total_include_edits": int(os.environ.get("J_HOST_INC_CLEANED", "0") or 0) + int(os.environ.get("J_DB_INC_CLEANED", "0") or 0),
 }
 for kv in sys.argv[1:]:
     if "=" not in kv:
