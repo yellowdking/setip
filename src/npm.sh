@@ -1151,17 +1151,89 @@ for item in reversed(entries):
 
             cur_bytes = dst_p.read_bytes() if dst_p.is_file() else b""
             cur_sha = hashlib.sha256(cur_bytes).hexdigest() if dst_p.is_file() else ""
-            if expected_new_sha and cur_sha and cur_sha != expected_new_sha and removed_snippets:
-                # 并发编辑保护：仅补回被清理的 include 片段，保留回滚窗口内的并发修改
+            removed_entries = item.get("removed_entries") or []
+            if expected_new_sha and cur_sha and cur_sha != expected_new_sha and (removed_entries or removed_snippets):
+                # 并发编辑保护：词法级忽略注释与引号检测缺失的 include，并按原行号位置精准补回
                 cur_text = cur_bytes.decode("utf-8", errors="surrogateescape")
-                missing = [s for s in removed_snippets if s and s not in cur_text]
-                if missing:
-                    add_block = "\n".join(missing) + "\n"
-                    rbrace = cur_text.rfind("}")
-                    if rbrace != -1:
-                        merged = cur_text[:rbrace] + ("\n" if rbrace > 0 and not cur_text[:rbrace].endswith("\n") else "") + add_block + cur_text[rbrace:]
-                    else:
-                        merged = cur_text + ("\n" if cur_text and not cur_text.endswith("\n") else "") + add_block
+
+                def _active_includes(txt: str):
+                    found = set()
+                    t = txt[1:] if txt.startswith("\ufeff") else txt
+                    n_t = len(t)
+                    pos = 0
+                    stmt_ok = True
+                    while pos < n_t:
+                        c = t[pos]
+                        if c in " \t\r\n":
+                            pos += 1
+                            continue
+                        if c == "#":
+                            nl = t.find("\n", pos)
+                            pos = n_t if nl < 0 else nl + 1
+                            continue
+                        if c in ";{}":
+                            stmt_ok = True
+                            pos += 1
+                            continue
+                        if c in ('"', "'"):
+                            q = c
+                            j = pos + 1
+                            while j < n_t:
+                                if t[j] == "\\" and j + 1 < n_t:
+                                    j += 2
+                                    continue
+                                if t[j] == q:
+                                    j += 1
+                                    break
+                                j += 1
+                            pos = j
+                            stmt_ok = False
+                            continue
+                        j = pos
+                        while j < n_t and t[j] not in " \t\r\n;{}#":
+                            j += 1
+                        tok = t[pos:j]
+                        if stmt_ok and tok == "include":
+                            k = j
+                            while k < n_t and t[k] in " \t\r\n":
+                                k += 1
+                            if k < n_t and t[k] not in ";{}#":
+                                a_s = k
+                                if t[k] in ('"', "'"):
+                                    q = t[k]
+                                    k += 1
+                                    while k < n_t and t[k] != q:
+                                        k += 2 if (t[k] == "\\" and k + 1 < n_t) else 1
+                                    k = min(n_t, k + 1)
+                                else:
+                                    while k < n_t and t[k] not in " \t\r\n;{}#":
+                                        k += 1
+                                arg = t[a_s:k]
+                                s_p = k
+                                while s_p < n_t and t[s_p] in " \t\r\n":
+                                    s_p += 1
+                                if arg and s_p < n_t and t[s_p] == ";":
+                                    found.add(f"include {arg};")
+                                    pos = s_p + 1
+                                    stmt_ok = True
+                                    continue
+                        pos = j if j > pos else pos + 1
+                        stmt_ok = False
+                    return found
+
+                active_set = _active_includes(cur_text)
+                entries_to_use = removed_entries if removed_entries else [{"snippet": s, "line": -1} for s in removed_snippets]
+                missing_entries = [e for e in entries_to_use if e.get("snippet") and e["snippet"] not in active_set]
+                if missing_entries:
+                    cur_lines = cur_text.splitlines(keepends=True)
+                    for ent in sorted(missing_entries, key=lambda x: int(x.get("line", -1)), reverse=True):
+                        snip = ent["snippet"] + "\n"
+                        lno = int(ent.get("line", -1))
+                        if 0 <= lno <= len(cur_lines):
+                            cur_lines.insert(lno, snip)
+                        else:
+                            cur_lines.append(snip)
+                    merged = "".join(cur_lines)
                     with tempfile.NamedTemporaryFile(
                         "w",
                         encoding="utf-8",
@@ -1605,6 +1677,17 @@ try:
         new_text, cnt, removed_snips = strip_includes_from_text(raw_text)
         if cnt <= 0 or new_text == raw_text:
             continue
+        removed_entries = []
+        raw_lines_list = raw_text.splitlines()
+        search_from = 0
+        for rs in removed_snips:
+            found_lno = -1
+            for li in range(search_from, len(raw_lines_list)):
+                if rs.rstrip(";") in raw_lines_list[li]:
+                    found_lno = li
+                    search_from = li + 1
+                    break
+            removed_entries.append({"snippet": rs, "line": found_lno})
         st = fpath.stat()
         st_mode = st.st_mode & 0o7777
         st_uid = st.st_uid
@@ -1618,6 +1701,7 @@ try:
             "dst": str(fpath),
             "new_sha256": hashlib.sha256(new_bytes).hexdigest(),
             "removed_snippets": removed_snips,
+            "removed_entries": removed_entries,
             "uid": st_uid,
             "gid": st_gid,
             "mode": st_mode,
