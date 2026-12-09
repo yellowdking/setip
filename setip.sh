@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.3.0"
+SETIP_VERSION="2.3.1"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -2716,7 +2716,7 @@ refresh_nft_rule_counters() {
                     if (has_tcp && has_udp) {
                         tp = pkts_map[lp, "tcp"] + pkts_map[lp, "udp"]
                         tb = bytes_map[lp, "tcp"] + bytes_map[lp, "udp"]
-                        printf "%s/both\t%s pkts / %s\n", lp, fmt_pkts(tp), fmt_bytes(tb)
+                        printf "%s/both\t%s pkts / %s\n", lp, fmt_pkts(tp), fmt_bytes(bytes_map[lp, "udp"] + bytes_map[lp, "tcp"])
                     }
                 }
             }
@@ -10299,6 +10299,8 @@ declare -ga NPM_LAST_REMOVED_CONFS=()
 declare -ga NPM_LAST_RETAINED_CONFS=()
 declare -ga NPM_LAST_CLEANED_HOST_FILES=()
 NPM_LAST_CLEANED_INCLUDES_COUNT=0
+NPM_LAST_CLEANED_HOST_INCLUDES_COUNT=0
+NPM_LAST_CLEANED_DB_INCLUDES_COUNT=0
 NPM_LAST_DEPLOY_RELOADED=0
 
 _find_native_nginx_bin() {
@@ -10723,6 +10725,118 @@ remove_specific_npm_confs() {
     return 0
 }
 
+_rollback_npm_include_manifest() {
+    local bak_dir="${1:-}"
+    [ -n "$bak_dir" ] && [ -f "${bak_dir}/manifest.json" ] || return 0
+    SETIP_INC_BAK_DIR="$bak_dir" python3 - <<'PY'
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+
+mf = Path(os.environ["SETIP_INC_BAK_DIR"]) / "manifest.json"
+if not mf.is_file():
+    sys.exit(0)
+
+entries = json.loads(mf.read_text(encoding="utf-8"))
+errs = []
+
+for item in reversed(entries):
+    if isinstance(item, list) and len(item) == 2:
+        item = {"kind": "file", "bak": item[0], "dst": item[1]}
+    kind = item.get("kind", "file")
+    src_s = item.get("bak", "")
+    dst_s = item.get("dst", "")
+    if kind == "sqlite":
+        restored = False
+        rows = item.get("rows") or []
+        if rows and Path(dst_s).is_file():
+            conn = None
+            try:
+                conn = sqlite3.connect(dst_s, timeout=15.0, isolation_level=None)
+                conn.execute("BEGIN IMMEDIATE")
+                all_matched = True
+                for r in reversed(rows):
+                    tbl = r["table"]
+                    if tbl not in ("proxy_host", "redirection_host", "dead_host", "stream"):
+                        all_matched = False
+                        break
+                    cur = conn.execute(
+                        f"UPDATE {tbl} SET advanced_config = ? WHERE id = ? AND advanced_config = ?",
+                        (r["old"], r["id"], r["new"]),
+                    )
+                    if cur.rowcount != 1:
+                        all_matched = False
+                        break
+                if all_matched:
+                    conn.execute("COMMIT")
+                    restored = True
+                else:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        if not restored:
+            if not Path(src_s).is_file():
+                errs.append(f"missing sqlite backup: {src_s}")
+                continue
+            src_conn = None
+            dst_conn = None
+            try:
+                src_conn = sqlite3.connect(src_s, timeout=15.0)
+                dst_conn = sqlite3.connect(dst_s, timeout=15.0)
+                src_conn.backup(dst_conn)
+            except Exception as exc:
+                errs.append(f"sqlite restore {dst_s}: {exc}")
+            finally:
+                if dst_conn is not None:
+                    try:
+                        dst_conn.close()
+                    except Exception:
+                        pass
+                if src_conn is not None:
+                    try:
+                        src_conn.close()
+                    except Exception:
+                        pass
+    else:
+        src_p = Path(src_s)
+        dst_p = Path(dst_s)
+        if not src_p.is_file():
+            errs.append(f"missing file backup: {src_s}")
+            continue
+        tmp_name = ""
+        try:
+            with tempfile.NamedTemporaryFile(dir=str(dst_p.parent), prefix=f".{dst_p.name}.rb.", delete=False) as tf:
+                tmp_name = tf.name
+            shutil.copy2(src_p, tmp_name)
+            os.replace(tmp_name, dst_p)
+        except Exception as exc:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            errs.append(f"file restore {dst_s}: {exc}")
+
+if errs:
+    sys.stderr.write("; ".join(errs) + "\n")
+    sys.exit(1)
+PY
+}
+
 # 自动移除 NPM / Nginx 站点配置及 NPM database.sqlite 中的 GeoIP include 引用
 # 用法: clean_npm_geoip_includes [--reload] <组名|文件名.conf|--all> [...]
 clean_npm_geoip_includes() {
@@ -10732,6 +10846,8 @@ clean_npm_geoip_includes() {
         shift
     fi
     NPM_LAST_CLEANED_INCLUDES_COUNT=0
+    NPM_LAST_CLEANED_HOST_INCLUDES_COUNT=0
+    NPM_LAST_CLEANED_DB_INCLUDES_COUNT=0
     NPM_LAST_CLEANED_HOST_FILES=()
     [ "$#" -gt 0 ] || return 0
 
@@ -10877,6 +10993,7 @@ clean_npm_geoip_includes() {
         SETIP_INC_PREFIX="$inc_prefix" \
         SETIP_INC_OUT_DIR="$out_dir" \
         SETIP_INC_BAK_DIR="$bak_dir" \
+        SETIP_INC_PH_DIR="${SETIP_NPM_PROXY_HOST_DIR:-}" \
         SETIP_INC_DB_FILES="$(printf '%s\n' "${db_files[@]+"${db_files[@]}"}")" \
         python3 - "${ph_files[@]+"${ph_files[@]}"}" <<'PY'
 import fnmatch
@@ -10894,8 +11011,22 @@ clean_all = os.environ.get("SETIP_INC_CLEAN_ALL", "0") == "1"
 inc_prefix = os.environ.get("SETIP_INC_PREFIX", "/data/geoip").rstrip("/") or "/data/geoip"
 out_dir = os.environ.get("SETIP_INC_OUT_DIR", "").rstrip("/")
 bak_dir = Path(os.environ["SETIP_INC_BAK_DIR"])
-db_files = [x.strip() for x in os.environ.get("SETIP_INC_DB_FILES", "").splitlines() if x.strip()]
-host_files = [x for x in sys.argv[1:] if x]
+env_ph_dir = os.environ.get("SETIP_INC_PH_DIR", "").strip()
+raw_db_files = [x.strip() for x in os.environ.get("SETIP_INC_DB_FILES", "").splitlines() if x.strip()]
+raw_host_files = [x for x in sys.argv[1:] if x]
+
+def _dedup_paths(items):
+    seen = set()
+    out = []
+    for p in items:
+        rp = os.path.realpath(p)
+        if rp not in seen:
+            seen.add(rp)
+            out.append(p)
+    return out
+
+host_files = _dedup_paths(raw_host_files)
+db_files = _dedup_paths(raw_db_files)
 
 valid_dirs = {inc_prefix}
 if out_dir:
@@ -10928,7 +11059,6 @@ def strip_includes_from_text(content: str):
     for raw_line in content.splitlines(keepends=True):
         eol = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
         body = raw_line[:-len(eol)] if eol else raw_line
-        # Find unquoted # comment boundary
         q = ""
         code_part = body
         comment_part = ""
@@ -10968,103 +11098,256 @@ def strip_includes_from_text(content: str):
             continue
         removed_cnt += line_hits
         if new_code.strip() == "":
-            # Entire directive line was just the removed GeoIP include (plus optional inline comment) -> drop line
             continue
         out_lines.append(new_code.rstrip() + (" " + comment_part if comment_part else "") + eol)
     return "".join(out_lines), removed_cnt
 
-total_cleaned = 0
-modified_files = []
+manifest_path = bak_dir / "manifest.json"
 manifest = []
 
-for idx, fpath_s in enumerate(host_files):
-    fpath = Path(fpath_s)
-    if not fpath.is_file():
-        continue
-    raw_text = fpath.read_text(encoding="utf-8", errors="surrogateescape")
-    new_text, cnt = strip_includes_from_text(raw_text)
-    if cnt <= 0 or new_text == raw_text:
-        continue
-    bak_path = bak_dir / f"host_{idx}.bak"
-    shutil.copy2(fpath, bak_path)
-    manifest.append((str(bak_path), str(fpath)))
-    st_mode = fpath.stat().st_mode & 0o7777
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="surrogateescape", dir=str(fpath.parent), prefix=f".{fpath.name}.tmp.", delete=False) as tf:
-        tf.write(new_text)
-        tmp_name = tf.name
-    os.chmod(tmp_name, st_mode)
-    os.replace(tmp_name, fpath)
-    total_cleaned += cnt
-    modified_files.append(str(fpath))
+def flush_manifest():
+    tmp_mf = bak_dir / "manifest.json.tmp"
+    tmp_mf.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_mf, manifest_path)
 
-for d_idx, dpath_s in enumerate(db_files):
-    dpath = Path(dpath_s)
-    if not dpath.is_file():
-        continue
-    bak_db = bak_dir / f"db_{d_idx}.sqlite.bak"
-    shutil.copy2(dpath, bak_db)
-    db_changed = False
-    try:
-        conn = sqlite3.connect(str(dpath))
-        cur = conn.cursor()
-        for tbl in ("proxy_host", "redirection_host", "dead_host", "stream"):
-            cols = [r[1] for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()]
-            if "id" not in cols or "advanced_config" not in cols:
-                continue
-            rows = cur.execute(f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'").fetchall()
-            for row_id, adv in rows:
-                if not isinstance(adv, str):
+total_cleaned = 0
+host_cleaned = 0
+db_cleaned = 0
+modified_files = []
+file_counts = {}
+
+ALLOWED_TABLES = ("proxy_host", "redirection_host", "dead_host", "stream")
+
+try:
+    for idx, fpath_s in enumerate(host_files):
+        fpath = Path(fpath_s)
+        if not fpath.is_file():
+            continue
+        raw_text = fpath.read_text(encoding="utf-8", errors="surrogateescape")
+        new_text, cnt = strip_includes_from_text(raw_text)
+        if cnt <= 0 or new_text == raw_text:
+            continue
+        bak_path = bak_dir / f"host_{idx}.bak"
+        shutil.copy2(fpath, bak_path)
+        manifest.append({"kind": "file", "bak": str(bak_path), "dst": str(fpath)})
+        flush_manifest()
+        st_mode = fpath.stat().st_mode & 0o7777
+        tmp_name = ""
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                errors="surrogateescape",
+                dir=str(fpath.parent),
+                prefix=f".{fpath.name}.tmp.",
+                delete=False,
+            ) as tf:
+                tf.write(new_text)
+                tmp_name = tf.name
+            os.chmod(tmp_name, st_mode)
+            os.replace(tmp_name, fpath)
+        except Exception:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            raise
+        host_cleaned += cnt
+        total_cleaned += cnt
+        file_counts[os.path.realpath(fpath)] = cnt
+        modified_files.append(str(fpath))
+
+    for d_idx, dpath_s in enumerate(db_files):
+        dpath = Path(dpath_s)
+        if not dpath.is_file():
+            continue
+        conn = sqlite3.connect(str(dpath), timeout=15.0, isolation_level=None)
+        try:
+            cur = conn.cursor()
+            existing_tables = {
+                r[0]
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('proxy_host','redirection_host','dead_host','stream')"
+                ).fetchall()
+            }
+            valid_tables = []
+            need_write = False
+            for tbl in ALLOWED_TABLES:
+                if tbl not in existing_tables:
                     continue
-                new_adv, c = strip_includes_from_text(adv)
-                if c > 0 and new_adv != adv:
-                    cur.execute(f"UPDATE {tbl} SET advanced_config = ? WHERE id = ?", (new_adv, row_id))
-                    db_changed = True
-        if db_changed:
-            conn.commit()
-            manifest.append((str(bak_db), str(dpath)))
-        conn.close()
-    except sqlite3.Error:
-        pass
-    if not db_changed and bak_db.exists():
-        bak_db.unlink()
+                cols = {r[1] for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if "id" not in cols or "advanced_config" not in cols:
+                    continue
+                valid_tables.append(tbl)
+                if not need_write:
+                    rows = cur.execute(
+                        f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
+                    ).fetchall()
+                    for _, adv in rows:
+                        if isinstance(adv, str):
+                            new_adv, c = strip_includes_from_text(adv)
+                            if c > 0 and new_adv != adv:
+                                need_write = True
+                                break
 
-(bak_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-print(json.dumps({"cleaned": total_cleaned, "files": modified_files}, ensure_ascii=False))
+            if not need_write:
+                continue
+
+            bak_db = bak_dir / f"db_{d_idx}.sqlite.bak"
+            bconn = sqlite3.connect(str(bak_db), timeout=15.0)
+            try:
+                conn.backup(bconn)
+            finally:
+                bconn.close()
+
+            in_tx = False
+            changed_rows = []
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                in_tx = True
+                for tbl in valid_tables:
+                    rows = cur.execute(
+                        f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
+                    ).fetchall()
+                    for row_id, adv in rows:
+                        if not isinstance(adv, str):
+                            continue
+                        new_adv, c = strip_includes_from_text(adv)
+                        if c > 0 and new_adv != adv:
+                            cur.execute(f"UPDATE {tbl} SET advanced_config = ? WHERE id = ?", (new_adv, row_id))
+                            changed_rows.append({
+                                "table": tbl,
+                                "id": row_id,
+                                "old": adv,
+                                "new": new_adv,
+                                "count": c,
+                            })
+                if changed_rows:
+                    manifest.append({
+                        "kind": "sqlite",
+                        "bak": str(bak_db),
+                        "dst": str(dpath),
+                        "rows": changed_rows,
+                    })
+                    flush_manifest()
+                    conn.execute("COMMIT")
+                    in_tx = False
+                else:
+                    conn.execute("ROLLBACK")
+                    in_tx = False
+                    if bak_db.exists():
+                        bak_db.unlink()
+            except Exception:
+                if in_tx:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                raise
+
+            if changed_rows:
+                for r in changed_rows:
+                    c = r["count"]
+                    tbl = r["table"]
+                    row_id = r["id"]
+                    db_cleaned += c
+                    cands = [os.path.realpath(dpath.parent / "nginx" / tbl / f"{row_id}.conf")]
+                    if tbl == "proxy_host" and env_ph_dir:
+                        cands.append(os.path.realpath(Path(env_ph_dir) / f"{row_id}.conf"))
+                    already = max((file_counts.get(cp, 0) for cp in cands), default=0)
+                    if c > already:
+                        total_cleaned += (c - already)
+                modified_files.append(str(dpath))
+        finally:
+            conn.close()
+
+    flush_manifest()
+    print(json.dumps({
+        "ok": True,
+        "cleaned": total_cleaned,
+        "host_cleaned": host_cleaned,
+        "db_cleaned": db_cleaned,
+        "any_changed": len(manifest) > 0,
+        "files": modified_files,
+    }, ensure_ascii=False))
+except Exception as exc:
+    flush_manifest()
+    print(json.dumps({
+        "ok": False,
+        "error": f"{type(exc).__name__}: {exc}",
+    }, ensure_ascii=False))
+    sys.exit(1)
 PY
     )" || py_rc=$?
 
     if [ "$py_rc" -ne 0 ]; then
+        local py_err=""
+        py_err="$(printf '%s' "$py_out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("error",""))' 2>/dev/null || true)"
+        if ! _rollback_npm_include_manifest "$bak_dir" 2>/dev/null; then
+            local saved_inc_bak=""
+            saved_inc_bak="$(_persist_failed_npm_backup "$bak_dir" || true)"
+            [ -n "$saved_inc_bak" ] && log_err "回滚站点配置异常，备份已保留于 ${saved_inc_bak}"
+        fi
         rm -rf -- "$bak_dir" 2>/dev/null || true
-        log_err "清理站点 include 引用失败"
+        log_err "清理站点 include 引用失败${py_err:+ (${py_err})}"
         return 1
     fi
 
-    local cleaned_cnt="0"
-    cleaned_cnt="$(printf '%s' "$py_out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(int(d.get("cleaned",0)))' 2>/dev/null || printf '0')"
+    local parsed_meta="" cleaned_cnt="0" host_cnt="0" db_cnt="0" any_changed="0"
+    parsed_meta="$(
+        SETIP_PY_OUT="$py_out" python3 - <<'PY' 2>/dev/null || printf '0\t0\t0\t0\n'
+import json, os
+d = json.loads(os.environ.get("SETIP_PY_OUT", "{}"))
+print("%d\t%d\t%d\t%d" % (
+    int(d.get("cleaned", 0)),
+    int(d.get("host_cleaned", 0)),
+    int(d.get("db_cleaned", 0)),
+    1 if d.get("any_changed") else 0,
+))
+for f in d.get("files", []):
+    print(f)
+PY
+    )"
+    local first_meta_line="${parsed_meta%%$'\n'*}"
+    IFS=$'\t' read -r cleaned_cnt host_cnt db_cnt any_changed <<< "$first_meta_line"
+    [ -n "$cleaned_cnt" ] || cleaned_cnt="0"
+    [ -n "$host_cnt" ] || host_cnt="0"
+    [ -n "$db_cnt" ] || db_cnt="0"
+    [ -n "$any_changed" ] || any_changed="0"
     NPM_LAST_CLEANED_INCLUDES_COUNT="$cleaned_cnt"
-    mapfile -t NPM_LAST_CLEANED_HOST_FILES < <(
-        printf '%s' "$py_out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); [print(x) for x in d.get("files",[])]' 2>/dev/null || true
-    )
+    # shellcheck disable=SC2034
+    NPM_LAST_CLEANED_HOST_INCLUDES_COUNT="$host_cnt"
+    # shellcheck disable=SC2034
+    NPM_LAST_CLEANED_DB_INCLUDES_COUNT="$db_cnt"
+    if [[ "$parsed_meta" == *$'\n'* ]]; then
+        mapfile -t NPM_LAST_CLEANED_HOST_FILES <<< "${parsed_meta#*$'\n'}"
+    else
+        NPM_LAST_CLEANED_HOST_FILES=()
+    fi
 
-    if [ "$cleaned_cnt" -gt 0 ]; then
-        log_ok "已从 ${#NPM_LAST_CLEANED_HOST_FILES[@]} 个站点配置自动移除 ${cleaned_cnt} 处 GeoIP include 引用"
+    if [ "$any_changed" -eq 1 ] || [ "$cleaned_cnt" -gt 0 ]; then
+        log_ok "已从 ${#NPM_LAST_CLEANED_HOST_FILES[@]} 处站点配置/数据库自动移除 ${cleaned_cnt} 处 GeoIP include 引用"
         if [ "$do_reload" -eq 1 ]; then
             local rel_rc=0
             _reload_effective_npm_nginx "$runtime" "$container" "$out_dir" "$inc_prefix" 0 || rel_rc=$?
-            if [ "$rel_rc" -ne 0 ]; then
-                SETIP_INC_BAK_DIR="$bak_dir" python3 - <<'PY' 2>/dev/null || true
-import json, os, shutil
-from pathlib import Path
-mf = Path(os.environ["SETIP_INC_BAK_DIR"]) / "manifest.json"
-if mf.is_file():
-    for src_s, dst_s in json.loads(mf.read_text(encoding="utf-8")):
-        if Path(src_s).is_file():
-            shutil.copy2(src_s, dst_s)
-PY
+            if [ "$rel_rc" -eq 0 ]; then
+                # shellcheck disable=SC2034
+                NPM_LAST_DEPLOY_RELOADED=1
+            else
+                if ! _rollback_npm_include_manifest "$bak_dir" 2>/dev/null; then
+                    local saved_rel_bak=""
+                    saved_rel_bak="$(_persist_failed_npm_backup "$bak_dir" || true)"
+                    [ -n "$saved_rel_bak" ] && log_err "回滚站点配置异常，备份已保留于 ${saved_rel_bak}"
+                fi
                 NPM_LAST_CLEANED_INCLUDES_COUNT=0
+                # shellcheck disable=SC2034
+                NPM_LAST_CLEANED_HOST_INCLUDES_COUNT=0
+                # shellcheck disable=SC2034
+                NPM_LAST_CLEANED_DB_INCLUDES_COUNT=0
                 NPM_LAST_CLEANED_HOST_FILES=()
                 rm -rf -- "$bak_dir" 2>/dev/null || true
-                log_err "移除 include 后 Nginx 校验或重载失败，已自动回滚站点配置"
+                log_err "移除 include 后 Nginx 校验或重载失败，已自动回滚站点配置与数据库"
                 return 1
             fi
         fi
@@ -13707,7 +13990,10 @@ menu_manage_npm() {
                 fi
                 if [ "$has_del_refs" -eq 1 ]; then
                     if prompt_confirm "同步移除站点 include 引用？ [Y/n]: " y; then
-                        clean_npm_geoip_includes "${del_conf_names[@]}" || true
+                        if ! clean_npm_geoip_includes "${del_conf_names[@]}"; then
+                            set_last_notice err "清理站点 include 引用失败，已取消删除"
+                            continue
+                        fi
                     fi
                 fi
 
@@ -13809,7 +14095,9 @@ menu_manage_npm() {
                 log_ok "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
                 if [ "$NPM_CF_REALIP" = "no" ] && find_proxy_host_refs "cloudflare-realip.conf" >/dev/null 2>&1; then
                     if prompt_confirm "同步移除站点 cloudflare-realip.conf 引用？ [Y/n]: " y; then
-                        clean_npm_geoip_includes "cloudflare-realip.conf" || true
+                        if ! clean_npm_geoip_includes "cloudflare-realip.conf"; then
+                            log_warn "清理站点 cloudflare-realip.conf 引用失败"
+                        fi
                     fi
                 fi
                 if [ "$ENABLE_NPM" = "yes" ]; then
@@ -16501,6 +16789,8 @@ _print_npm_op_json() {
     J_REMOVED="$rem_nl" \
     J_RETAINED="$ret_nl" \
     J_INC_CLEANED="${NPM_LAST_CLEANED_INCLUDES_COUNT:-0}" \
+    J_HOST_INC_CLEANED="${NPM_LAST_CLEANED_HOST_INCLUDES_COUNT:-0}" \
+    J_DB_INC_CLEANED="${NPM_LAST_CLEANED_DB_INCLUDES_COUNT:-0}" \
     J_ERR="$err_msg" \
     python3 - "$@" <<'PY'
 import json, os, sys
@@ -16512,6 +16802,8 @@ out = {
     "removed": [x for x in os.environ.get("J_REMOVED", "").splitlines() if x],
     "retained": [x for x in os.environ.get("J_RETAINED", "").splitlines() if x],
     "includes_cleaned": int(os.environ.get("J_INC_CLEANED", "0") or 0),
+    "host_includes_cleaned": int(os.environ.get("J_HOST_INC_CLEANED", "0") or 0),
+    "db_includes_cleaned": int(os.environ.get("J_DB_INC_CLEANED", "0") or 0),
 }
 for kv in sys.argv[1:]:
     if "=" not in kv:
@@ -16556,6 +16848,8 @@ _cli_npm() {
     NPM_LAST_RETAINED_CONFS=()
     NPM_LAST_CLEANED_HOST_FILES=()
     NPM_LAST_CLEANED_INCLUDES_COUNT=0
+    NPM_LAST_CLEANED_HOST_INCLUDES_COUNT=0
+    NPM_LAST_CLEANED_DB_INCLUDES_COUNT=0
     NPM_LAST_DEPLOY_RELOADED=0
 
     local -a pos=()
@@ -16786,7 +17080,10 @@ PY
             local codes target state
             _parse_fw_rule "${RULES[$match_idx]}" codes target state
             if [ "$do_clean_includes" -eq 1 ]; then
-                _cli_run_apply "$json_out" clean_npm_geoip_includes "${target}.conf" || {
+                local -a _del_inc_args=()
+                [ "$do_apply" -eq 1 ] && _del_inc_args+=("--reload")
+                _del_inc_args+=("${target}.conf")
+                _cli_run_apply "$json_out" clean_npm_geoip_includes "${_del_inc_args[@]}" || {
                     _release_setip_lock
                     [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "del" "false" "自动移除站点 include 引用失败" "name=${target}"
                     return 1
@@ -16862,6 +17159,17 @@ PY
                     else
                         new_en="yes"
                     fi
+                    local apply_rc=0 applied_str="false" err_msg=""
+                    if [ "$new_en" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
+                        local -a _tog_all_inc_args=()
+                        [ "$do_apply" -eq 1 ] && _tog_all_inc_args+=("--reload")
+                        _tog_all_inc_args+=("--all")
+                        if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tog_all_inc_args[@]}"; then
+                            _release_setip_lock
+                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "enable_npm=bool:${ENABLE_NPM}"
+                            return 1
+                        fi
+                    fi
                     ENABLE_NPM="$new_en"
                     if ! save_config; then
                         _release_setip_lock
@@ -16869,10 +17177,6 @@ PY
                         return 1
                     fi
                     _cli_log_ok "$json_out" "NPM 开关: ${ENABLE_NPM}"
-                    local apply_rc=0 applied_str="false" err_msg=""
-                    if [ "$ENABLE_NPM" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
-                        _cli_run_apply "$json_out" clean_npm_geoip_includes --all || apply_rc=$?
-                    fi
                     if [ "$apply_rc" -eq 0 ] && [ "$do_apply" -eq 1 ]; then
                         if [ "$ENABLE_NPM" = "yes" ]; then
                             if _cli_run_apply "$json_out" apply_npm_only prefer_cache; then
@@ -16935,14 +17239,21 @@ PY
                     fi
                     local tog_rc=0 applied_str="false" err_msg=""
                     if [ "$next_st" = "off" ] && [ "$do_clean_includes" -eq 1 ]; then
-                        _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tt}.conf" || tog_rc=$?
+                        local -a _tog_inc_args=()
+                        [ "$do_apply" -eq 1 ] && _tog_inc_args+=("--reload")
+                        _tog_inc_args+=("${_tt}.conf")
+                        if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tog_inc_args[@]}"; then
+                            _release_setip_lock
+                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "target=${_tt}" "state=${_ts}" "enabled=bool:${_ts}"
+                            return 1
+                        fi
                     fi
                     if [ "$tog_rc" -eq 0 ]; then
                         _cli_run_apply "$json_out" setip_npm_toggle_indices_locked "$match_idx" "$explicit" "$do_apply" || tog_rc=$?
                     fi
                     if [ "$do_apply" -eq 1 ]; then
                         if [ "$tog_rc" -ne 0 ]; then
-                            err_msg="应用 NPM 自定义组状态变更失败"
+                            [ -z "$err_msg" ] && err_msg="应用 NPM 自定义组状态变更失败"
                         elif [ "$next_st" = "off" ] && _npm_target_was_retained "${_tt}.conf"; then
                             tog_rc=1
                             err_msg="${_tt}.conf 仍被站点引用而保留生效中（可加 --clean-includes 自动移除站点 include 引用）"
@@ -16998,6 +17309,17 @@ PY
                     return 1
                     ;;
             esac
+            local apply_rc=0 applied_str="false" err_msg=""
+            if [ "$new_cf" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
+                local -a _cf_inc_args=()
+                [ "$do_apply" -eq 1 ] && _cf_inc_args+=("--reload")
+                _cf_inc_args+=("cloudflare-realip.conf")
+                if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_cf_inc_args[@]}"; then
+                    _release_setip_lock
+                    [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "cf-realip" "false" "自动移除站点 include 引用失败" "cf_realip=bool:${NPM_CF_REALIP:-no}"
+                    return 1
+                fi
+            fi
             NPM_CF_REALIP="$new_cf"
             if ! save_config; then
                 _release_setip_lock
@@ -17005,10 +17327,6 @@ PY
                 return 1
             fi
             _cli_log_ok "$json_out" "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
-            local apply_rc=0 applied_str="false" err_msg=""
-            if [ "$NPM_CF_REALIP" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
-                _cli_run_apply "$json_out" clean_npm_geoip_includes "cloudflare-realip.conf" || apply_rc=$?
-            fi
             if [ "$apply_rc" -eq 0 ] && [ "$do_apply" -eq 1 ]; then
                 if [ "$ENABLE_NPM" = "yes" ]; then
                     _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?
@@ -17898,7 +18216,11 @@ uninstall_setip() {
         uninst_err=1
     fi
     if [ "$clean_inc" = "1" ]; then
-        NPM_OUT_DIR="$npm_out_dir_hint" clean_npm_geoip_includes --all || uninst_err=1
+        if [ "$purge_npm" = "1" ] && [ -d "$npm_out_dir_hint" ]; then
+            NPM_OUT_DIR="$npm_out_dir_hint" clean_npm_geoip_includes --all || uninst_err=1
+        else
+            NPM_OUT_DIR="$npm_out_dir_hint" clean_npm_geoip_includes --reload --all || uninst_err=1
+        fi
     fi
     if [ "$purge_npm" = "1" ] && [ -d "$npm_out_dir_hint" ]; then
         NPM_OUT_DIR="$npm_out_dir_hint" cleanup_unreferenced_npm_confs || uninst_err=1
