@@ -13,15 +13,15 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.3.1"
+SETIP_VERSION="2.4.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 SETIP_BASE_URL_MIRRORS="${SETIP_BASE_URL_MIRRORS:-}"
 SETIP_GH_MIRROR="${SETIP_GH_MIRROR:-}"
 SETIP_UPDATE_SHA256_URL="${SETIP_UPDATE_SHA256_URL:-}"
-SETIP_CF_V4_URL="${SETIP_CF_V4_URL:-https://www.cloudflare.com/ips-v4}"
-SETIP_CF_V6_URL="${SETIP_CF_V6_URL:-https://www.cloudflare.com/ips-v6}"
+SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-4194304}"
+SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-100000}"
 
 # 可通过环境变量覆盖，便于无 root 隔离测试
 SETIP_DIR="${SETIP_DIR:-/opt/geoip}"
@@ -79,7 +79,6 @@ NPM_CONTAINER="npm"
 NPM_OUT_DIR="/opt/npm/data/geoip"
 NPM_INCLUDE_PREFIX="/data/geoip"
 NPM_ALL_PROVINCES="yes"
-NPM_CF_REALIP="no"
 ENABLE_FW="yes"
 LOCAL_ALLOW="yes"
 IPV6_MODE="drop"
@@ -548,7 +547,6 @@ _reset_config_defaults() {
     NPM_OUT_DIR="/opt/npm/data/geoip"
     NPM_INCLUDE_PREFIX="/data/geoip"
     NPM_ALL_PROVINCES="yes"
-    NPM_CF_REALIP="no"
     ENABLE_FW="yes"
     LOCAL_ALLOW="yes"
     IPV6_MODE="drop"
@@ -761,7 +759,9 @@ _source_conf_file_safe() {
                     _scf_parse_err=1
                     break
                 fi
-                printf -v "$_scf_key" '%s' "$_scf_val"
+                if [ "$_scf_key" != "NPM_CF_REALIP" ]; then
+                    printf -v "$_scf_key" '%s' "$_scf_val"
+                fi
                 continue
             else
                 _scf_parse_err=1
@@ -834,7 +834,6 @@ _source_conf_file_safe() {
     NPM_OUT_DIR="${NPM_OUT_DIR-/opt/npm/data/geoip}"
     NPM_INCLUDE_PREFIX="${NPM_INCLUDE_PREFIX-/data/geoip}"
     NPM_ALL_PROVINCES="${NPM_ALL_PROVINCES-yes}"
-    NPM_CF_REALIP="${NPM_CF_REALIP-no}"
     ENABLE_FW="${ENABLE_FW-yes}"
     LOCAL_ALLOW="${LOCAL_ALLOW-yes}"
     IPV6_MODE="${IPV6_MODE-drop}"
@@ -871,7 +870,6 @@ save_config() {
         printf 'NPM_OUT_DIR="%s"\n' "$(escape_conf_val "${NPM_OUT_DIR:-}")"
         printf 'NPM_INCLUDE_PREFIX="%s"\n' "$(escape_conf_val "${NPM_INCLUDE_PREFIX:-}")"
         printf 'NPM_ALL_PROVINCES="%s"\n' "$(escape_conf_val "${NPM_ALL_PROVINCES:-}")"
-        printf 'NPM_CF_REALIP="%s"\n' "$(escape_conf_val "${NPM_CF_REALIP:-}")"
         printf '\n'
         printf '# 防火墙配置\n'
         printf 'ENABLE_FW="%s"\n' "$(escape_conf_val "${ENABLE_FW:-}")"
@@ -2790,9 +2788,6 @@ compute_module_hash() {
                 printf 'NPM_OUT_DIR=%s\n' "$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
                 printf 'NPM_INCLUDE_PREFIX=%s\n' "$(strip_trailing_slash "${NPM_INCLUDE_PREFIX:-}")"
                 printf 'NPM_ALL_PROVINCES=%s\n' "${NPM_ALL_PROVINCES:-}"
-                if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-                    printf 'NPM_CF_REALIP=yes\n'
-                fi
                 printf 'EXTRA_ALLOW=%s\n' "$norm_extra"
                 for r in ${RULES[@]+"${RULES[@]}"}; do
                     _parse_fw_rule "$r" codes target state || continue
@@ -3037,9 +3032,6 @@ module_is_dirty() {
                     [ -s "${out_dir}/${_sh}.conf" ] || return 0
                 done
             fi
-            if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-                [ -s "${out_dir}/cloudflare-realip.conf" ] || return 0
-            fi
             local _r="" _codes="" _target="" _state=""
             for _r in ${RULES[@]+"${RULES[@]}"}; do
                 _parse_fw_rule "$_r" _codes _target _state || continue
@@ -3142,10 +3134,18 @@ _acquire_setip_lock() {
     local lock_file="${LOCK_FILE:-${SETIP_DIR}/.setip.lock}"
     local lock_dir=""
     lock_dir="$(dirname "$lock_file")"
+    if [ -L "$lock_dir" ]; then
+        log_err "安全校验失败：并发锁目录不能为符号链接: ${lock_dir}"
+        return 1
+    fi
     mkdir -p "$lock_dir" || {
         log_err "创建并发锁目录失败: ${lock_dir}"
         return 1
     }
+    if [ -L "$lock_file" ] || [ -L "${lock_file}.mkdirlock" ]; then
+        log_err "安全校验失败：并发锁文件不能为符号链接: ${lock_file}"
+        return 1
+    fi
 
     if command -v flock >/dev/null 2>&1; then
         local new_fd=""
@@ -3308,11 +3308,11 @@ _wrap_nft_atomic_table() {
     } > "$out_file"
 }
 
-# 日志行数安全截断（原地覆写保持 inode 不变，兼容 cron >> 追加重定向）
+# 日志行数安全截断（拒绝符号链接，防止覆盖任意目标文件）
 _truncate_log_file() {
     local log_path="${1:-}"
     local max_lines="${2:-500}"
-    if [ -z "$log_path" ] || [ ! -f "$log_path" ]; then
+    if [ -z "$log_path" ] || [ -L "$log_path" ] || [ ! -f "$log_path" ]; then
         return 0
     fi
     local line_count=""
@@ -3321,10 +3321,12 @@ _truncate_log_file() {
     if [[ "$line_count" =~ ^[0-9]+$ ]] && [ "$line_count" -gt "$max_lines" ]; then
         local tmp_log=""
         tmp_log="$(mktemp "${log_path}.tmp.XXXXXX" 2>/dev/null)" || return 0
-        if tail -n "$max_lines" "$log_path" > "$tmp_log" 2>/dev/null; then
-            cat "$tmp_log" > "$log_path" 2>/dev/null || true
+        if tail -n "$max_lines" "$log_path" > "$tmp_log" 2>/dev/null && [ ! -L "$log_path" ]; then
+            chmod 0600 "$tmp_log" 2>/dev/null || true
+            mv -f -- "$tmp_log" "$log_path" 2>/dev/null || rm -f -- "$tmp_log" 2>/dev/null || true
+        else
+            rm -f -- "$tmp_log" 2>/dev/null || true
         fi
-        rm -f -- "$tmp_log" 2>/dev/null || true
     fi
 }
 
@@ -4325,6 +4327,10 @@ _sync_systemd_timers() {
             return 1
             ;;
     esac
+    if [ -L "${LOG_FILE:-}" ] || [ -L "${PF_LOG_FILE:-}" ]; then
+        log_err "安全校验失败：日志路径不能为符号链接"
+        return 1
+    fi
 
     mkdir -p "$sys_dir" || return 1
     local changed=0
@@ -4340,7 +4346,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '"${SETIP_BIN_PATH}" update >> "${LOG_FILE}" 2>&1'
+ExecStart=/bin/sh -c '[ ! -L "${LOG_FILE}" ] && "${SETIP_BIN_PATH}" update >> "${LOG_FILE}" 2>&1'
 EOF
         cat > "${sys_dir}/${u_timer}" <<EOF || return 1
 [Unit]
@@ -4371,7 +4377,7 @@ Description=setip port forwarding DNS refresh
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '"${SETIP_BIN_PATH}" pf-refresh >> "${PF_LOG_FILE}" 2>&1'
+ExecStart=/bin/sh -c '[ ! -L "${PF_LOG_FILE}" ] && "${SETIP_BIN_PATH}" pf-refresh >> "${PF_LOG_FILE}" 2>&1'
 EOF
         cat > "${sys_dir}/${p_timer}" <<EOF || return 1
 [Unit]
@@ -4474,6 +4480,10 @@ sync_cron() {
         cleanup_systemd_timers || true
     fi
 
+    if [ -L "${LOG_FILE:-}" ] || [ -L "${PF_LOG_FILE:-}" ]; then
+        log_err "安全校验失败：日志路径不能为符号链接"
+        return 1
+    fi
     local current="" filtered="" had_prev=0
     current="$(_read_current_crontab)" || return 1
     if [ -n "$current" ]; then
@@ -4484,7 +4494,7 @@ sync_cron() {
     local new_tab="$filtered"
 
     if [ "$need_geoip_cron" -eq 1 ]; then
-        local geoip_line="${CRON_SCHEDULE} \"${SETIP_BIN_PATH}\" update >> \"${LOG_FILE}\" 2>&1 ${CRON_TAG}"
+        local geoip_line="${CRON_SCHEDULE} [ ! -L \"${LOG_FILE}\" ] && \"${SETIP_BIN_PATH}\" update >> \"${LOG_FILE}\" 2>&1 ${CRON_TAG}"
         if [ -n "$new_tab" ]; then
             new_tab="${new_tab}"$'\n'"${geoip_line}"
         else
@@ -4493,7 +4503,7 @@ sync_cron() {
     fi
 
     if [ "$need_pf_cron" -eq 1 ]; then
-        local pf_line="*/5 * * * * \"${SETIP_BIN_PATH}\" pf-refresh >> \"${PF_LOG_FILE}\" 2>&1 ${PF_CRON_TAG}"
+        local pf_line="*/5 * * * * [ ! -L \"${PF_LOG_FILE}\" ] && \"${SETIP_BIN_PATH}\" pf-refresh >> \"${PF_LOG_FILE}\" 2>&1 ${PF_CRON_TAG}"
         if [ -n "$new_tab" ]; then
             new_tab="${new_tab}"$'\n'"${pf_line}"
         else
@@ -5217,19 +5227,52 @@ _warn_if_cache_stale() {
     fi
 }
 
-# 严格校验 IP 名单文件：全量扫描拒绝任何畸形行、小于 /8 的超大网段、私网/保留/回环/CGNAT/文档测试网段及境外公共 DNS 投毒网段，且至少包含 5 条合法公网 IPv4 CIDR
+# 严格校验 IP 名单文件（与 engine.py 完全一致）：限制体积与行数，拒绝前导零、畸形行、< /8 超大网段、全部 12 组私网/保留/CGNAT/文档段跨界覆盖及全部 8 组境外公共 DNS 投毒段
 _is_valid_ip_list_file() {
     local f="${1:-}"
     local check_canary="${2:-1}"
-    [ -s "$f" ] || return 1
-    awk -v bom=$'\xef\xbb\xbf' -v chk_canary="$check_canary" '
-    BEGIN { valid = 0; bad = 0 }
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || return 1
+    local max_bytes="${SETIP_MAX_IPLIST_BYTES:-4194304}"
+    local max_lines="${SETIP_MAX_IPLIST_LINES:-100000}"
+    local fsize=""
+    fsize="$(stat -c '%s' "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null || printf '0')"
+    fsize="${fsize//[[:space:]]/}"
+    if [[ "$fsize" =~ ^[0-9]+$ ]] && [ "$((10#$fsize))" -gt "$((10#$max_bytes))" ]; then
+        return 1
+    fi
+    awk -v bom=$'\xef\xbb\xbf' -v chk_canary="$check_canary" -v max_ln="$max_lines" '
+    BEGIN {
+        valid = 0; bad = 0
+        # 12 组私网/回环/CGNAT/链路本地/文档测试/基准测试网段闭区间 [start, end]
+        bs[1]  = 167772160;  be[1]  = 184549375   # 10.0.0.0/8
+        bs[2]  = 1681915904; be[2]  = 1686110207  # 100.64.0.0/10
+        bs[3]  = 2130706432; be[3]  = 2147483647  # 127.0.0.0/8
+        bs[4]  = 2851995648; be[4]  = 2852061183  # 169.254.0.0/16
+        bs[5]  = 2886729728; be[5]  = 2887778303  # 172.16.0.0/12
+        bs[6]  = 3221225472; be[6]  = 3221225727  # 192.0.0.0/24
+        bs[7]  = 3221225984; be[7]  = 3221226239  # 192.0.2.0/24
+        bs[8]  = 3227017984; be[8]  = 3227018239  # 192.88.99.0/24
+        bs[9]  = 3232235520; be[9]  = 3232301055  # 192.168.0.0/16
+        bs[10] = 3323068416; be[10] = 3323199487  # 198.18.0.0/15
+        bs[11] = 3325256704; be[11] = 3325256959  # 198.51.100.0/24
+        bs[12] = 3405803776; be[12] = 3405804031  # 203.0.113.0/24
+        # 8 组境外公共 DNS 金丝雀 /24 根段
+        cs[1] = 16777216;   # 1.0.0.0/24
+        cs[2] = 16843008;   # 1.1.1.0/24
+        cs[3] = 134743040;  # 8.8.4.0/24
+        cs[4] = 134744064;  # 8.8.8.0/24
+        cs[5] = 151587072;  # 9.9.9.0/24
+        cs[6] = 2507173888; # 149.112.112.0/24
+        cs[7] = 3494108160; # 208.67.220.0/24
+        cs[8] = 3494108672; # 208.67.222.0/24
+    }
     NR == 1 {
         if (index($0, bom) == 1) {
             $0 = substr($0, length(bom) + 1)
         }
     }
     {
+        if (NR > max_ln) { bad = 1; exit 1 }
         line = $0
         sub(/\r$/, "", line)
         sub(/^[ \t]+/, "", line)
@@ -5244,44 +5287,36 @@ _is_valid_ip_list_file() {
         ip = slash_parts[1]
         pfx = 32
         if (n == 2) {
-            if (slash_parts[2] !~ /^[0-9]+$/) { bad = 1; exit 1 }
+            if (slash_parts[2] !~ /^(0|[1-9][0-9]*)$/) { bad = 1; exit 1 }
             pfx = slash_parts[2] + 0
             if (pfx < 8 || pfx > 32) { bad = 1; exit 1 }
         }
         if (split(ip, octs, ".") != 4) { bad = 1; exit 1 }
         for (i = 1; i <= 4; i++) {
-            if (octs[i] !~ /^[0-9]+$/ || octs[i] + 0 < 0 || octs[i] + 0 > 255) {
+            if (octs[i] !~ /^(0|[1-9][0-9]*)$/ || octs[i] + 0 < 0 || octs[i] + 0 > 255) {
                 bad = 1
                 exit 1
             }
         }
         o1 = octs[1] + 0; o2 = octs[2] + 0; o3 = octs[3] + 0; o4 = octs[4] + 0
-        # 拒绝未指定、回环、私网、CGNAT、链路本地、IETF/TEST-NET/基准测试、多播及保留段
-        if (o1 < 1 || o1 >= 224 || o1 == 10 || o1 == 127) { bad = 1; exit 1 }
-        if (o1 == 100 && o2 >= 64 && o2 <= 127) { bad = 1; exit 1 }
-        if (o1 == 169 && o2 == 254) { bad = 1; exit 1 }
-        if (o1 == 172 && o2 >= 16 && o2 <= 31) { bad = 1; exit 1 }
-        if (o1 == 192 && o2 == 168) { bad = 1; exit 1 }
-        if (o1 == 192 && o2 == 0 && (o3 == 0 || o3 == 2)) { bad = 1; exit 1 }
-        if (o1 == 192 && o2 == 88 && o3 == 99) { bad = 1; exit 1 }
-        if (o1 == 198 && (o2 == 18 || o2 == 19)) { bad = 1; exit 1 }
-        if (o1 == 198 && o2 == 51 && o3 == 100) { bad = 1; exit 1 }
-        if (o1 == 203 && o2 == 0 && o3 == 113) { bad = 1; exit 1 }
-        # 检查网段掩码覆盖是否横跨上述保留段边界（如 9.0.0.0/7 已被 pfx>=8 拦截；再防 /8../15 覆盖 CGNAT/172.16/192.168 等）
         ip_num = ((o1 * 256 + o2) * 256 + o3) * 256 + o4
         span = 2 ^ (32 - pfx)
         net_start = int(ip_num / span) * span
         net_end = net_start + span - 1
-        if (chk_canary == 1) {
-            # 拦截境外公共 DNS 根段投毒 (1.0.0.0/24, 1.1.1.0/24, 8.8.4.0/24, 8.8.8.0/24, 9.9.9.0/24, 149.112.112.0/24, 208.67.220.0/24, 208.67.222.0/24)
-            c1 = 16777216; c2 = 16843008; c3 = 134743040; c4 = 134744064; c5 = 151587072
-            if ((net_start <= c1 + 255 && net_end >= c1) ||
-                (net_start <= c2 + 255 && net_end >= c2) ||
-                (net_start <= c3 + 255 && net_end >= c3) ||
-                (net_start <= c4 + 255 && net_end >= c4) ||
-                (net_start <= c5 + 255 && net_end >= c5)) {
+        # 排除 0.0.0.0/8 (< 1.0.0.0) 与 224.0.0.0/3 多播/保留段 (>= 224.0.0.0)
+        if (net_start < 16777216 || net_end >= 3758096384) { bad = 1; exit 1 }
+        for (bi = 1; bi <= 12; bi++) {
+            if (net_start <= be[bi] && net_end >= bs[bi]) {
                 bad = 1
                 exit 1
+            }
+        }
+        if (chk_canary == 1) {
+            for (ci = 1; ci <= 8; ci++) {
+                if (net_start <= cs[ci] + 255 && net_end >= cs[ci]) {
+                    bad = 1
+                    exit 1
+                }
             }
         }
         valid++
@@ -5290,43 +5325,15 @@ _is_valid_ip_list_file() {
     ' "$f" 2>/dev/null
 }
 
-# 轻量化校验 Cloudflare IPv6 CIDR 文件（至少 3 条合法非 ::/0/多播 IPv6/CIDR）
-_is_valid_cf_v6_file() {
-    local f="${1:-}"
-    [ -s "$f" ] || return 1
-    awk -v bom=$'\xef\xbb\xbf' '
-    BEGIN { valid = 0; found = 0 }
-    NR == 1 {
-        if (index($0, bom) == 1) {
-            $0 = substr($0, length(bom) + 1)
-        }
-    }
-    {
-        line = $0
-        sub(/\r$/, "", line)
-        sub(/#.*/, "", line)
-        sub(/^[ \t]+/, "", line)
-        sub(/[ \t]+$/, "", line)
-        if (line == "") next
-        if (line ~ /<|>/) { found = 0; exit 1 }
-        n = split(line, sp, "/")
-        if (n > 2) next
-        ip = tolower(sp[1])
-        if (n == 2) {
-            pfx = sp[2]
-            if (pfx !~ /^[0-9]+$/) next
-            if (pfx + 0 < 1 || pfx + 0 > 128) next
-        }
-        if (ip !~ /^[0-9a-f:]+$/ || index(ip, ":") == 0) next
-        if (ip == "::" || ip ~ /^::$/ || ip ~ /^ff/) next
-        valid++
-        if (valid >= 3) {
-            found = 1
-            exit 0
-        }
-    }
-    END { exit(found ? 0 : 1) }
-    ' "$f" 2>/dev/null
+_validate_ip_dataset_dir() {
+    local d="${1:-}"
+    shift || true
+    [ -n "$d" ] && [ -d "$d" ] || return 1
+    SRC_DIR="$d" \
+    REQ_FILES="$*" \
+    SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-4194304}" \
+    SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-100000}" \
+    run_engine_mode "validate_dataset" >/dev/null 2>&1
 }
 
 _probe_base_url_mirror() {
@@ -5344,8 +5351,10 @@ _probe_base_url_mirror() {
     if [ -n "${SETIP_GH_MIRROR:-}" ] && [ "$eff_base_url" = "${DEFAULT_IP_BASE_URL%/}" ]; then
         local gh_m="${SETIP_GH_MIRROR%/}"
         local gh_cand="${gh_m}/${DEFAULT_IP_BASE_URL%/}"
-        candidates+=("$gh_cand")
-        seen_urls[$gh_cand]=1
+        if validate_https_url "$gh_cand"; then
+            candidates+=("$gh_cand")
+            seen_urls[$gh_cand]=1
+        fi
     fi
     if [ -z "${seen_urls[$eff_base_url]:-}" ]; then
         candidates+=("$eff_base_url")
@@ -5388,99 +5397,34 @@ _probe_base_url_mirror() {
         printf '%s' "$eff_base_url"
         return 0
     }
-    local probe_file="${probe_dir}/china.txt"
-    local probe_url=""
+    local max_b="${SETIP_MAX_IPLIST_BYTES:-4194304}"
+    local pf="" probe_url="" probe_ok=0
     for cand in "${candidates[@]}"; do
-        rm -f -- "$probe_file" 2>/dev/null || true
-        probe_url="$(_ip_list_url_for_file "$cand" "china.txt")"
-        local -a p_args=(-fsSL --retry 1 --connect-timeout 5 --max-time 15)
-        if [[ "$probe_url" == https://* ]]; then
-            p_args+=(--proto '=https' --tlsv1.2)
-        fi
-        if _run_curl_no_lock "${p_args[@]}" "$probe_url" -o "$probe_file" 2>/dev/null && _is_valid_ip_list_file "$probe_file"; then
-            rm -f -- "$probe_file" 2>/dev/null || true
+        rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" 2>/dev/null || true
+        probe_ok=1
+        for pf in "china.txt" "cn.txt" "450000.txt"; do
+            probe_url="$(_ip_list_url_for_file "$cand" "$pf")"
+            local -a p_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize "$max_b" --retry 1 --connect-timeout 5 --max-time 15)
+            if ! _run_curl_no_lock "${p_args[@]}" "$probe_url" -o "${probe_dir}/${pf}" 2>/dev/null || ! _is_valid_ip_list_file "${probe_dir}/${pf}"; then
+                probe_ok=0
+                break
+            fi
+        done
+        if [ "$probe_ok" -eq 1 ] && _validate_ip_dataset_dir "$probe_dir" "china.txt" "cn.txt" "450000.txt"; then
+            rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
-                log_info "主数据源不可用，已切换镜像源: ${cand}" >&2
+                if [[ "$cand" == *metowolf* ]]; then
+                    log_warn "自托管融合数据源不可用，本次临时降级使用单上游镜像: ${cand}" >&2
+                else
+                    log_info "主数据源不可用，已切换镜像源: ${cand}" >&2
+                fi
             fi
             printf '%s' "$cand"
             return 0
         fi
     done
-    rm -f -- "$probe_file" 2>/dev/null || true
+    rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" 2>/dev/null || true
     printf '%s' "$eff_base_url"
-    return 0
-}
-
-_sync_cf_ip_lists() {
-    local src_dir="$1"
-    local mode="${2:-prefer_cache}"
-    local v4_url="${SETIP_CF_V4_URL:-https://www.cloudflare.com/ips-v4}"
-    local v6_url="${SETIP_CF_V6_URL:-https://www.cloudflare.com/ips-v6}"
-    if ! validate_https_url "$v4_url" || ! validate_https_url "$v6_url"; then
-        log_err "安全校验失败：Cloudflare IP 数据源必须使用 https:// 地址"
-        return 1
-    fi
-    local v4_cache="${CACHE_DIR}/cf-ips-v4.txt"
-    local v6_cache="${CACHE_DIR}/cf-ips-v6.txt"
-
-    local need_v4=0 need_v6=0
-    if [ "$mode" = "force_refresh" ] || ! _is_valid_ip_list_file "$v4_cache" 0; then
-        need_v4=1
-    fi
-    if [ "$mode" = "force_refresh" ] || ! _is_valid_cf_v6_file "$v6_cache"; then
-        need_v6=1
-    fi
-
-    if [ "$need_v4" -eq 0 ] && [ "$need_v6" -eq 0 ]; then
-        cp -a "$v4_cache" "${src_dir}/cf-ips-v4.txt" && cp -a "$v6_cache" "${src_dir}/cf-ips-v6.txt" || {
-            log_err "复制 Cloudflare IP 缓存失败"
-            return 1
-        }
-        return 0
-    fi
-
-    mkdir -p "$CACHE_DIR" || return 1
-    local dl_ok=1
-    local tmp_v4="" tmp_v6=""
-    if [ "$need_v4" -eq 1 ]; then
-        tmp_v4="$(mktemp "${CACHE_DIR}/cf-ips-v4.txt.tmp.XXXXXX")" || return 1
-        local -a c4_args=(-fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 30)
-        if _run_curl_no_lock "${c4_args[@]}" "$v4_url" -o "$tmp_v4" && _is_valid_ip_list_file "$tmp_v4" 0; then
-            mv -f -- "$tmp_v4" "$v4_cache" || { rm -f -- "$tmp_v4"; dl_ok=0; }
-        else
-            rm -f -- "$tmp_v4" 2>/dev/null || true
-            dl_ok=0
-        fi
-    fi
-
-    if [ "$dl_ok" -eq 1 ] && [ "$need_v6" -eq 1 ]; then
-        tmp_v6="$(mktemp "${CACHE_DIR}/cf-ips-v6.txt.tmp.XXXXXX")" || return 1
-        local -a c6_args=(-fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 30)
-        if _run_curl_no_lock "${c6_args[@]}" "$v6_url" -o "$tmp_v6" && _is_valid_cf_v6_file "$tmp_v6"; then
-            mv -f -- "$tmp_v6" "$v6_cache" || { rm -f -- "$tmp_v6"; dl_ok=0; }
-        else
-            rm -f -- "$tmp_v6" 2>/dev/null || true
-            dl_ok=0
-        fi
-    fi
-
-    if [ "$dl_ok" -eq 0 ]; then
-        if [ "$mode" = "force_refresh" ] && [ "${SETIP_STRICT_REFRESH:-0}" = "1" ]; then
-            log_err "严格刷新模式下 Cloudflare IP 段更新失败，已中止"
-            return 1
-        fi
-        if _is_valid_ip_list_file "$v4_cache" 0 && _is_valid_cf_v6_file "$v6_cache"; then
-            log_warn "Cloudflare IP 段更新失败，已回退复用本地缓存"
-        else
-            log_err "下载 Cloudflare IP 段失败且本地缓存不可用"
-            return 1
-        fi
-    fi
-
-    cp -a "$v4_cache" "${src_dir}/cf-ips-v4.txt" && cp -a "$v6_cache" "${src_dir}/cf-ips-v6.txt" || {
-        log_err "复制 Cloudflare IP 缓存失败"
-        return 1
-    }
     return 0
 }
 
@@ -5554,20 +5498,23 @@ sync_ip_lists() {
         fi
     done
 
-    # 缓存优先模式：全部所需文件均合法命中本地缓存时，零网络等待直接复用
+    # 缓存优先模式：全部所需文件均合法命中本地缓存且通过引擎跨文件一致性校验时，零网络等待直接复用
     if [ "$mode" != "force_refresh" ] && [ "${#missing_in_cache[@]}" -eq 0 ]; then
+        local cache_cp_ok=1
         for rf in "${req_files[@]}"; do
-            cp -a "${CACHE_DIR}/${rf}" "${src_dir}/${rf}" || {
-                log_err "从本地缓存复制 IP 名单失败: ${rf}"
-                return 1
-            }
+            if ! cp -a "${CACHE_DIR}/${rf}" "${src_dir}/${rf}"; then
+                cache_cp_ok=0
+                break
+            fi
         done
-        _warn_if_cache_stale "${req_files[@]}"
-        log_info "已复用本地 IP 缓存（${#req_files[@]} 个名单文件，零网络等待）"
-        if [ "${ENABLE_NPM:-no}" = "yes" ] && [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-            _sync_cf_ip_lists "$src_dir" "$mode" || return 1
+        if [ "$cache_cp_ok" -eq 1 ] && _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+            _warn_if_cache_stale "${req_files[@]}"
+            log_info "已复用本地 IP 缓存（${#req_files[@]} 个名单文件，零网络等待）"
+            return 0
         fi
-        return 0
+        rm -f -- "${src_dir}"/*.txt 2>/dev/null || true
+        log_warn "本地 IP 缓存未通过跨文件一致性校验，正在全量重新下载..."
+        missing_in_cache=("${req_files[@]}")
     fi
 
     local -a download_files=()
@@ -5585,114 +5532,152 @@ sync_ip_lists() {
         eff_base_url="$(_probe_base_url_mirror "$eff_base_url" "${dl_dir}/.probe")"
     fi
 
-    if [ "$mode" != "force_refresh" ] && [ "${#missing_in_cache[@]}" -gt 0 ]; then
+    if [ "$mode" != "force_refresh" ] && [ "${#download_files[@]}" -lt "${#req_files[@]}" ]; then
         log_info "本地缓存缺少 ${#download_files[@]} 个必需 IP 名单，正在按需补拉（数据源: ${eff_base_url}）..."
     else
         log_info "正在联网下载 IP 名单（共 ${#download_files[@]} 个，数据源: ${eff_base_url}）..."
     fi
 
-    local dl_ok=1 url=""
+    local dl_ok=1
+    local max_dl_bytes="${SETIP_MAX_IPLIST_BYTES:-4194304}"
     # shellcheck disable=SC2034
     SETIP_USED_STALE_CACHE_FALLBACK=0
-    local -a seq_curl_args=(-fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60)
+    local -a seq_curl_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize "$max_dl_bytes" --retry 2 --connect-timeout 10 --max-time 60)
 
-    if [ "${#download_files[@]}" -gt 1 ] && _curl_supports_parallel; then
-        local -a par_curl_args=(-fsSL -Z --parallel-max 8 --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 180)
-        local -a dl_args=()
-        for rf in "${download_files[@]}"; do
-            url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
-            dl_args+=("$url" -o "${dl_dir}/${rf}")
-        done
-        local par_rc=0
-        _run_curl_no_lock "${par_curl_args[@]}" "${dl_args[@]}" || par_rc=$?
-
-        local -a retry_files=()
-        if [ "$par_rc" -ne 0 ]; then
-            retry_files=("${download_files[@]}")
+    _download_ip_file_batch() {
+        local _batch_ok=1 _rf="" _u=""
+        if [ "$#" -gt 1 ] && _curl_supports_parallel; then
+            local -a par_curl_args=(-fsSL -Z --parallel-max 8 --proto '=https' --tlsv1.2 --max-filesize "$max_dl_bytes" --retry 2 --connect-timeout 10 --max-time 180)
+            local -a dl_args=()
+            for _rf in "$@"; do
+                _u="$(_ip_list_url_for_file "$eff_base_url" "$_rf")"
+                dl_args+=("$_u" -o "${dl_dir}/${_rf}")
+            done
+            local par_rc=0
+            _run_curl_no_lock "${par_curl_args[@]}" "${dl_args[@]}" || par_rc=$?
+            local -a retry_files=()
+            if [ "$par_rc" -ne 0 ]; then
+                retry_files=("$@")
+            else
+                for _rf in "$@"; do
+                    if ! _is_valid_ip_list_file "${dl_dir}/${_rf}"; then
+                        retry_files+=("$_rf")
+                    fi
+                done
+            fi
+            if [ "${#retry_files[@]}" -gt 0 ]; then
+                for _rf in "${retry_files[@]}"; do
+                    rm -f -- "${dl_dir}/${_rf}" 2>/dev/null || true
+                    _u="$(_ip_list_url_for_file "$eff_base_url" "$_rf")"
+                    if ! _run_curl_no_lock "${seq_curl_args[@]}" "$_u" -o "${dl_dir}/${_rf}" || ! _is_valid_ip_list_file "${dl_dir}/${_rf}"; then
+                        _batch_ok=0
+                        break
+                    fi
+                done
+            fi
         else
-            for rf in "${download_files[@]}"; do
-                if ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
-                    retry_files+=("$rf")
+            for _rf in "$@"; do
+                _u="$(_ip_list_url_for_file "$eff_base_url" "$_rf")"
+                if ! _run_curl_no_lock "${seq_curl_args[@]}" "$_u" -o "${dl_dir}/${_rf}" || ! _is_valid_ip_list_file "${dl_dir}/${_rf}"; then
+                    _batch_ok=0
+                    break
                 fi
             done
         fi
+        [ "$_batch_ok" -eq 1 ]
+    }
 
-        if [ "${#retry_files[@]}" -gt 0 ]; then
-            if [ "$par_rc" -ne 0 ]; then
-                log_warn "并发下载未完全成功（退出码 ${par_rc}），正在降级串行重拉全部 ${#retry_files[@]} 个名单文件..."
-            else
-                log_warn "并发下载存在 ${#retry_files[@]} 个未完成或校验未过的名单文件，正在降级串行补拉重试..."
-            fi
-            for rf in "${retry_files[@]}"; do
-                rm -f -- "${dl_dir}/${rf}" 2>/dev/null || true
-                url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
-                if ! _run_curl_no_lock "${seq_curl_args[@]}" "$url" -o "${dl_dir}/${rf}" || ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
+    if ! _download_ip_file_batch "${download_files[@]}"; then
+        dl_ok=0
+    fi
+
+    # 整集一致性预检：先将完整候选集放入独立验证目录交由 engine.py 做全量不变量与 CIDR 校验，防止单文件或跨版本混合污染缓存
+    local cand_set_dir="${src_dir}/.cand_set"
+    if [ "$dl_ok" -eq 1 ]; then
+        rm -rf -- "$cand_set_dir" 2>/dev/null || true
+        mkdir -p "$cand_set_dir" || dl_ok=0
+        if [ "$dl_ok" -eq 1 ]; then
+            for rf in "${req_files[@]}"; do
+                if [ -f "${dl_dir}/${rf}" ]; then
+                    cp -a "${dl_dir}/${rf}" "${cand_set_dir}/${rf}" || { dl_ok=0; break; }
+                elif [ -f "${CACHE_DIR}/${rf}" ]; then
+                    cp -a "${CACHE_DIR}/${rf}" "${cand_set_dir}/${rf}" || { dl_ok=0; break; }
+                else
                     dl_ok=0
                     break
                 fi
             done
         fi
-    else
-        for rf in "${download_files[@]}"; do
-            url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
-            if ! _run_curl_no_lock "${seq_curl_args[@]}" "$url" -o "${dl_dir}/${rf}" || ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
+        if [ "$dl_ok" -eq 1 ] && ! _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+            if [ "${#download_files[@]}" -lt "${#req_files[@]}" ]; then
+                log_warn "增量补拉名单与旧缓存存在版本跨度，正在全量同步整套名单..."
+                rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
+                mkdir -p "$dl_dir" "$cand_set_dir" || dl_ok=0
+                download_files=("${req_files[@]}")
+                if [ "$dl_ok" -eq 1 ] && _download_ip_file_batch "${download_files[@]}"; then
+                    for rf in "${req_files[@]}"; do
+                        cp -a "${dl_dir}/${rf}" "${cand_set_dir}/${rf}" || { dl_ok=0; break; }
+                    done
+                    if [ "$dl_ok" -eq 1 ] && ! _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+                        dl_ok=0
+                    fi
+                else
+                    dl_ok=0
+                fi
+            else
                 dl_ok=0
-                break
             fi
-        done
-    fi
-
-    if [ "$dl_ok" -eq 1 ]; then
-        for rf in "${download_files[@]}"; do
-            if ! _is_valid_ip_list_file "${dl_dir}/${rf}"; then
-                log_warn "下载的 IP 名单文件为空、损坏或有效网段不足 5 条: ${rf}"
-                dl_ok=0
-                break
-            fi
-        done
+        fi
     fi
 
     if [ "$dl_ok" -eq 1 ]; then
         mkdir -p "$CACHE_DIR" || {
-            rm -rf -- "$dl_dir"
+            rm -rf -- "$dl_dir" "$cand_set_dir"
             return 1
         }
-        local tmp_cache=""
+        # 先把所有新文件全部暂存到同一文件系统临时文件，全部就绪后再集中原子替换
+        local -a staged_tmps=() staged_dsts=()
+        local tmp_cache="" stage_ok=1
         for rf in "${download_files[@]}"; do
-            tmp_cache="$(mktemp "${CACHE_DIR}/.${rf}.tmp.XXXXXX")" || {
-                rm -rf -- "$dl_dir"
-                return 1
-            }
-            if ! cp -a "${dl_dir}/${rf}" "$tmp_cache" || ! mv -f -- "$tmp_cache" "${CACHE_DIR}/${rf}"; then
-                rm -f -- "$tmp_cache"
-                rm -rf -- "$dl_dir"
-                log_err "原子更新 IP 缓存文件失败: ${rf}"
-                return 1
+            tmp_cache="$(mktemp "${CACHE_DIR}/.${rf}.tmp.XXXXXX")" || { stage_ok=0; break; }
+            staged_tmps+=("$tmp_cache")
+            staged_dsts+=("${CACHE_DIR}/${rf}")
+            if ! cp -a "${cand_set_dir}/${rf}" "$tmp_cache"; then
+                stage_ok=0
+                break
             fi
         done
-        rm -rf -- "$dl_dir"
-
+        if [ "$stage_ok" -eq 1 ]; then
+            local s_idx
+            for ((s_idx = 0; s_idx < ${#staged_tmps[@]}; s_idx++)); do
+                if ! mv -f -- "${staged_tmps[$s_idx]}" "${staged_dsts[$s_idx]}"; then
+                    stage_ok=0
+                    break
+                fi
+            done
+        fi
+        if [ "$stage_ok" -ne 1 ]; then
+            rm -f -- "${staged_tmps[@]}" 2>/dev/null || true
+            rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
+            log_err "原子更新 IP 缓存文件失败"
+            return 1
+        fi
         for rf in "${req_files[@]}"; do
-            if ! _is_valid_ip_list_file "${CACHE_DIR}/${rf}"; then
-                log_err "本地缓存缺少合法名单文件: ${rf}"
-                return 1
-            fi
-            cp -a "${CACHE_DIR}/${rf}" "${src_dir}/${rf}" || {
-                log_err "从本地缓存复制 IP 名单失败: ${rf}"
+            cp -a "${cand_set_dir}/${rf}" "${src_dir}/${rf}" || {
+                rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
+                log_err "复制 IP 名单失败: ${rf}"
                 return 1
             }
         done
+        rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
         if [ "$mode" != "force_refresh" ]; then
             _warn_if_cache_stale "${req_files[@]}"
         fi
         log_ok "IP 名单下载成功并已原子更新缓存"
-        if [ "${ENABLE_NPM:-no}" = "yes" ] && [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-            _sync_cf_ip_lists "$src_dir" "$mode" || return 1
-        fi
         return 0
     fi
 
-    rm -rf -- "$dl_dir"
+    rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
     rm -f -- "${src_dir}"/*.txt
     log_warn "IP 名单下载不完整或校验未过，已保护现有缓存并尝试回退复用本地缓存: ${CACHE_DIR}"
 
@@ -5716,13 +5701,15 @@ sync_ip_lists() {
             return 1
         }
     done
+    if ! _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+        rm -f -- "${src_dir}"/*.txt 2>/dev/null || true
+        log_err "本地缓存未通过跨文件一致性校验，无法降级回退"
+        return 1
+    fi
     # shellcheck disable=SC2034
     SETIP_USED_STALE_CACHE_FALLBACK=1
     _warn_if_cache_stale "${req_files[@]}"
     log_warn "已降级回退使用本地缓存中的 ${#req_files[@]} 个 IP 名单文件（本次未成功拉取最新远端数据）"
-    if [ "${ENABLE_NPM:-no}" = "yes" ] && [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-        _sync_cf_ip_lists "$src_dir" "$mode" || return 1
-    fi
     return 0
 }
 
@@ -5886,6 +5873,9 @@ META_TSV_FIELDS = (
     "pf_dns_diff",
     "pf_stale_udp",
 )
+
+MAX_IPLIST_FILE_BYTES = 4 * 1024 * 1024
+MAX_IPLIST_LINES = 100_000
 
 _FILE_NETS_CACHE = {}
 _FILE_INTERVALS_CACHE = {}
@@ -6157,7 +6147,19 @@ def _validate_src_geoip_invariants(src: Path) -> None:
 
 def _load_file_cached(p: Path, warn_invalid: bool = True):
     stat_res = p.stat()
-    cache_key = (str(p.resolve()), stat_res.st_mtime_ns, stat_res.st_size)
+    max_bytes = MAX_IPLIST_FILE_BYTES
+    env_mb = os.environ.get("SETIP_MAX_IPLIST_BYTES", "").strip()
+    if env_mb.isdigit() and int(env_mb) > 0:
+        max_bytes = int(env_mb)
+    max_lines = MAX_IPLIST_LINES
+    env_ml = os.environ.get("SETIP_MAX_IPLIST_LINES", "").strip()
+    if env_ml.isdigit() and int(env_ml) > 0:
+        max_lines = int(env_ml)
+    if stat_res.st_size > max_bytes:
+        raise SystemExit(
+            f"名单文件 {p.name} 体积超出安全上限 ({stat_res.st_size} > {max_bytes} bytes)"
+        )
+    cache_key = (str(p.resolve()), stat_res.st_mtime_ns, stat_res.st_size, max_lines)
     cached = _FILE_NETS_CACHE.get(cache_key)
     if cached is not None:
         nets, warnings = cached
@@ -6175,6 +6177,10 @@ def _load_file_cached(p: Path, warn_invalid: bool = True):
     )
     with open(p, encoding="utf-8-sig", errors="replace") as f:
         for lineno, line in enumerate(f, start=1):
+            if lineno > max_lines:
+                raise SystemExit(
+                    f"名单文件 {p.name} 行数超出安全上限 (>{max_lines} 行)"
+                )
             cleaned_line = line.lstrip("\ufffd").strip()
             if not cleaned_line or cleaned_line.startswith("#"):
                 continue
@@ -6261,61 +6267,6 @@ def load_and_collapse(src: Path, shorts):
     return collapsed
 
 
-def _load_cf_ip_file(p: Path, version: int, min_count: int):
-    if not p.exists():
-        raise SystemExit(f"缺少 Cloudflare IP 名单文件：{p}")
-    nets = []
-    local_nets = LOCAL_V4_NETS if version == 4 else LOCAL_V6_NETS
-    with open(p, encoding="utf-8-sig", errors="replace") as f:
-        for lineno, line in enumerate(f, start=1):
-            v = line.split("#", 1)[0].strip()
-            if not v:
-                continue
-            try:
-                net = ipaddress.ip_network(v, strict=False)
-            except ValueError:
-                raise SystemExit(
-                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行存在无效 CIDR: {v}"
-                )
-            if net.version != version:
-                raise SystemExit(
-                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行 IP 版本不匹配: {v}"
-                )
-            bad_reason = (
-                _is_prohibited_acl_v4_net(net)
-                if version == 4
-                else _is_prohibited_acl_v6_net(net)
-            )
-            if bad_reason:
-                raise SystemExit(
-                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行包含非法网段（{bad_reason}）: {v}"
-                )
-            if (
-                net.is_loopback
-                or net.is_link_local
-                or net.is_multicast
-                or net.is_unspecified
-                or net.is_reserved
-                or any(net.overlaps(ln) for ln in local_nets)
-            ):
-                raise SystemExit(
-                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行包含非公网保留网段: {v}"
-                )
-            nets.append(net)
-    collapsed = list(ipaddress.collapse_addresses(nets))
-    if len(collapsed) < min_count:
-        raise SystemExit(
-            f"Cloudflare 名单文件 {p.name} 有效 IPv{version} 网段数异常（仅 {len(collapsed)} 条，小于安全阈值 {min_count}），中止更新"
-        )
-    return collapsed
-
-
-def load_and_collapse_cf_ips(src: Path):
-    cf_v4 = _load_cf_ip_file(src / "cf-ips-v4.txt", 4, 5)
-    cf_v6 = _load_cf_ip_file(src / "cf-ips-v6.txt", 6, 3)
-    return cf_v4 + cf_v6
-
-
 def _atomic_write_text(path: Path, text: str) -> None:
     """Atomically write UTF-8 LF text to path using a temp file in the target directory."""
     target = Path(path)
@@ -6348,15 +6299,6 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-
-
-def write_cloudflare_realip_conf(gen_npm: Path, all_cf_nets):
-    lines = [
-        f"# GeoIP: cloudflare-realip [Cloudflare Real-IP] (collapsed: {len(all_cf_nets)} CIDRs)"
-    ]
-    lines.extend(f"set_real_ip_from {n};" for n in all_cf_nets)
-    lines.append("real_ip_header CF-Connecting-IP;")
-    _atomic_write_text(gen_npm / "cloudflare-realip.conf", "\n".join(lines) + "\n")
 
 
 def parse_extra_allow_v4_v6(extra_str: str):
@@ -7905,7 +7847,6 @@ def run_generate_mode():
     fw_enabled = parse_yes_no_env("ENABLE_FW", "yes")
     npm_enabled = parse_yes_no_env("ENABLE_NPM", "no")
     npm_all_provinces = parse_yes_no_env("NPM_ALL_PROVINCES", "yes")
-    npm_cf_realip = parse_yes_no_env("NPM_CF_REALIP", "no")
     pf_enabled = parse_yes_no_env("ENABLE_PF", "yes")
     local_allow = parse_yes_no_env("LOCAL_ALLOW", "yes")
     ipv6_drop = parse_ipv6_mode_env("drop")
@@ -7998,8 +7939,6 @@ def run_generate_mode():
                 label = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
                 npm_tasks.append((conf_name, nets, f"[组合: {label}]"))
 
-            all_cf_nets = load_and_collapse_cf_ips(src) if npm_cf_realip else None
-
             gen_npm.mkdir(parents=True, exist_ok=True)
             generated_set = set()
             for conf_name, nets, desc in npm_tasks:
@@ -8010,11 +7949,6 @@ def run_generate_mode():
                 if fname not in generated_set:
                     generated_set.add(fname)
                     npm_generated.append(fname)
-            if all_cf_nets is not None:
-                write_cloudflare_realip_conf(gen_npm, all_cf_nets)
-                if "cloudflare-realip.conf" not in generated_set:
-                    generated_set.add("cloudflare-realip.conf")
-                    npm_generated.append("cloudflare-realip.conf")
 
         # Generate GeoIP nftables table body
         all_fw_ports = [p for _, _, ps, _ in fw_rules for p in ps]
@@ -8155,6 +8089,27 @@ def run_generate_mode():
         )
 
 
+def run_validate_dataset_mode():
+    src = Path(os.environ.get("SRC_DIR", "").strip())
+    if not src.is_dir():
+        raise SystemExit(f"名单目录不存在: {src}")
+    req_raw = os.environ.get("REQ_FILES", "").strip()
+    req_files = [x for x in LIST_SPLIT_RE.split(req_raw) if x] if req_raw else []
+    for rf in req_files:
+        p = src / rf
+        if not p.is_file():
+            raise SystemExit(f"缺少必需名单文件: {rf}")
+        _load_file_cached(p, warn_invalid=False)
+    for p in sorted(src.glob("*.txt")):
+        if not p.is_file():
+            continue
+        if p.name in ("china.txt", "cn.txt", "CN.txt") or (
+            len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt")
+        ):
+            _load_file_cached(p, warn_invalid=False)
+    _validate_src_geoip_invariants(src)
+
+
 def main():
     mode = (
         os.environ.get("SETIP_ENGINE_MODE", "generate").strip().lower()
@@ -8162,6 +8117,8 @@ def main():
     )
     if mode == "generate":
         run_generate_mode()
+    elif mode == "validate_dataset":
+        run_validate_dataset_mode()
     elif mode == "test_ip":
         run_test_ip_mode()
     elif mode == "lookup_ip_province":
@@ -8273,7 +8230,6 @@ run_python_generator() {
     IPV6_MODE="$IPV6_MODE" \
     ENABLE_NPM="$ENABLE_NPM" \
     NPM_ALL_PROVINCES="$NPM_ALL_PROVINCES" \
-    NPM_CF_REALIP="${NPM_CF_REALIP:-no}" \
     ENABLE_FW="$ENABLE_FW" \
     ENABLE_PF="$ENABLE_PF" \
     NFT_TABLE="$NFT_TABLE" \
@@ -9219,18 +9175,26 @@ _handle_ssh_lockout_preflight() {
 
 # ==================== 三大解耦局部应用函数 + 全量应用 + 域名 DNS 刷新 ====================
 
+FW_LAST_APPLY_SKIPPED_REASON=""
+PF_LAST_APPLY_SKIPPED_REASON=""
+
 _apply_fw_only_locked() {
     local cache_mode="${1:-prefer_cache}"
+    FW_LAST_APPLY_SKIPPED_REASON=""
     load_config || return 1
 
     if [ "${_SETIP_RESUMING_PAUSE:-0}" != "1" ] && [ ! -t 0 ] && [ "${SETIP_FORCE:-0}" != "1" ] && _is_module_paused fw; then
-        log_info "防火墙当前处于暂停状态，非交互模式下已跳过重载防火墙表（可用 setip resume fw 恢复）"
-        return 0
+        # shellcheck disable=SC2034
+        FW_LAST_APPLY_SKIPPED_REASON="paused"
+        log_err "防火墙当前处于暂停状态，未重载防火墙表（请先执行 setip resume fw 或加 --force）"
+        return 1
     fi
 
     if _is_fw_blocked_by_unconfirmed; then
-        log_warn "检测到当前防火墙配置上次未确认已回滚（${FW_UNCONFIRMED_FILE}），非交互模式下已跳过重载防火墙表（如需强制应用请加 --force，或交互运行 setip 还原/重新确认）"
-        return 0
+        # shellcheck disable=SC2034
+        FW_LAST_APPLY_SKIPPED_REASON="unconfirmed"
+        log_err "检测到当前防火墙配置上次未确认已回滚（${FW_UNCONFIRMED_FILE}），非交互模式下未重载防火墙表（请加 --force 或交互确认）"
+        return 1
     fi
 
     local applied_ssh_hash=""
@@ -9299,11 +9263,14 @@ apply_fw_only() {
 }
 
 _apply_pf_only_locked() {
+    PF_LAST_APPLY_SKIPPED_REASON=""
     load_config || return 1
 
     if [ "${_SETIP_RESUMING_PAUSE:-0}" != "1" ] && [ ! -t 0 ] && [ "${SETIP_FORCE:-0}" != "1" ] && _is_module_paused pf; then
-        log_info "端口转发当前处于暂停状态，非交互模式下已跳过重载转发表（可用 setip resume pf 恢复）"
-        return 0
+        # shellcheck disable=SC2034
+        PF_LAST_APPLY_SKIPPED_REASON="paused"
+        log_err "端口转发当前处于暂停状态，未重载转发表（请先执行 setip resume pf 或加 --force）"
+        return 1
     fi
 
     if [ "$ENABLE_PF" != "yes" ] || [ "${#PF_RULES[@]}" -eq 0 ]; then
@@ -10318,10 +10285,46 @@ _find_native_nginx_bin() {
     return 1
 }
 
-_has_live_npm_or_nginx_runtime() {
-    _resolve_npm_effective_vars
-    local rt="$_EFF_NPM_RUNTIME"
-    local ct="$_EFF_NPM_CONTAINER"
+_is_native_nginx_process_running() {
+    if [ -n "${SETIP_MOCK_NATIVE_NGINX_RUNNING:-}" ]; then
+        [ "$SETIP_MOCK_NATIVE_NGINX_RUNNING" = "1" ]
+        return $?
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        if pgrep -x 'nginx|openresty' >/dev/null 2>&1 || pgrep -x nginx >/dev/null 2>&1 || pgrep -x openresty >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    local pf="" pid="" comm_f="" comm_v=""
+    for pf in /run/nginx.pid /var/run/nginx.pid /www/server/nginx/logs/nginx.pid /usr/local/openresty/nginx/logs/nginx.pid /opt/1panel/apps/openresty/openresty/logs/nginx.pid; do
+        if [ -r "$pf" ] && [ ! -L "$pf" ]; then
+            IFS= read -r pid < "$pf" 2>/dev/null || true
+            pid="${pid//[[:space:]]/}"
+            if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+                return 0
+            fi
+        fi
+    done
+    local ng_was=0
+    shopt -q nullglob && ng_was=1
+    shopt -s nullglob
+    for comm_f in /proc/[0-9]*/comm; do
+        if [ -r "$comm_f" ]; then
+            IFS= read -r comm_v < "$comm_f" 2>/dev/null || true
+            comm_v="${comm_v%$'\r'}"
+            if [ "$comm_v" = "nginx" ] || [ "$comm_v" = "openresty" ]; then
+                [ "$ng_was" -eq 0 ] && shopt -u nullglob
+                return 0
+            fi
+        fi
+    done
+    [ "$ng_was" -eq 0 ] && shopt -u nullglob
+    return 1
+}
+
+_has_live_npm_or_nginx_runtime_for() {
+    local rt="${1:-}"
+    local ct="${2:-}"
     if [ "$rt" = "docker" ] || [ "$rt" = "podman" ]; then
         [ -n "$ct" ] \
             && validate_npm_container "$ct" "$rt" \
@@ -10329,10 +10332,15 @@ _has_live_npm_or_nginx_runtime() {
             && _run_no_lock_fd "$rt" inspect -f '{{.State.Running}}' "$ct" 2>/dev/null | grep -qx true
         return $?
     elif [ "$rt" = "native" ]; then
-        _find_native_nginx_bin >/dev/null 2>&1
+        _find_native_nginx_bin >/dev/null 2>&1 && _is_native_nginx_process_running
         return $?
     fi
     return 1
+}
+
+_has_live_npm_or_nginx_runtime() {
+    _resolve_npm_effective_vars
+    _has_live_npm_or_nginx_runtime_for "$_EFF_NPM_RUNTIME" "$_EFF_NPM_CONTAINER"
 }
 
 _reload_effective_npm_nginx() {
@@ -10364,18 +10372,22 @@ _reload_effective_npm_nginx() {
         return 4
     elif [ "$rt" = "native" ]; then
         local nginx_bin=""
-        if nginx_bin="$(_find_native_nginx_bin)"; then
-            if ! _run_no_lock_fd "$nginx_bin" -t; then
-                return 2
-            fi
-            if ! _run_no_lock_fd "$nginx_bin" -s reload 2>/dev/null; then
-                return 3
-            fi
-            log_ok "原生 Nginx 配置校验通过并已重载"
-            return 0
+        if ! nginx_bin="$(_find_native_nginx_bin)"; then
+            log_err "未检测到本机 nginx 可执行程序，NPM 规则无法生效"
+            return 4
         fi
-        log_err "未检测到本机 nginx 可执行程序，NPM 规则无法生效"
-        return 4
+        if ! _is_native_nginx_process_running; then
+            log_err "未检测到运行中的本机 Nginx 进程，NPM 规则尚未重载生效"
+            return 4
+        fi
+        if ! _run_no_lock_fd "$nginx_bin" -t; then
+            return 2
+        fi
+        if ! _run_no_lock_fd "$nginx_bin" -s reload 2>/dev/null; then
+            return 3
+        fi
+        log_ok "原生 Nginx 配置校验通过并已重载"
+        return 0
     fi
     log_err "未检测到运行中的 NPM 容器或本机 Nginx 环境，NPM 规则无法生效"
     return 4
@@ -10403,6 +10415,23 @@ deploy_npm_confs() {
         return 1
     fi
 
+    # shellcheck disable=SC2034
+    NPM_LAST_DEPLOY_RELOADED=0
+    NPM_LAST_REMOVED_CONFS=()
+    NPM_LAST_RETAINED_CONFS=()
+
+    # 改盘前先确认存在运行中的 NPM 容器或本机 Nginx 进程，防止无运行时先改写磁盘却报告失败
+    if ! _has_live_npm_or_nginx_runtime_for "$runtime" "$container"; then
+        if [ "$runtime" = "docker" ] || [ "$runtime" = "podman" ]; then
+            log_err "未检测到运行中的 ${runtime} 容器 '${container}'，已中止部署以保持磁盘状态一致"
+        elif [ "$runtime" = "native" ]; then
+            log_err "未检测到运行中的本机 Nginx 进程或可执行文件，已中止部署以保持磁盘状态一致"
+        else
+            log_err "未检测到运行中的 NPM 容器或本机 Nginx 环境，已中止部署"
+        fi
+        return 1
+    fi
+
     local target_dir_created=0
     if [ ! -d "$target_out_dir" ]; then
         target_dir_created=1
@@ -10411,10 +10440,6 @@ deploy_npm_confs() {
     if [ "$target_dir_created" -eq 1 ]; then
         chmod 0755 "$target_out_dir" 2>/dev/null || true
     fi
-    # shellcheck disable=SC2034
-    NPM_LAST_DEPLOY_RELOADED=0
-    NPM_LAST_REMOVED_CONFS=()
-    NPM_LAST_RETAINED_CONFS=()
 
     # 收集当前已有文件与待部署文件（调用其他函数前先恢复 nullglob 状态）
     local ng_was_set=0
@@ -10465,13 +10490,14 @@ deploy_npm_confs() {
         done
         if [ "$all_unchanged" -eq 1 ]; then
             if [ "$runtime" = "docker" ] || [ "$runtime" = "podman" ]; then
-                if ! { [ -n "$container" ] && validate_npm_container "$container" "$runtime" && command -v "$runtime" >/dev/null 2>&1 && _run_no_lock_fd "$runtime" inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -qx true; }; then
-                    log_err "未检测到运行中的 ${runtime} 容器 '${container}'，NPM 规则尚未生效"
+                if ! _run_no_lock_fd "$runtime" exec "$container" nginx -t >/dev/null 2>&1; then
+                    log_err "NPM (${runtime}:${container}) 当前 Nginx 配置校验未通过"
                     return 1
                 fi
             elif [ "$runtime" = "native" ]; then
-                if ! _find_native_nginx_bin >/dev/null 2>&1; then
-                    log_err "未检测到本机 nginx 可执行程序，NPM 规则无法生效"
+                local _unchg_ngx=""
+                if ! _unchg_ngx="$(_find_native_nginx_bin)" || ! _is_native_nginx_process_running || ! _run_no_lock_fd "$_unchg_ngx" -t >/dev/null 2>&1; then
+                    log_err "本机 Nginx 未运行或当前配置校验未通过"
                     return 1
                 fi
             else
@@ -10485,7 +10511,6 @@ deploy_npm_confs() {
                 [ -n "$detected_new_include_prefix" ] && NPM_INCLUDE_PREFIX="$detected_new_include_prefix"
                 save_config || true
             fi
-            _cleanup_stale_npm_backups
             log_ok "NPM 规则无变更，跳过重载"
             return 0
         fi
@@ -10600,14 +10625,25 @@ deploy_npm_confs() {
         _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
             "Nginx 配置校验失败，正在自动回滚 ${target_out_dir} ..." \
             "已回滚到之前的 NPM 规则文件，请检查 NPM 配置"
+        [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
+        NPM_LAST_REMOVED_CONFS=()
+        NPM_LAST_RETAINED_CONFS=()
         return 1
     elif [ "$reload_rc" -eq 3 ]; then
         _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
             "Nginx 重载失败，正在自动回滚 ${target_out_dir} ..." \
             "已回滚到之前的 NPM 规则文件，请检查 NPM/Nginx 进程状态"
+        [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
+        NPM_LAST_REMOVED_CONFS=()
+        NPM_LAST_RETAINED_CONFS=()
         return 1
     else
-        # reload_rc == 4: 无运行中的容器或本机未安装 nginx，不标记为已生效并返回非零
+        _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
+            "部署期间 NPM/Nginx 运行时不可用，正在自动回滚 ${target_out_dir} ..." \
+            "已回滚到之前的 NPM 规则文件"
+        [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
+        NPM_LAST_REMOVED_CONFS=()
+        NPM_LAST_RETAINED_CONFS=()
         # shellcheck disable=SC2034
         NPM_LAST_DEPLOY_RELOADED=0
         return 1
@@ -10624,7 +10660,6 @@ deploy_npm_confs() {
         save_config || true
     fi
 
-    _cleanup_stale_npm_backups
     return 0
 }
 
@@ -10660,13 +10695,13 @@ remove_specific_npm_confs() {
         log_err "NPM_OUT_DIR 无效或为受保护目录: '${target_out_dir}'"
         return 1
     fi
-    if [ ! -d "$target_out_dir" ]; then
-        if _has_live_npm_or_nginx_runtime; then
-            NPM_LAST_DEPLOY_RELOADED=1
-            return 0
-        fi
-        log_err "未检测到运行中的 NPM 容器或本机 Nginx 环境"
+    if ! _has_live_npm_or_nginx_runtime_for "$runtime" "$container"; then
+        log_err "未检测到运行中的 NPM 容器或本机 Nginx 进程"
         return 1
+    fi
+    if [ ! -d "$target_out_dir" ]; then
+        NPM_LAST_DEPLOY_RELOADED=1
+        return 0
     fi
 
     local -A ref_map=()
@@ -10744,6 +10779,21 @@ if not mf.is_file():
 entries = json.loads(mf.read_text(encoding="utf-8"))
 errs = []
 
+def _merge_restore_text(cur_val: str, old_val: str, new_val: str, removed_Snippets) -> str:
+    if cur_val == new_val:
+        return old_val
+    # 并发修改保护：绝不覆盖用户并发编辑的内容，仅将缺失的原 include 语句重新补回
+    cur_s = cur_val if isinstance(cur_val, str) else ""
+    missing = []
+    for snip in (removed_Snippets or []):
+        s = snip.strip()
+        if s and s not in cur_s:
+            missing.append(s)
+    if not missing:
+        return cur_s
+    prefix = "\n".join(missing) + "\n"
+    return prefix + cur_s
+
 for item in reversed(entries):
     if isinstance(item, list) and len(item) == 2:
         item = {"kind": "file", "bak": item[0], "dst": item[1]}
@@ -10751,66 +10801,95 @@ for item in reversed(entries):
     src_s = item.get("bak", "")
     dst_s = item.get("dst", "")
     if kind == "sqlite":
-        restored = False
+        # 严格行级增量回滚：绝不整库覆盖，彻底杜绝并发新建/修改的站点数据丢失
         rows = item.get("rows") or []
-        if rows and Path(dst_s).is_file():
-            conn = None
-            try:
-                conn = sqlite3.connect(dst_s, timeout=15.0, isolation_level=None)
-                conn.execute("BEGIN IMMEDIATE")
-                all_matched = True
-                for r in reversed(rows):
-                    tbl = r["table"]
-                    if tbl not in ("proxy_host", "redirection_host", "dead_host", "stream"):
-                        all_matched = False
-                        break
-                    cur = conn.execute(
-                        f"UPDATE {tbl} SET advanced_config = ? WHERE id = ? AND advanced_config = ?",
-                        (r["old"], r["id"], r["new"]),
-                    )
-                    if cur.rowcount != 1:
-                        all_matched = False
-                        break
-                if all_matched:
-                    conn.execute("COMMIT")
-                    restored = True
+        dst_p = Path(dst_s)
+        if not rows or not dst_p.is_file() or dst_p.is_symlink():
+            continue
+        conn = None
+        in_tx = False
+        try:
+            conn = sqlite3.connect(dst_s, timeout=15.0, isolation_level=None)
+            conn.execute("BEGIN IMMEDIATE")
+            in_tx = True
+            for r in reversed(rows):
+                tbl = r.get("table", "")
+                if tbl not in ("proxy_host", "redirection_host", "dead_host", "stream"):
+                    continue
+                row_id = r["id"]
+                has_loc = bool(r.get("loc_changed"))
+                if has_loc:
+                    cur_row = conn.execute(
+                        f"SELECT advanced_config, locations FROM {tbl} WHERE id = ?",
+                        (row_id,),
+                    ).fetchone()
                 else:
+                    cur_row = conn.execute(
+                        f"SELECT advanced_config FROM {tbl} WHERE id = ?",
+                        (row_id,),
+                    ).fetchone()
+                if cur_row is None:
+                    # 该主机已被用户并发删除，尊重删除操作，绝不复活
+                    continue
+                cur_adv = cur_row[0] if isinstance(cur_row[0], str) else ""
+                if r.get("adv_changed", True):
+                    restored_adv = _merge_restore_text(
+                        cur_adv,
+                        r.get("old", ""),
+                        r.get("new", ""),
+                        r.get("removed_snippets", []),
+                    )
+                else:
+                    restored_adv = cur_adv
+
+                if has_loc:
+                    cur_loc_raw = cur_row[1] if len(cur_row) > 1 and isinstance(cur_row[1], str) else ""
+                    if cur_loc_raw == r.get("new_loc", ""):
+                        restored_loc = r.get("old_loc", cur_loc_raw)
+                    else:
+                        restored_loc = cur_loc_raw
+                        try:
+                            loc_arr = json.loads(cur_loc_raw)
+                            loc_map = r.get("loc_removed") or {}
+                            if isinstance(loc_arr, list):
+                                loc_mod = False
+                                for k_idx, snips in loc_map.items():
+                                    ii = int(k_idx)
+                                    if 0 <= ii < len(loc_arr) and isinstance(loc_arr[ii], dict):
+                                        ca = loc_arr[ii].get("advanced_config")
+                                        if isinstance(ca, str):
+                                            na = _merge_restore_text(ca, "", "", snips)
+                                            if na != ca:
+                                                loc_arr[ii]["advanced_config"] = na
+                                                loc_mod = True
+                                if loc_mod:
+                                    restored_loc = json.dumps(loc_arr, ensure_ascii=False)
+                        except Exception:
+                            pass
+                    conn.execute(
+                        f"UPDATE {tbl} SET advanced_config = ?, locations = ? WHERE id = ?",
+                        (restored_adv, restored_loc, row_id),
+                    )
+                else:
+                    conn.execute(
+                        f"UPDATE {tbl} SET advanced_config = ? WHERE id = ?",
+                        (restored_adv, row_id),
+                    )
+            conn.execute("COMMIT")
+            in_tx = False
+        except Exception as exc:
+            if in_tx and conn is not None:
+                try:
                     conn.execute("ROLLBACK")
-            except Exception:
-                if conn is not None:
-                    try:
-                        conn.execute("ROLLBACK")
-                    except Exception:
-                        pass
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-        if not restored:
-            if not Path(src_s).is_file():
-                errs.append(f"missing sqlite backup: {src_s}")
-                continue
-            src_conn = None
-            dst_conn = None
-            try:
-                src_conn = sqlite3.connect(src_s, timeout=15.0)
-                dst_conn = sqlite3.connect(dst_s, timeout=15.0)
-                src_conn.backup(dst_conn)
-            except Exception as exc:
-                errs.append(f"sqlite restore {dst_s}: {exc}")
-            finally:
-                if dst_conn is not None:
-                    try:
-                        dst_conn.close()
-                    except Exception:
-                        pass
-                if src_conn is not None:
-                    try:
-                        src_conn.close()
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
+            errs.append(f"sqlite row rollback {dst_s}: {exc}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
     else:
         src_p = Path(src_s)
         dst_p = Path(dst_s)
@@ -10920,38 +10999,47 @@ clean_npm_geoip_includes() {
         fi
     else
         data_dir="$(dirname "$out_dir")"
+        local has_npm_layout=0
         for d in proxy_host redirection_host dead_host stream custom; do
             if [ -d "${data_dir}/nginx/${d}" ]; then
+                has_npm_layout=1
                 for f in "${data_dir}/nginx/${d}"/*.conf; do
                     [ -f "$f" ] && ph_files+=("$f")
                 done
             fi
         done
         if [ -d "${data_dir}/custom_nginx" ]; then
+            has_npm_layout=1
             for f in "${data_dir}/custom_nginx"/*.conf; do
                 [ -f "$f" ] && ph_files+=("$f")
             done
         fi
-        [ -f "${data_dir}/database.sqlite" ] && db_files+=("${data_dir}/database.sqlite")
+        if [ "$has_npm_layout" -eq 1 ] && [ -f "${data_dir}/database.sqlite" ] && [ ! -L "${data_dir}/database.sqlite" ]; then
+            db_files+=("${data_dir}/database.sqlite")
+        fi
 
         if [ "${#ph_files[@]}" -eq 0 ] && [ "$runtime" != "native" ]; then
-            local insp_out="" insp_rt="" insp_data=""
+            local insp_out="" insp_rt="" insp_data="" insp_has_layout=0
             if insp_out="$(_inspect_container_npm_data "$out_dir" 2>/dev/null)"; then
                 IFS=$'\t' read -r insp_rt insp_data <<< "$insp_out"
                 if [ -n "$insp_data" ]; then
                     for d in proxy_host redirection_host dead_host stream custom; do
                         if [ -d "${insp_data}/nginx/${d}" ]; then
+                            insp_has_layout=1
                             for f in "${insp_data}/nginx/${d}"/*.conf; do
                                 [ -f "$f" ] && ph_files+=("$f")
                             done
                         fi
                     done
                     if [ -d "${insp_data}/custom_nginx" ]; then
+                        insp_has_layout=1
                         for f in "${insp_data}/custom_nginx"/*.conf; do
                             [ -f "$f" ] && ph_files+=("$f")
                         done
                     fi
-                    [ -f "${insp_data}/database.sqlite" ] && db_files+=("${insp_data}/database.sqlite")
+                    if [ "$insp_has_layout" -eq 1 ] && [ -f "${insp_data}/database.sqlite" ] && [ ! -L "${insp_data}/database.sqlite" ]; then
+                        db_files+=("${insp_data}/database.sqlite")
+                    fi
                 fi
             fi
         fi
@@ -11015,27 +11103,52 @@ env_ph_dir = os.environ.get("SETIP_INC_PH_DIR", "").strip()
 raw_db_files = [x.strip() for x in os.environ.get("SETIP_INC_DB_FILES", "").splitlines() if x.strip()]
 raw_host_files = [x for x in sys.argv[1:] if x]
 
-def _dedup_paths(items):
+def _is_forbidden_target_file(p: Path) -> bool:
+    s = str(p)
+    forbidden_prefixes = (
+        "/etc/ssh/", "/etc/pam.d/", "/etc/cron", "/etc/sudoers",
+        "/etc/security/", "/etc/systemd/", "/etc/sysctl", "/root/",
+        "/proc/", "/sys/", "/dev/", "/boot/", "/usr/bin/", "/usr/sbin/",
+        "/bin/", "/sbin/",
+    )
+    forbidden_exact = {"/etc/shadow", "/etc/gshadow", "/etc/passwd", "/etc/group", "/etc/sudoers"}
+    if s in forbidden_exact:
+        return True
+    return any(s.startswith(pfx) for pfx in forbidden_prefixes)
+
+def _resolve_host_files(items):
     seen = set()
     out = []
     for p in items:
+        rp = os.path.realpath(p)
+        if rp in seen:
+            continue
+        rp_path = Path(rp)
+        if not rp_path.is_file() or _is_forbidden_target_file(rp_path):
+            continue
+        seen.add(rp)
+        out.append(rp)
+    return out
+
+def _dedup_db_files(items):
+    seen = set()
+    out = []
+    for p in items:
+        pp = Path(p)
+        if pp.is_symlink() or not pp.is_file():
+            continue
         rp = os.path.realpath(p)
         if rp not in seen:
             seen.add(rp)
             out.append(p)
     return out
 
-host_files = _dedup_paths(raw_host_files)
-db_files = _dedup_paths(raw_db_files)
+host_files = _resolve_host_files(raw_host_files)
+db_files = _dedup_db_files(raw_db_files)
 
 valid_dirs = {inc_prefix}
 if out_dir:
     valid_dirs.add(out_dir)
-
-INC_STMT_RE = re.compile(
-    r"""(?P<lead>[ \t]*)include(?P<sep>[ \t]+|(?=["']))(?P<arg>"[^"\r\n;]+"|'[^'\r\n;]+'|[^\s;#{}]+)[ \t]*;""",
-    re.ASCII,
-)
 
 def is_target_include(raw_arg: str) -> bool:
     val = raw_arg.strip()
@@ -11053,54 +11166,125 @@ def is_target_include(raw_arg: str) -> bool:
         return True
     return base in targets
 
+def _skip_ws_and_comments(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t\r\n":
+            pos += 1
+        elif ch == "#":
+            nl = text.find("\n", pos)
+            pos = n if nl < 0 else nl + 1
+        else:
+            break
+    return pos
+
+def _read_nginx_token(text: str, pos: int):
+    n = len(text)
+    if pos >= n:
+        return "", pos
+    ch = text[pos]
+    if ch in ('"', "'"):
+        q = ch
+        j = pos + 1
+        while j < n:
+            c = text[j]
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == q:
+                return text[pos : j + 1], j + 1
+            j += 1
+        return text[pos:], n
+    j = pos
+    while j < n and text[j] not in " \t\r\n;{}#":
+        if text[j] == "\\" and j + 1 < n:
+            j += 2
+            continue
+        j += 1
+    return text[pos:j], j
+
+# 字符级 Nginx 词法扫描器：严格区分引号字符串、注释与跨行语句边界，绝不误删字符串字面量内的 include 文本，完整支持跨行 include
 def strip_includes_from_text(content: str):
-    removed_cnt = 0
-    out_lines = []
-    for raw_line in content.splitlines(keepends=True):
-        eol = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
-        body = raw_line[:-len(eol)] if eol else raw_line
-        q = ""
-        code_part = body
-        comment_part = ""
-        i = 0
-        while i < len(body):
-            ch = body[i]
-            if q:
-                if ch == "\\" and i + 1 < len(body):
-                    i += 2
-                    continue
-                if ch == q:
-                    q = ""
-            else:
-                if ch in ('"', "'"):
-                    q = ch
-                elif ch == "#":
-                    code_part = body[:i]
-                    comment_part = body[i:]
-                    break
+    n = len(content)
+    spans_to_remove = []
+    removed_snippets = []
+    i = 0
+    stmt_ready = True
+
+    while i < n:
+        ch = content[i]
+        if ch in " \t\r\n":
             i += 1
-
-        if "include" not in code_part:
-            out_lines.append(raw_line)
+            continue
+        if ch == "#":
+            nl = content.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch in ";{}":
+            stmt_ready = True
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            _, i = _read_nginx_token(content, i)
+            stmt_ready = False
             continue
 
-        line_hits = 0
-        def _repl(m):
-            nonlocal line_hits
-            if is_target_include(m.group("arg")):
-                line_hits += 1
-                return ""
-            return m.group(0)
+        tok_start = i
+        tok, tok_end = _read_nginx_token(content, i)
+        if stmt_ready and tok == "include" and tok_end < n and content[tok_end] in " \t\r\n\"'#":
+            arg_pos = _skip_ws_and_comments(content, tok_end)
+            if arg_pos < n and content[arg_pos] not in ";{}":
+                arg_tok, after_arg = _read_nginx_token(content, arg_pos)
+                semi_pos = _skip_ws_and_comments(content, after_arg)
+                if arg_tok and semi_pos < n and content[semi_pos] == ";":
+                    semi_end = semi_pos + 1
+                    if is_target_include(arg_tok):
+                        snippet = f"include {arg_tok};"
+                        # 若该语句独占一行（或跨多行但首尾无其他指令，仅跟可选行内注释），整行连同缩进与换行一并移除
+                        ls = content.rfind("\n", 0, tok_start)
+                        line_head = 0 if ls < 0 else ls + 1
+                        only_indent_before = all(c in " \t" for c in content[line_head:tok_start])
+                        k = semi_end
+                        while k < n and content[k] in " \t":
+                            k += 1
+                        if k < n and content[k] == "#":
+                            nl2 = content.find("\n", k)
+                            k = n if nl2 < 0 else nl2
+                        eol_end = k
+                        if eol_end < n and content[eol_end] == "\r":
+                            eol_end += 1
+                        if eol_end < n and content[eol_end] == "\n":
+                            eol_end += 1
+                        only_comment_or_eol_after = (k == n) or (k < n and content[k] in "\r\n")
+                        if only_indent_before and only_comment_or_eol_after:
+                            spans_to_remove.append((line_head, eol_end))
+                        else:
+                            end_trim = semi_end
+                            while end_trim < n and content[end_trim] in " \t":
+                                end_trim += 1
+                            spans_to_remove.append((tok_start, end_trim))
+                        removed_snippets.append(snippet)
+                    i = semi_end
+                    stmt_ready = True
+                    continue
+        i = tok_end if tok_end > tok_start else tok_start + 1
+        stmt_ready = False
 
-        new_code = INC_STMT_RE.sub(_repl, code_part)
-        if line_hits == 0:
-            out_lines.append(raw_line)
-            continue
-        removed_cnt += line_hits
-        if new_code.strip() == "":
-            continue
-        out_lines.append(new_code.rstrip() + (" " + comment_part if comment_part else "") + eol)
-    return "".join(out_lines), removed_cnt
+    if not spans_to_remove:
+        return content, 0, []
+
+    pieces = []
+    prev = 0
+    for s, e in spans_to_remove:
+        if s < prev:
+            s = prev
+        if s > prev:
+            pieces.append(content[prev:s])
+        prev = max(prev, e)
+    if prev < n:
+        pieces.append(content[prev:])
+    return "".join(pieces), len(spans_to_remove), removed_snippets
 
 manifest_path = bak_dir / "manifest.json"
 manifest = []
@@ -11124,7 +11308,7 @@ try:
         if not fpath.is_file():
             continue
         raw_text = fpath.read_text(encoding="utf-8", errors="surrogateescape")
-        new_text, cnt = strip_includes_from_text(raw_text)
+        new_text, cnt, _ = strip_includes_from_text(raw_text)
         if cnt <= 0 or new_text == raw_text:
             continue
         bak_path = bak_dir / f"host_{idx}.bak"
@@ -11160,7 +11344,7 @@ try:
 
     for d_idx, dpath_s in enumerate(db_files):
         dpath = Path(dpath_s)
-        if not dpath.is_file():
+        if dpath.is_symlink() or not dpath.is_file():
             continue
         conn = sqlite3.connect(str(dpath), timeout=15.0, isolation_level=None)
         try:
@@ -11171,7 +11355,14 @@ try:
                     "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('proxy_host','redirection_host','dead_host','stream')"
                 ).fetchall()
             }
-            valid_tables = []
+            # 校验数据库确实为 NPM 数据库（必须含带 id 与 advanced_config 列的 proxy_host 表）
+            if "proxy_host" not in existing_tables:
+                continue
+            ph_cols = {r[1] for r in cur.execute("PRAGMA table_info(proxy_host)").fetchall()}
+            if "id" not in ph_cols or "advanced_config" not in ph_cols:
+                continue
+
+            table_meta = {}
             need_write = False
             for tbl in ALLOWED_TABLES:
                 if tbl not in existing_tables:
@@ -11179,54 +11370,112 @@ try:
                 cols = {r[1] for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "id" not in cols or "advanced_config" not in cols:
                     continue
-                valid_tables.append(tbl)
+                has_loc_col = ("locations" in cols)
+                table_meta[tbl] = has_loc_col
                 if not need_write:
-                    rows = cur.execute(
-                        f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
-                    ).fetchall()
-                    for _, adv in rows:
+                    if has_loc_col:
+                        rows = cur.execute(
+                            f"SELECT id, advanced_config, locations FROM {tbl} WHERE (advanced_config IS NOT NULL AND advanced_config LIKE '%include%') OR (locations IS NOT NULL AND locations LIKE '%include%')"
+                        ).fetchall()
+                    else:
+                        rows = cur.execute(
+                            f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
+                        ).fetchall()
+                    for row in rows:
+                        adv = row[1]
                         if isinstance(adv, str):
-                            new_adv, c = strip_includes_from_text(adv)
+                            new_adv, c, _ = strip_includes_from_text(adv)
                             if c > 0 and new_adv != adv:
                                 need_write = True
                                 break
+                        if has_loc_col and len(row) > 2 and isinstance(row[2], str) and "include" in row[2]:
+                            try:
+                                locs = json.loads(row[2])
+                                if isinstance(locs, list):
+                                    for loc in locs:
+                                        if isinstance(loc, dict) and isinstance(loc.get("advanced_config"), str):
+                                            na, lc, _ = strip_includes_from_text(loc["advanced_config"])
+                                            if lc > 0 and na != loc["advanced_config"]:
+                                                need_write = True
+                                                break
+                                if need_write:
+                                    break
+                            except Exception:
+                                pass
 
             if not need_write:
                 continue
-
-            bak_db = bak_dir / f"db_{d_idx}.sqlite.bak"
-            bconn = sqlite3.connect(str(bak_db), timeout=15.0)
-            try:
-                conn.backup(bconn)
-            finally:
-                bconn.close()
 
             in_tx = False
             changed_rows = []
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 in_tx = True
-                for tbl in valid_tables:
-                    rows = cur.execute(
-                        f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
-                    ).fetchall()
-                    for row_id, adv in rows:
-                        if not isinstance(adv, str):
-                            continue
-                        new_adv, c = strip_includes_from_text(adv)
-                        if c > 0 and new_adv != adv:
-                            cur.execute(f"UPDATE {tbl} SET advanced_config = ? WHERE id = ?", (new_adv, row_id))
+                for tbl, has_loc_col in table_meta.items():
+                    if has_loc_col:
+                        rows = cur.execute(
+                            f"SELECT id, advanced_config, locations FROM {tbl} WHERE (advanced_config IS NOT NULL AND advanced_config LIKE '%include%') OR (locations IS NOT NULL AND locations LIKE '%include%')"
+                        ).fetchall()
+                    else:
+                        rows = cur.execute(
+                            f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'"
+                        ).fetchall()
+                    for row in rows:
+                        row_id = row[0]
+                        adv = row[1] if isinstance(row[1], str) else ""
+                        new_adv, c_adv, snips_adv = strip_includes_from_text(adv) if adv else ("", 0, [])
+                        adv_changed = (c_adv > 0 and new_adv != adv)
+
+                        loc_changed = False
+                        c_loc_total = 0
+                        old_loc_str = ""
+                        new_loc_str = ""
+                        loc_removed_map = {}
+                        if has_loc_col and len(row) > 2 and isinstance(row[2], str) and "include" in row[2]:
+                            old_loc_str = row[2]
+                            try:
+                                locs = json.loads(old_loc_str)
+                                if isinstance(locs, list):
+                                    for l_idx, loc in enumerate(locs):
+                                        if isinstance(loc, dict) and isinstance(loc.get("advanced_config"), str):
+                                            na, lc, l_snips = strip_includes_from_text(loc["advanced_config"])
+                                            if lc > 0 and na != loc["advanced_config"]:
+                                                loc["advanced_config"] = na
+                                                c_loc_total += lc
+                                                loc_removed_map[str(l_idx)] = l_snips
+                                                loc_changed = True
+                                    if loc_changed:
+                                        new_loc_str = json.dumps(locs, ensure_ascii=False)
+                            except Exception:
+                                loc_changed = False
+
+                        if adv_changed or loc_changed:
+                            if loc_changed:
+                                cur.execute(
+                                    f"UPDATE {tbl} SET advanced_config = ?, locations = ? WHERE id = ?",
+                                    (new_adv if adv_changed else adv, new_loc_str, row_id),
+                                )
+                            else:
+                                cur.execute(
+                                    f"UPDATE {tbl} SET advanced_config = ? WHERE id = ?",
+                                    (new_adv, row_id),
+                                )
                             changed_rows.append({
                                 "table": tbl,
                                 "id": row_id,
+                                "adv_changed": adv_changed,
                                 "old": adv,
-                                "new": new_adv,
-                                "count": c,
+                                "new": new_adv if adv_changed else adv,
+                                "removed_snippets": snips_adv,
+                                "loc_changed": loc_changed,
+                                "old_loc": old_loc_str,
+                                "new_loc": new_loc_str,
+                                "loc_removed": loc_removed_map,
+                                "count": (c_adv if adv_changed else 0) + c_loc_total,
                             })
                 if changed_rows:
                     manifest.append({
                         "kind": "sqlite",
-                        "bak": str(bak_db),
                         "dst": str(dpath),
                         "rows": changed_rows,
                     })
@@ -11236,8 +11485,6 @@ try:
                 else:
                     conn.execute("ROLLBACK")
                     in_tx = False
-                    if bak_db.exists():
-                        bak_db.unlink()
             except Exception:
                 if in_tx:
                     try:
@@ -11435,20 +11682,6 @@ show_npm_cheatsheet() {
         fi
         printf '  include %s/%s;%s # %s%s\n' "${inc_prefix%/}" "$fname" "$builtin_pad" "$builtin_desc" "$suffix"
     done
-    if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-        fname="cloudflare-realip.conf"
-        suffix=""
-        if [ ! -f "${out_dir%/}/${fname}" ]; then
-            suffix="${suffix} [待生成]"
-            has_pending=1
-        fi
-        ref_n="${ref_counts[$fname]:-0}"
-        if [ "$ref_n" -gt 0 ]; then
-            suffix="${suffix} (${ref_n} 个站点)"
-        fi
-        printf '  include %s/%s; # Cloudflare Real-IP%s\n' "${inc_prefix%/}" "$fname" "$suffix"
-        printf '  %s[!] 开启 CF 还原需限制源站 443 仅允许 CF 回源%s\n' "$C_YELLOW" "$C_RESET"
-    fi
     printf '\n'
 
     local r codes target r_state has_custom=0 max_custom_len=10
@@ -13506,7 +13739,7 @@ menu_manage_npm() {
             ct_disp="无"
         fi
         printf '\n%s--- 3. NPM 规则 ---%s\n' "$C_CYAN" "$C_RESET"
-        printf '开关: %s | 方式: %s (%s) | 全 34 省: %s | CF 真实 IP: %s\n' "$ENABLE_NPM" "$NPM_RUNTIME" "$ct_disp" "$NPM_ALL_PROVINCES" "${NPM_CF_REALIP:-no}"
+        printf '开关: %s | 方式: %s (%s) | 全 34 省: %s\n' "$ENABLE_NPM" "$NPM_RUNTIME" "$ct_disp" "$NPM_ALL_PROVINCES"
         printf '目录: %s (前缀: %s)\n' "$NPM_OUT_DIR" "$NPM_INCLUDE_PREFIX"
         if port_exists_in_rules "443"; then
             printf '443 : %s防火墙全局限制%s\n' "$C_YELLOW" "$C_RESET"
@@ -13541,11 +13774,10 @@ menu_manage_npm() {
         printf '  6) 查看引用清单\n'
         printf '  7) 切换全 34 省生成 (当前: %s)\n' "$NPM_ALL_PROVINCES"
         printf '  8) 启停自定义组\n'
-        printf '  9) Cloudflare 真实 IP: %s\n' "${NPM_CF_REALIP:-no}"
-        printf '  10) 清理站点 include\n'
+        printf '  9) 清理站点 include\n'
         printf '  0) 返回\n'
         local act="" rc=0
-        prompt_read act "请选择 [0-10]: " "" 0 || rc=$?
+        prompt_read act "请选择 [0-9]: " "" 0 || rc=$?
         if [ "$rc" -eq 2 ]; then
             return 0
         fi
@@ -14082,32 +14314,6 @@ menu_manage_npm() {
                 fi
                 ;;
             9)
-                local prev_cf="${NPM_CF_REALIP:-no}"
-                if [ "$prev_cf" = "yes" ]; then
-                    NPM_CF_REALIP="no"
-                else
-                    NPM_CF_REALIP="yes"
-                fi
-                if ! _ui_save_config; then
-                    NPM_CF_REALIP="$prev_cf"
-                    continue
-                fi
-                log_ok "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
-                if [ "$NPM_CF_REALIP" = "no" ] && find_proxy_host_refs "cloudflare-realip.conf" >/dev/null 2>&1; then
-                    if prompt_confirm "同步移除站点 cloudflare-realip.conf 引用？ [Y/n]: " y; then
-                        if ! clean_npm_geoip_includes "cloudflare-realip.conf"; then
-                            log_warn "清理站点 cloudflare-realip.conf 引用失败"
-                        fi
-                    fi
-                fi
-                if [ "$ENABLE_NPM" = "yes" ]; then
-                    CONFIG_DIRTY=1
-                    prompt_apply_modules npm || true
-                else
-                    set_last_notice ok "Cloudflare 真实 IP: ${NPM_CF_REALIP}（NPM 未开启）"
-                fi
-                ;;
-            10)
                 local inc_target=""
                 rc=0
                 prompt_read inc_target "目标规则名或 all（如 gx_gd / china.conf / all，q 取消）: " "" 1 || rc=$?
@@ -15026,7 +15232,7 @@ show_status() {
         ST_FW_EN="$ENABLE_FW" ST_FW_PAUSED="$fw_paused_b" ST_FW_TBL="$fw_table_loaded" ST_FW_DIRTY="$fw_dirty_b" ST_FW_STATE="$fw_state_code" \
         ST_PF_EN="$ENABLE_PF" ST_PF_PAUSED="$pf_paused_b" ST_PF_TBL="$pf_table_loaded" ST_PF_DIRTY="$pf_dirty_b" ST_PF_STATE="$pf_state_code" \
         ST_NPM_EN="$ENABLE_NPM" ST_NPM_LIVE="$npm_live_rt" ST_NPM_DIRTY="$npm_dirty_b" ST_NPM_CNT="$npm_conf_cnt" ST_NPM_STATE="$npm_state_code" \
-        ST_NPM_ALL="$NPM_ALL_PROVINCES" ST_NPM_CF="${NPM_CF_REALIP:-no}" \
+        ST_NPM_ALL="$NPM_ALL_PROVINCES" \
         ST_RULES="$rules_nl" ST_PF_RULES="$pf_rules_nl" \
         python3 - <<'PY'
 import json, os, re
@@ -15101,7 +15307,6 @@ payload = {
             "dirty": os.environ["ST_NPM_DIRTY"] == "1",
             "conf_count": int(os.environ["ST_NPM_CNT"]),
             "all_provinces": os.environ["ST_NPM_ALL"] == "yes",
-            "cf_realip": os.environ["ST_NPM_CF"] == "yes",
             "state": os.environ["ST_NPM_STATE"],
         },
     },
@@ -15222,10 +15427,8 @@ PY
         fi
     fi
 
-    if [ "${#npm_lines[@]}" -gt 0 ] || [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-        printf '[NPM] %s%s\n' \
-            "$([ "${#npm_lines[@]}" -gt 0 ] && printf '自定义: %s' "${npm_lines[*]}" || printf '内置规则')" \
-            "$([ "${NPM_CF_REALIP:-no}" = "yes" ] && printf ' | CF真实IP: 开启' || true)"
+    if [ "${#npm_lines[@]}" -gt 0 ]; then
+        printf '[NPM] 自定义: %s\n' "${npm_lines[*]}"
     fi
 
     local legacy_out=""
@@ -15389,12 +15592,10 @@ import json, sys
 out = {}
 for item in sys.argv[1:]:
     k, _, v = item.partition("=")
-    if v in ("true", "false"):
-        out[k] = (v == "true")
-    elif v.startswith("int:"):
-        out[k] = int(v[4:])
-    elif v.startswith("bool:"):
-        out[k] = v[5:].lower() in ("1", "true", "yes", "on")
+    if k.endswith(":bool"):
+        out[k[:-5]] = v.lower() in ("1", "true", "yes", "on")
+    elif k.endswith(":int"):
+        out[k[:-4]] = int(v)
     else:
         out[k] = v
 print(json.dumps(out, ensure_ascii=False))
@@ -15453,7 +15654,7 @@ _cli_fail() {
     local msg="$2"
     log_err "$msg"
     if [ "$json_out" -eq 1 ]; then
-        _json_print_kv "ok=false" "error=${msg}"
+        _json_print_kv "ok:bool=false" "error=${msg}"
     fi
 }
 
@@ -15931,21 +16132,21 @@ PY
                 return 1
             fi
             if ! parsed_regions="$(parse_regions_input "$raw_regions")"; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=地区参数无效: ${raw_regions}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=地区参数无效: ${raw_regions}"
                 return 1
             fi
 
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
 
@@ -15987,16 +16188,23 @@ PY
                 _parse_fw_rule "${RULES[$exact_match_idx]}" codes target state
                 if [ "$codes" = "$parsed_regions" ]; then
                     _cli_log_ok "$json_out" "规则已存在: ${norm_ports} -> $(format_regions_display "$parsed_regions")"
-                    local apply_rc=0
+                    local apply_rc=0 applied_str="false"
                     if [ "$do_apply" -eq 1 ]; then
-                        _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?
+                        if _cli_run_apply "$json_out" apply_fw_only prefer_cache; then
+                            applied_str="true"
+                        else
+                            apply_rc=$?
+                        fi
                     fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=add" "changed=false" "ports=${norm_ports}" "regions=${parsed_regions}"
+                            _json_print_kv "ok:bool=true" "action=add" "changed:bool=false" "applied:bool=${applied_str}" "ports=${norm_ports}" "regions=${parsed_regions}"
                         else
-                            _json_print_kv "ok=false" "error=应用防火墙规则失败"
+                            local _fw_err="应用防火墙规则失败"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，未应用规则"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "unconfirmed" ] && _fw_err="防火墙存在未确认回滚标记，未应用规则"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                         fi
                     fi
                     return "$apply_rc"
@@ -16053,16 +16261,23 @@ PY
                 return 1
             fi
             _cli_log_ok "$json_out" "已添加端口限制: ${norm_ports} -> $(format_regions_display "$parsed_regions")"
-            local apply_rc=0
+            local apply_rc=0 applied_str="false"
             if [ "$do_apply" -eq 1 ]; then
-                _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?
+                if _cli_run_apply "$json_out" apply_fw_only prefer_cache; then
+                    applied_str="true"
+                else
+                    apply_rc=$?
+                fi
             fi
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _json_print_kv "ok=true" "action=add" "changed=true" "ports=${norm_ports}" "regions=${parsed_regions}"
+                    _json_print_kv "ok:bool=true" "action=add" "changed:bool=true" "applied:bool=${applied_str}" "ports=${norm_ports}" "regions=${parsed_regions}"
                 else
-                    _json_print_kv "ok=false" "error=应用防火墙规则失败"
+                    local _fw_err="应用防火墙规则失败"
+                    [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                    [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "unconfirmed" ] && _fw_err="防火墙存在未确认回滚标记，配置已保存但未应用"
+                    _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                 fi
             fi
             return "$apply_rc"
@@ -16074,23 +16289,23 @@ PY
             fi
             local target_arg="${pos[0]}"
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local match_idx="" res_rc=0
             match_idx="$(_resolve_fw_rule_target_idx "$target_arg")" || res_rc=$?
             if [ "$res_rc" -ne 0 ]; then
                 if [ "$res_rc" -eq 2 ]; then
-                    [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=目标存在序号与端口歧义: ${target_arg}"
+                    [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=目标存在序号与端口歧义: ${target_arg}"
                 else
                     _cli_fail "$json_out" "未找到匹配的防火墙规则: ${target_arg}"
                 fi
@@ -16114,27 +16329,41 @@ PY
                         return 1
                     fi
                     _cli_log_ok "$json_out" "已从规则移除端口 ${target_arg}"
-                    local apply_rc=0
-                    [ "$do_apply" -eq 1 ] && { _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?; }
+                    local apply_rc=0 applied_str="false"
+                    if [ "$do_apply" -eq 1 ]; then
+                        if _cli_run_apply "$json_out" apply_fw_only prefer_cache; then
+                            applied_str="true"
+                        else
+                            apply_rc=$?
+                        fi
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=del" "target=${target_arg}"
+                            _json_print_kv "ok:bool=true" "action=del" "applied:bool=${applied_str}" "target=${target_arg}"
                         else
-                            _json_print_kv "ok=false" "error=应用防火墙规则失败"
+                            local _fw_err="应用防火墙规则失败"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                         fi
                     fi
                     return "$apply_rc"
                 fi
             fi
-            local del_rc=0
-            _cli_run_apply "$json_out" setip_fw_del_indices_locked "$match_idx" "$do_apply" || del_rc=$?
+            local del_rc=0 applied_str="false"
+            if _cli_run_apply "$json_out" setip_fw_del_indices_locked "$match_idx" "$do_apply"; then
+                [ "$do_apply" -eq 1 ] && applied_str="true"
+            else
+                del_rc=$?
+            fi
             _release_setip_lock
             if [ "$del_rc" -eq 0 ]; then
                 _cli_log_ok "$json_out" "已删除端口规则: ${target}"
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=true" "action=del" "target=${target}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=true" "action=del" "applied:bool=${applied_str}" "target=${target}"
             elif [ "$json_out" -eq 1 ]; then
-                _json_print_kv "ok=false" "error=删除防火墙规则失败"
+                local _fw_err="删除或应用防火墙规则失败"
+                [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
             fi
             return "$del_rc"
             ;;
@@ -16144,16 +16373,16 @@ PY
                 return 1
             fi
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local p0="${pos[0]:-}" p1="${pos[1]:-}"
@@ -16183,14 +16412,22 @@ PY
                         return 1
                     fi
                     _cli_log_ok "$json_out" "防火墙总开关: ${ENABLE_FW}"
-                    local apply_rc=0
-                    [ "$do_apply" -eq 1 ] && { _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?; }
+                    local apply_rc=0 applied_str="false"
+                    if [ "$do_apply" -eq 1 ]; then
+                        if _cli_run_apply "$json_out" apply_fw_only prefer_cache; then
+                            applied_str="true"
+                        else
+                            apply_rc=$?
+                        fi
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "enable_fw=bool:${ENABLE_FW}"
+                            _json_print_kv "ok:bool=true" "action=toggle" "applied:bool=${applied_str}" "enable_fw:bool=${ENABLE_FW}"
                         else
-                            _json_print_kv "ok=false" "error=应用防火墙规则失败"
+                            local _fw_err="应用防火墙规则失败"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                         fi
                     fi
                     return "$apply_rc"
@@ -16211,21 +16448,27 @@ PY
                     match_idx="$(_resolve_fw_rule_target_idx "$target_arg")" || res_rc=$?
                     if [ "$res_rc" -ne 0 ]; then
                         if [ "$res_rc" -eq 2 ]; then
-                            [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=目标存在序号与端口歧义: ${target_arg}"
+                            [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=目标存在序号与端口歧义: ${target_arg}"
                         else
                             _cli_fail "$json_out" "未找到匹配的防火墙规则: ${target_arg}"
                         fi
                         _release_setip_lock
                         return 1
                     fi
-                    local tog_rc=0
-                    _cli_run_apply "$json_out" setip_fw_toggle_indices_locked "$match_idx" "$explicit" "$do_apply" || tog_rc=$?
+                    local tog_rc=0 applied_str="false"
+                    if _cli_run_apply "$json_out" setip_fw_toggle_indices_locked "$match_idx" "$explicit" "$do_apply"; then
+                        [ "$do_apply" -eq 1 ] && applied_str="true"
+                    else
+                        tog_rc=$?
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$tog_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "target=${target_arg}"
+                            _json_print_kv "ok:bool=true" "action=toggle" "applied:bool=${applied_str}" "target=${target_arg}"
                         else
-                            _json_print_kv "ok=false" "error=切换防火墙规则状态失败"
+                            local _fw_err="切换或应用防火墙规则状态失败"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                         fi
                     fi
                     return "$tog_rc"
@@ -16493,7 +16736,7 @@ PY
                 return 1
             fi
             if ! _validate_pf_tport_for_lport "$in_lport" "$in_tport"; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=目标端口无效: ${in_tport}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=目标端口无效: ${in_tport}"
                 return 1
             fi
             [ "${in_tport,,}" = "same" ] && in_tport="same"
@@ -16506,7 +16749,7 @@ PY
             local parsed_geo=""
             if [ -n "$geoip" ]; then
                 if ! parsed_geo="$(parse_regions_input "$geoip")"; then
-                    [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=地区参数无效: ${geoip}"
+                    [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=地区参数无效: ${geoip}"
                     return 1
                 fi
             fi
@@ -16527,16 +16770,16 @@ PY
             fi
 
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
 
@@ -16589,19 +16832,23 @@ PY
                 _cli_log_ok "$json_out" "已添加转发规则: ${in_lport}/${proto} -> ${in_host}:${in_tport} [${label}]"
             fi
 
-            local apply_rc=0
+            local apply_rc=0 applied_str="false"
             if [ "$do_apply" -eq 1 ]; then
                 _cli_run_apply "$json_out" apply_pf_only || apply_rc=$?
                 if [ "$apply_rc" -eq 0 ] && [ "$fw_changed" -eq 1 ]; then
                     _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?
                 fi
+                [ "$apply_rc" -eq 0 ] && applied_str="true"
             fi
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _json_print_kv "ok=true" "action=add" "lport=${in_lport}" "thost=${in_host}" "tport=${in_tport}" "proto=${proto}" "label=${label}"
+                    _json_print_kv "ok:bool=true" "action=add" "applied:bool=${applied_str}" "lport=${in_lport}" "thost=${in_host}" "tport=${in_tport}" "proto=${proto}" "label=${label}"
                 else
-                    _json_print_kv "ok=false" "error=应用端口转发规则失败"
+                    local _pf_err="应用端口转发规则失败"
+                    [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
+                    [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="防火墙当前处于暂停状态，联动规则未应用"
+                    _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_pf_err}"
                 fi
             fi
             return "$apply_rc"
@@ -16613,16 +16860,16 @@ PY
             fi
             local target_arg="${pos[0]}"
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local filter_p=""
@@ -16631,20 +16878,26 @@ PY
             match_idx="$(_resolve_pf_rule_target_idx "$target_arg" "$filter_p")" || res_rc=$?
             if [ "$res_rc" -ne 0 ]; then
                 [ "$res_rc" -eq 1 ] && log_err "未找到匹配的转发规则: ${target_arg}"
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=未找到匹配的转发规则或存在多协议歧义: ${target_arg}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=未找到匹配的转发规则或存在多协议歧义: ${target_arg}"
                 _release_setip_lock
                 return 1
             fi
             local lp th tp pr lb st
             _parse_pf_rule "${PF_RULES[$match_idx]}" lp th tp pr lb st
-            local del_rc=0
-            _cli_run_apply "$json_out" setip_pf_del_indices_locked "$match_idx" "$do_apply" || del_rc=$?
+            local del_rc=0 applied_str="false"
+            if _cli_run_apply "$json_out" setip_pf_del_indices_locked "$match_idx" "$do_apply"; then
+                [ "$do_apply" -eq 1 ] && applied_str="true"
+            else
+                del_rc=$?
+            fi
             _release_setip_lock
             if [ "$del_rc" -eq 0 ]; then
                 _cli_log_ok "$json_out" "已删除转发规则: ${lp}/${pr}"
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=true" "action=del" "lport=${lp}" "proto=${pr}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=true" "action=del" "applied:bool=${applied_str}" "lport=${lp}" "proto=${pr}"
             elif [ "$json_out" -eq 1 ]; then
-                _json_print_kv "ok=false" "error=删除转发规则失败"
+                local _pf_err="删除或应用转发规则失败"
+                [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
+                _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_pf_err}"
             fi
             return "$del_rc"
             ;;
@@ -16654,16 +16907,16 @@ PY
                 return 1
             fi
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local p0="${pos[0]:-}" p1="${pos[1]:-}"
@@ -16693,14 +16946,22 @@ PY
                         return 1
                     fi
                     _cli_log_ok "$json_out" "端口转发总开关: ${ENABLE_PF}"
-                    local apply_rc=0
-                    [ "$do_apply" -eq 1 ] && { _cli_run_apply "$json_out" apply_pf_only || apply_rc=$?; }
+                    local apply_rc=0 applied_str="false"
+                    if [ "$do_apply" -eq 1 ]; then
+                        if _cli_run_apply "$json_out" apply_pf_only; then
+                            applied_str="true"
+                        else
+                            apply_rc=$?
+                        fi
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "enable_pf=${ENABLE_PF}"
+                            _json_print_kv "ok:bool=true" "action=toggle" "applied:bool=${applied_str}" "enable_pf:bool=${ENABLE_PF}"
                         else
-                            _json_print_kv "ok=false" "error=应用端口转发规则失败"
+                            local _pf_err="应用端口转发规则失败"
+                            [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_pf_err}"
                         fi
                     fi
                     return "$apply_rc"
@@ -16722,18 +16983,24 @@ PY
                     match_idx="$(_resolve_pf_rule_target_idx "$p0" "$filter_p")" || res_rc=$?
                     if [ "$res_rc" -ne 0 ]; then
                         [ "$res_rc" -eq 1 ] && log_err "未找到匹配的转发规则: ${p0}"
-                        [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=未找到匹配的转发规则或存在多协议歧义: ${p0}"
+                        [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=未找到匹配的转发规则或存在多协议歧义: ${p0}"
                         _release_setip_lock
                         return 1
                     fi
-                    local tog_rc=0
-                    _cli_run_apply "$json_out" setip_pf_toggle_indices_locked "$match_idx" "$explicit" "$do_apply" || tog_rc=$?
+                    local tog_rc=0 applied_str="false"
+                    if _cli_run_apply "$json_out" setip_pf_toggle_indices_locked "$match_idx" "$explicit" "$do_apply"; then
+                        [ "$do_apply" -eq 1 ] && applied_str="true"
+                    else
+                        tog_rc=$?
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$tog_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "target=${p0}"
+                            _json_print_kv "ok:bool=true" "action=toggle" "applied:bool=${applied_str}" "target=${p0}"
                         else
-                            _json_print_kv "ok=false" "error=切换转发规则状态失败"
+                            local _pf_err="切换或应用转发规则状态失败"
+                            [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_pf_err}"
                         fi
                     fi
                     return "$tog_rc"
@@ -16809,10 +17076,10 @@ for kv in sys.argv[1:]:
     if "=" not in kv:
         continue
     k, v = kv.split("=", 1)
-    if v.startswith("bool:"):
-        out[k] = v[5:].lower() in ("true", "yes", "1", "on")
-    elif v.startswith("int:"):
-        out[k] = int(v[4:])
+    if k.endswith(":bool"):
+        out[k[:-5]] = v.lower() in ("true", "yes", "1", "on")
+    elif k.endswith(":int"):
+        out[k[:-4]] = int(v)
     else:
         out[k] = v
 if not out["ok"] and os.environ.get("J_ERR"):
@@ -16909,7 +17176,7 @@ _cli_npm() {
                         npm_json_args+=("$idx_disp" "$target" "$codes" "$state")
                     fi
                 done
-                NPM_ENABLE="$ENABLE_NPM" NPM_ALL_P="${NPM_ALL_PROVINCES:-yes}" NPM_CF="${NPM_CF_REALIP:-no}" python3 - "${npm_json_args[@]+"${npm_json_args[@]}"}" <<'PY'
+                NPM_ENABLE="$ENABLE_NPM" NPM_ALL_P="${NPM_ALL_PROVINCES:-yes}" python3 - "${npm_json_args[@]+"${npm_json_args[@]}"}" <<'PY'
 import json, os, sys
 groups = []
 args = sys.argv[1:]
@@ -16927,13 +17194,12 @@ print(json.dumps({
     "enabled": os.environ["NPM_ENABLE"] == "yes",
     "enable_npm": os.environ["NPM_ENABLE"] == "yes",
     "all_provinces": os.environ["NPM_ALL_P"] == "yes",
-    "cf_realip": os.environ["NPM_CF"] == "yes",
     "groups": groups,
 }, ensure_ascii=False))
 PY
             else
                 local i r codes target state idx_disp=0
-                printf 'NPM: %s | 全 34 省: %s | CF 真实 IP: %s\n' "$ENABLE_NPM" "$NPM_ALL_PROVINCES" "${NPM_CF_REALIP:-no}"
+                printf 'NPM: %s | 全 34 省: %s\n' "$ENABLE_NPM" "$NPM_ALL_PROVINCES"
                 for ((i = 0; i < ${#RULES[@]}; i++)); do
                     r="${RULES[$i]}"
                     [ -z "${r//[[:space:]]/}" ] && continue
@@ -16958,7 +17224,7 @@ PY
                 raw_regions="${pos[1]}"
             fi
             if ! parsed_regions="$(parse_regions_input "$raw_regions")"; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=地区参数无效: ${raw_regions}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=地区参数无效: ${raw_regions}"
                 return 1
             fi
             if [ -z "$gname" ]; then
@@ -16973,16 +17239,16 @@ PY
             fi
 
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
 
@@ -17045,9 +17311,9 @@ PY
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _print_npm_op_json "true" "add" "$applied_str" "" "name=${gname}" "regions=${parsed_regions}" "enable_npm=bool:${ENABLE_NPM}"
+                    _print_npm_op_json "true" "add" "$applied_str" "" "name=${gname}" "regions=${parsed_regions}" "enable_npm:bool=${ENABLE_NPM}"
                 else
-                    _print_npm_op_json "false" "add" "false" "应用 NPM 规则失败" "name=${gname}" "regions=${parsed_regions}" "enable_npm=bool:${ENABLE_NPM}"
+                    _print_npm_op_json "false" "add" "false" "应用 NPM 规则失败" "name=${gname}" "regions=${parsed_regions}" "enable_npm:bool=${ENABLE_NPM}"
                 fi
             fi
             return "$apply_rc"
@@ -17059,16 +17325,16 @@ PY
             fi
             local target_arg="${pos[0]}"
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local match_idx=""
@@ -17127,16 +17393,16 @@ PY
                 return 1
             fi
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local p0="${pos[0]:-}" p1="${pos[1]:-}"
@@ -17166,7 +17432,7 @@ PY
                         _tog_all_inc_args+=("--all")
                         if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tog_all_inc_args[@]}"; then
                             _release_setip_lock
-                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "enable_npm=bool:${ENABLE_NPM}"
+                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "enable_npm:bool=${ENABLE_NPM}"
                             return 1
                         fi
                     fi
@@ -17204,9 +17470,9 @@ PY
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _print_npm_op_json "true" "toggle" "$applied_str" "" "enable_npm=bool:${ENABLE_NPM}"
+                            _print_npm_op_json "true" "toggle" "$applied_str" "" "enable_npm:bool=${ENABLE_NPM}"
                         else
-                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-应用 NPM 规则失败}" "enable_npm=bool:${ENABLE_NPM}"
+                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-应用 NPM 规则失败}" "enable_npm:bool=${ENABLE_NPM}"
                         fi
                     fi
                     return "$apply_rc"
@@ -17244,7 +17510,7 @@ PY
                         _tog_inc_args+=("${_tt}.conf")
                         if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tog_inc_args[@]}"; then
                             _release_setip_lock
-                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "target=${_tt}" "state=${_ts}" "enabled=bool:${_ts}"
+                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "target=${_tt}" "state=${_ts}" "enabled:bool=${_ts}"
                             return 1
                         fi
                     fi
@@ -17265,113 +17531,30 @@ PY
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$tog_rc" -eq 0 ]; then
-                            _print_npm_op_json "true" "toggle" "$applied_str" "" "target=${_tt}" "state=${next_st}" "enabled=bool:${next_st}"
+                            _print_npm_op_json "true" "toggle" "$applied_str" "" "target=${_tt}" "state=${next_st}" "enabled:bool=${next_st}"
                         else
-                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-切换 NPM 自定义组状态失败}" "target=${_tt}" "state=${next_st}" "enabled=bool:${next_st}"
+                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-切换 NPM 自定义组状态失败}" "target=${_tt}" "state=${next_st}" "enabled:bool=${next_st}"
                         fi
                     fi
                     return "$tog_rc"
                     ;;
             esac
             ;;
-        cf-realip)
-            if [ "${#pos[@]}" -gt 1 ]; then
-                _cli_fail "$json_out" "用法: setip npm cf-realip [on|off|toggle] [--clean-includes] [--apply] [--json]"
-                return 1
-            fi
-            if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
-                return 1
-            fi
-            if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
-                return 1
-            fi
-            if ! load_config; then
-                _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
-                return 1
-            fi
-            local mode="${pos[0]:-toggle}" new_cf=""
-            case "${mode,,}" in
-                on|yes|enable|1) new_cf="yes" ;;
-                off|no|disable|0) new_cf="no" ;;
-                toggle|"")
-                    if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-                        new_cf="no"
-                    else
-                        new_cf="yes"
-                    fi
-                    ;;
-                *)
-                    _cli_fail "$json_out" "无效参数: ${mode}（支持 on|off|toggle）"
-                    _release_setip_lock
-                    return 1
-                    ;;
-            esac
-            local apply_rc=0 applied_str="false" err_msg=""
-            if [ "$new_cf" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
-                local -a _cf_inc_args=()
-                [ "$do_apply" -eq 1 ] && _cf_inc_args+=("--reload")
-                _cf_inc_args+=("cloudflare-realip.conf")
-                if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_cf_inc_args[@]}"; then
-                    _release_setip_lock
-                    [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "cf-realip" "false" "自动移除站点 include 引用失败" "cf_realip=bool:${NPM_CF_REALIP:-no}"
-                    return 1
-                fi
-            fi
-            NPM_CF_REALIP="$new_cf"
-            if ! save_config; then
-                _release_setip_lock
-                _cli_fail "$json_out" "保存配置失败"
-                return 1
-            fi
-            _cli_log_ok "$json_out" "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
-            if [ "$apply_rc" -eq 0 ] && [ "$do_apply" -eq 1 ]; then
-                if [ "$ENABLE_NPM" = "yes" ]; then
-                    _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?
-                elif [ "$NPM_CF_REALIP" = "no" ]; then
-                    _cli_run_apply "$json_out" remove_specific_npm_confs "cloudflare-realip.conf" || apply_rc=$?
-                else
-                    apply_rc=1
-                    err_msg="当前 ENABLE_NPM=no，无法应用开启 Cloudflare 真实 IP（请先执行 setip npm toggle on）"
-                    [ "$json_out" -eq 0 ] && log_err "$err_msg"
-                fi
-                if [ "$apply_rc" -ne 0 ]; then
-                    [ -z "$err_msg" ] && err_msg="应用 Cloudflare 真实 IP 配置失败"
-                elif [ "$NPM_CF_REALIP" = "no" ] && _npm_target_was_retained "cloudflare-realip.conf"; then
-                    apply_rc=1
-                    err_msg="cloudflare-realip.conf 仍被站点引用而保留生效中（可加 --clean-includes 自动移除站点 include 引用）"
-                    [ "$json_out" -eq 0 ] && log_err "$err_msg"
-                else
-                    applied_str="true"
-                fi
-            fi
-            _release_setip_lock
-            if [ "$json_out" -eq 1 ]; then
-                if [ "$apply_rc" -eq 0 ]; then
-                    _print_npm_op_json "true" "cf-realip" "$applied_str" "" "cf_realip=bool:${NPM_CF_REALIP}"
-                else
-                    _print_npm_op_json "false" "cf-realip" "false" "${err_msg:-应用 Cloudflare 真实 IP 配置失败}" "cf_realip=bool:${NPM_CF_REALIP}"
-                fi
-            fi
-            return "$apply_rc"
-            ;;
         clean-includes)
             if [ "${#pos[@]}" -eq 0 ]; then
                 pos=("--all")
             fi
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local clean_rc=0 applied_str="false"
@@ -17399,7 +17582,7 @@ PY
             return "$clean_rc"
             ;;
         *)
-            _cli_fail "$json_out" "未知 npm 操作: ${sub}（支持 add|del|toggle|list|cf-realip|clean-includes）"
+            _cli_fail "$json_out" "未知 npm 操作: ${sub}（支持 add|del|toggle|list|clean-includes）"
             return 1
             ;;
     esac
@@ -17939,7 +18122,8 @@ self_update() {
     tmp_script="${work}/setip.sh"
     tmp_sha="${work}/setip.sh.sha256"
 
-    local -a curl_args=(-fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
+    local -a curl_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize 10485760 --connect-timeout 15 --max-time 60 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
+    local -a sha_curl_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize 4096 --connect-timeout 15 --max-time 30 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
 
     local -a update_urls=()
     if [ -n "${_SETIP_CUSTOM_UPDATE_URL:-}" ]; then
@@ -18016,7 +18200,7 @@ self_update() {
         local sha_dl_ok=0 s_url="" expected_sha=""
         for s_url in "${sha_urls[@]}"; do
             rm -f -- "$tmp_sha"
-            if _run_curl_no_lock "${curl_args[@]}" "$s_url" -o "$tmp_sha" && expected_sha="$(_extract_sha256_from_file "$tmp_sha")"; then
+            if _run_curl_no_lock "${sha_curl_args[@]}" "$s_url" -o "$tmp_sha" && expected_sha="$(_extract_sha256_from_file "$tmp_sha")"; then
                 sha_dl_ok=1
                 break
             fi
@@ -18161,6 +18345,7 @@ uninstall_setip() {
             lock_held=1
         elif [ "${SETIP_FORCE:-0}" = "1" ]; then
             log_warn "获取并发锁超时，因 --force 继续卸载"
+            uninst_err=1
         else
             log_err "获取并发锁超时，已中止卸载（如需强制清理请加 --force）"
             return 1
@@ -18175,13 +18360,20 @@ uninstall_setip() {
                 if filtered="$(_filter_setip_cron_lines "$orig_bin_path" "$current")"; then
                     if _write_crontab_or_clear "$filtered" 1; then
                         log_ok "已移除 setip 定时任务"
+                    else
+                        log_err "写入 crontab 失败"
+                        uninst_err=1
                     fi
                 else
                     log_err "过滤 crontab 失败，已保留原 crontab"
+                    uninst_err=1
                 fi
             else
                 log_ok "已移除 setip 定时任务"
             fi
+        else
+            log_err "读取 crontab 失败"
+            uninst_err=1
         fi
     fi
 
@@ -18193,13 +18385,13 @@ uninstall_setip() {
             _run_no_lock_fd systemctl --no-ask-password reset-failed "setip-resume-${u_sfx}.timer" "setip-resume-${u_sfx}.service" >/dev/null 2>&1 || true
         done
     fi
-    cleanup_systemd_timers "$orig_systemd_dir" || true
+    cleanup_systemd_timers "$orig_systemd_dir" || uninst_err=1
     local unit_path="${orig_systemd_dir}/${SYSTEMD_UNIT}"
     if [ -f "$unit_path" ]; then
         if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
             _run_no_lock_fd systemctl --no-ask-password disable --now "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
         fi
-        rm -f -- "$unit_path"
+        rm -f -- "$unit_path" || uninst_err=1
         if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
             _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
         fi
@@ -18262,7 +18454,7 @@ uninstall_setip() {
         done
     fi
 
-    if [ "$uninst_err" -ne 0 ] && [ "$force_uninstall" != "1" ]; then
+    if [ "$uninst_err" -ne 0 ]; then
         log_warn "setip 卸载已完成，但部分清理步骤发生异常（请核查上方告警）"
         return 1
     fi
@@ -18289,7 +18481,7 @@ setip v${SETIP_VERSION}
   setip pf-refresh                             刷新域名转发 DNS 解析
   setip fw <add|del|toggle|list> ...           非交互管理端口限制规则 [--replace|--apply|--force|--json]
   setip pf <add|del|toggle|list> ...           非交互管理端口转发规则 [--proto|--tport|--label|--geoip|--no-probe|--apply|--force|--json]
-  setip npm <add|del|toggle|list|cf-realip|clean-includes> [--replace|--no-enable|--clean-includes|--apply|--force|--json]
+  setip npm <add|del|toggle|list|clean-includes> [--replace|--no-enable|--clean-includes|--apply|--force|--json]
                                                非交互管理 NPM 规则与清理站点 include
   setip pause [fw|pf|all] [--minutes N]        应急暂停规则
   setip resume [fw|pf|all] [--if-expired]      恢复已暂停规则
