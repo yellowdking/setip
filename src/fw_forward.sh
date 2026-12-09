@@ -2440,7 +2440,7 @@ sync_ip_lists() {
         log_info "正在联网下载 IP 名单（共 ${#download_files[@]} 个，数据源: ${eff_base_url}）..."
     fi
 
-    local dl_ok=1 url=""
+    local dl_ok=1
     local max_dl_bytes="${SETIP_MAX_IPLIST_BYTES:-4194304}"
     # shellcheck disable=SC2034
     SETIP_USED_STALE_CACHE_FALLBACK=0
