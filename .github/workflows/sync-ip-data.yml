@@ -67,6 +67,7 @@ jobs:
         env:
           INPUT_SOURCE: ${{ inputs.source || 'auto' }}
           INPUT_ALLOW_SHRINK: ${{ inputs.allow_shrink && '1' || '0' }}
+          SETIP_DATA_SIGNING_KEY: ${{ secrets.SETIP_DATA_SIGNING_KEY }}
         run: |
           extra_args=()
           if [ -f /tmp/ip-data-prev/special/china.txt ]; then
@@ -101,6 +102,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add special country cncity manifest.json
+          if [ -f manifest.json.sig ]; then
+            git add manifest.json.sig
+          fi
           src_name="$(python3 -c 'import json; print(json.load(open("manifest.json", encoding="utf-8"))["upstream"]["source"])')"
           git commit -q -m "chore(ip-data): sync GeoIP dataset (${src_name}) [skip ci]"
           git push --force "$repo_url" HEAD:refs/heads/ip-data
