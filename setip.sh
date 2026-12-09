@@ -13,15 +13,19 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.4.0"
+SETIP_VERSION="2.5.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 SETIP_BASE_URL_MIRRORS="${SETIP_BASE_URL_MIRRORS:-}"
 SETIP_GH_MIRROR="${SETIP_GH_MIRROR:-}"
 SETIP_UPDATE_SHA256_URL="${SETIP_UPDATE_SHA256_URL:-}"
-SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-4194304}"
-SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-100000}"
+SETIP_DATA_PUBKEY="${SETIP_DATA_PUBKEY:-4f71fe53510731f4ff8efb9ab40c843b3fa25c1aea6d756f57f7e211f8d47863}"
+SETIP_REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-0}"
+SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-1048576}"
+[[ "$SETIP_MAX_IPLIST_BYTES" =~ ^[1-9][0-9]*$ ]] || SETIP_MAX_IPLIST_BYTES="1048576"
+SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-25000}"
+[[ "$SETIP_MAX_IPLIST_LINES" =~ ^[1-9][0-9]*$ ]] || SETIP_MAX_IPLIST_LINES="25000"
 
 # 可通过环境变量覆盖，便于无 root 隔离测试
 SETIP_DIR="${SETIP_DIR:-/opt/geoip}"
@@ -30,6 +34,9 @@ SETIP_SYSTEMD_DIR="${SETIP_SYSTEMD_DIR:-/etc/systemd/system}"
 SETIP_SYSCTL_DIR="${SETIP_SYSCTL_DIR:-/etc/sysctl.d}"
 SETIP_LEGACY_ROOT_DIR="${SETIP_LEGACY_ROOT_DIR:-/root/geoip}"
 SETIP_NO_ROOT_CHECK="${SETIP_NO_ROOT_CHECK:-0}"
+if [ "$SETIP_NO_ROOT_CHECK" != "1" ]; then
+    unset SETIP_MOCK_NATIVE_NGINX_RUNNING SETIP_MOCK_DNS_MAP SETIP_MOCK_TCP_PROBE SETIP_MOCK_SYSTEMD_TIMERS 2>/dev/null || true
+fi
 SETIP_SKIP_DEPS="${SETIP_SKIP_DEPS:-0}"
 SETIP_SKIP_CRON="${SETIP_SKIP_CRON:-0}"
 SETIP_SKIP_SYSTEMD="${SETIP_SKIP_SYSTEMD:-0}"
@@ -3223,6 +3230,34 @@ _release_setip_lock() {
     return 0
 }
 
+# 只读共享锁（供 setip test 等只读查询避免与缓存整集切换竞争）
+_acquire_setip_shared_lock() {
+    if [ "${_SETIP_LOCK_DEPTH:-0}" -gt 0 ] || [ -n "${_SETIP_SHARED_LOCK_FD:-}" ]; then
+        return 0
+    fi
+    command -v flock >/dev/null 2>&1 || return 0
+    local lock_file="${LOCK_FILE:-${SETIP_DIR}/.setip.lock}"
+    [ -r "$lock_file" ] && [ ! -L "$lock_file" ] || return 0
+    local new_fd=""
+    if exec {new_fd}<"$lock_file" 2>/dev/null; then
+        if flock -s -w 10 "$new_fd" 2>/dev/null; then
+            _SETIP_SHARED_LOCK_FD="$new_fd"
+        else
+            exec {new_fd}<&- 2>/dev/null || true
+        fi
+    fi
+    return 0
+}
+
+_release_setip_shared_lock() {
+    if [ -n "${_SETIP_SHARED_LOCK_FD:-}" ]; then
+        flock -u "$_SETIP_SHARED_LOCK_FD" 2>/dev/null || true
+        exec {_SETIP_SHARED_LOCK_FD}<&- 2>/dev/null || true
+        _SETIP_SHARED_LOCK_FD=""
+    fi
+    return 0
+}
+
 # 回收指定起始下标之后注册的临时工作目录（确保早退 return 1 路径也不残留 /tmp 目录）
 _cleanup_work_from_index() {
     local start_idx="${1:-0}"
@@ -4401,9 +4436,22 @@ EOF
     fi
 
     if [ "$changed" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
-        _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
-        [ "$need_geoip" -eq 1 ] && _run_no_lock_fd systemctl --no-ask-password enable --now "$u_timer" >/dev/null 2>&1 || true
-        [ "$need_pf" -eq 1 ] && _run_no_lock_fd systemctl --no-ask-password enable --now "$p_timer" >/dev/null 2>&1 || true
+        if ! _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1; then
+            log_err "systemd daemon-reload 失败，无法同步定时任务"
+            return 1
+        fi
+        if [ "$need_geoip" -eq 1 ]; then
+            if ! _run_no_lock_fd systemctl --no-ask-password enable --now "$u_timer" >/dev/null 2>&1; then
+                log_err "启用 systemd 定时器失败: ${u_timer}"
+                return 1
+            fi
+        fi
+        if [ "$need_pf" -eq 1 ]; then
+            if ! _run_no_lock_fd systemctl --no-ask-password enable --now "$p_timer" >/dev/null 2>&1; then
+                log_err "启用 systemd 定时器失败: ${p_timer}"
+                return 1
+            fi
+        fi
     fi
     return 0
 }
@@ -4427,13 +4475,16 @@ sync_cron() {
     fi
 
     local use_systemd_timers=0
-    if [ "${SETIP_MOCK_SYSTEMD_TIMERS:-0}" = "1" ]; then
+    if [ "${SETIP_NO_ROOT_CHECK:-0}" = "1" ] && [ "${SETIP_MOCK_SYSTEMD_TIMERS:-0}" = "1" ]; then
         if [ "$SETIP_SKIP_SYSTEMD" != "1" ]; then
             use_systemd_timers=1
         fi
     elif ! command -v crontab >/dev/null 2>&1; then
         if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
             use_systemd_timers=1
+        elif [ "$need_geoip_cron" -eq 1 ] || [ "$need_pf_cron" -eq 1 ]; then
+            log_err "系统未安装 crontab 且无可用 systemd，无法启用定时自动更新"
+            return 1
         else
             return 0
         fi
@@ -4641,7 +4692,31 @@ collect_proxy_host_ref_map() {
             fi
         fi
 
-        if [ "${NPM_RUNTIME:-auto}" = "native" ] || [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]]; then
+        if [[ "$out_dir" == /opt/1panel/* ]]; then
+            if [ -d "/opt/1panel/apps/openresty/openresty/conf/conf.d" ]; then
+                PROXY_HOST_DIR_FOUND=1
+                for f in /opt/1panel/apps/openresty/openresty/conf/conf.d/*.conf; do
+                    [ -f "$f" ] && ph_files+=("$f")
+                done
+            fi
+            for f in /opt/1panel/www/sites/*/proxy/*.conf; do
+                if [ -f "$f" ]; then
+                    PROXY_HOST_DIR_FOUND=1
+                    ph_files+=("$f")
+                fi
+            done
+        elif [[ "$out_dir" == /www/server/* ]]; then
+            if [ -f "/www/server/nginx/conf/nginx.conf" ]; then
+                PROXY_HOST_DIR_FOUND=1
+                ph_files+=("/www/server/nginx/conf/nginx.conf")
+            fi
+            if [ -d "/www/server/panel/vhost/nginx" ]; then
+                PROXY_HOST_DIR_FOUND=1
+                for f in /www/server/panel/vhost/nginx/*.conf; do
+                    [ -f "$f" ] && ph_files+=("$f")
+                done
+            fi
+        elif [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]] || { [ "${NPM_RUNTIME:-auto}" = "native" ] && [ "$PROXY_HOST_DIR_FOUND" -eq 0 ]; }; then
             if [ -f "/etc/nginx/nginx.conf" ]; then
                 PROXY_HOST_DIR_FOUND=1
                 ph_files+=("/etc/nginx/nginx.conf")
@@ -4661,34 +4736,6 @@ collect_proxy_host_ref_map() {
             if [ -d "/etc/nginx/sites-enabled" ]; then
                 PROXY_HOST_DIR_FOUND=1
                 for f in /etc/nginx/sites-enabled/*; do
-                    [ -f "$f" ] && ph_files+=("$f")
-                done
-            fi
-        fi
-
-        if [ "${NPM_RUNTIME:-auto}" = "native" ] || [[ "$out_dir" == /opt/1panel/* ]]; then
-            if [ -d "/opt/1panel/apps/openresty/openresty/conf/conf.d" ]; then
-                PROXY_HOST_DIR_FOUND=1
-                for f in /opt/1panel/apps/openresty/openresty/conf/conf.d/*.conf; do
-                    [ -f "$f" ] && ph_files+=("$f")
-                done
-            fi
-            for f in /opt/1panel/www/sites/*/proxy/*.conf; do
-                if [ -f "$f" ]; then
-                    PROXY_HOST_DIR_FOUND=1
-                    ph_files+=("$f")
-                fi
-            done
-        fi
-
-        if [ "${NPM_RUNTIME:-auto}" = "native" ] || [[ "$out_dir" == /www/server/* ]]; then
-            if [ -f "/www/server/nginx/conf/nginx.conf" ]; then
-                PROXY_HOST_DIR_FOUND=1
-                ph_files+=("/www/server/nginx/conf/nginx.conf")
-            fi
-            if [ -d "/www/server/panel/vhost/nginx" ]; then
-                PROXY_HOST_DIR_FOUND=1
-                for f in /www/server/panel/vhost/nginx/*.conf; do
                     [ -f "$f" ] && ph_files+=("$f")
                 done
             fi
@@ -5227,13 +5274,15 @@ _warn_if_cache_stale() {
     fi
 }
 
-# 严格校验 IP 名单文件（与 engine.py 完全一致）：限制体积与行数，拒绝前导零、畸形行、< /8 超大网段、全部 12 组私网/保留/CGNAT/文档段跨界覆盖及全部 8 组境外公共 DNS 投毒段
+# 严格校验 IP 名单文件（与 engine.py 完全一致）：限制体积与行数，拒绝前导零、畸形行、< /8 超大网段、全部 15 组私网/保留/CGNAT/文档/IANA特殊段跨界覆盖及全部 8 组境外公共 DNS 投毒段
 _is_valid_ip_list_file() {
     local f="${1:-}"
     local check_canary="${2:-1}"
     [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || return 1
-    local max_bytes="${SETIP_MAX_IPLIST_BYTES:-4194304}"
-    local max_lines="${SETIP_MAX_IPLIST_LINES:-100000}"
+    local max_bytes="${SETIP_MAX_IPLIST_BYTES:-1048576}"
+    [[ "$max_bytes" =~ ^[1-9][0-9]*$ ]] || max_bytes="1048576"
+    local max_lines="${SETIP_MAX_IPLIST_LINES:-25000}"
+    [[ "$max_lines" =~ ^[1-9][0-9]*$ ]] || max_lines="25000"
     local fsize=""
     fsize="$(stat -c '%s' "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null || printf '0')"
     fsize="${fsize//[[:space:]]/}"
@@ -5243,7 +5292,9 @@ _is_valid_ip_list_file() {
     awk -v bom=$'\xef\xbb\xbf' -v chk_canary="$check_canary" -v max_ln="$max_lines" '
     BEGIN {
         valid = 0; bad = 0
-        # 12 组私网/回环/CGNAT/链路本地/文档测试/基准测试网段闭区间 [start, end]
+        max_ln = max_ln + 0
+        if (max_ln <= 0) max_ln = 25000
+        # 15 组私网/回环/CGNAT/链路本地/文档测试/基准测试/IANA 特殊段闭区间 [start, end]
         bs[1]  = 167772160;  be[1]  = 184549375   # 10.0.0.0/8
         bs[2]  = 1681915904; be[2]  = 1686110207  # 100.64.0.0/10
         bs[3]  = 2130706432; be[3]  = 2147483647  # 127.0.0.0/8
@@ -5251,11 +5302,14 @@ _is_valid_ip_list_file() {
         bs[5]  = 2886729728; be[5]  = 2887778303  # 172.16.0.0/12
         bs[6]  = 3221225472; be[6]  = 3221225727  # 192.0.0.0/24
         bs[7]  = 3221225984; be[7]  = 3221226239  # 192.0.2.0/24
-        bs[8]  = 3227017984; be[8]  = 3227018239  # 192.88.99.0/24
-        bs[9]  = 3232235520; be[9]  = 3232301055  # 192.168.0.0/16
-        bs[10] = 3323068416; be[10] = 3323199487  # 198.18.0.0/15
-        bs[11] = 3325256704; be[11] = 3325256959  # 198.51.100.0/24
-        bs[12] = 3405803776; be[12] = 3405804031  # 203.0.113.0/24
+        bs[8]  = 3223307264; be[8]  = 3223307519  # 192.31.196.0/24 (AS112-v4)
+        bs[9]  = 3224682752; be[9]  = 3224683007  # 192.52.193.0/24 (AMT)
+        bs[10] = 3227017984; be[10] = 3227018239  # 192.88.99.0/24
+        bs[11] = 3232235520; be[11] = 3232301055  # 192.168.0.0/16
+        bs[12] = 3232706560; be[12] = 3232706815  # 192.175.48.0/24 (Direct Delegation AS112)
+        bs[13] = 3323068416; be[13] = 3323199487  # 198.18.0.0/15
+        bs[14] = 3325256704; be[14] = 3325256959  # 198.51.100.0/24
+        bs[15] = 3405803776; be[15] = 3405804031  # 203.0.113.0/24
         # 8 组境外公共 DNS 金丝雀 /24 根段
         cs[1] = 16777216;   # 1.0.0.0/24
         cs[2] = 16843008;   # 1.1.1.0/24
@@ -5305,7 +5359,7 @@ _is_valid_ip_list_file() {
         net_end = net_start + span - 1
         # 排除 0.0.0.0/8 (< 1.0.0.0) 与 224.0.0.0/3 多播/保留段 (>= 224.0.0.0)
         if (net_start < 16777216 || net_end >= 3758096384) { bad = 1; exit 1 }
-        for (bi = 1; bi <= 12; bi++) {
+        for (bi = 1; bi <= 15; bi++) {
             if (net_start <= be[bi] && net_end >= bs[bi]) {
                 bad = 1
                 exit 1
@@ -5329,10 +5383,24 @@ _validate_ip_dataset_dir() {
     local d="${1:-}"
     shift || true
     [ -n "$d" ] && [ -d "$d" ] || return 1
+    local max_bytes="${SETIP_MAX_IPLIST_BYTES:-1048576}"
+    [[ "$max_bytes" =~ ^[1-9][0-9]*$ ]] || max_bytes="1048576"
+    local max_lines="${SETIP_MAX_IPLIST_LINES:-25000}"
+    [[ "$max_lines" =~ ^[1-9][0-9]*$ ]] || max_lines="25000"
+    local mf_path="" mf_sig_path=""
+    [ -f "${d}/manifest.json" ] && mf_path="${d}/manifest.json"
+    [ -f "${d}/manifest.json.sig" ] && mf_sig_path="${d}/manifest.json.sig"
     SRC_DIR="$d" \
     REQ_FILES="$*" \
-    SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-4194304}" \
-    SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-100000}" \
+    MANIFEST_FILE="$mf_path" \
+    MANIFEST_SIG_FILE="$mf_sig_path" \
+    DATA_PUBKEY="${SETIP_DATA_PUBKEY:-}" \
+    REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-0}" \
+    REQUIRE_DISJOINT_PROVINCES="${SETIP_REQUIRE_DISJOINT_PROVINCES:-0}" \
+    PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
+    ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
+    SETIP_MAX_IPLIST_BYTES="$max_bytes" \
+    SETIP_MAX_IPLIST_LINES="$max_lines" \
     run_engine_mode "validate_dataset" >/dev/null 2>&1
 }
 
@@ -5539,10 +5607,26 @@ sync_ip_lists() {
     fi
 
     local dl_ok=1
-    local max_dl_bytes="${SETIP_MAX_IPLIST_BYTES:-4194304}"
+    local max_dl_bytes="${SETIP_MAX_IPLIST_BYTES:-1048576}"
+    [[ "$max_dl_bytes" =~ ^[1-9][0-9]*$ ]] || max_dl_bytes="1048576"
     # shellcheck disable=SC2034
     SETIP_USED_STALE_CACHE_FALLBACK=0
     local -a seq_curl_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize "$max_dl_bytes" --retry 2 --connect-timeout 10 --max-time 60)
+
+    _download_ip_manifest_meta() {
+        rm -f -- "${dl_dir}/manifest.json" "${dl_dir}/manifest.json.sig" 2>/dev/null || true
+        if _run_curl_no_lock -fsSL --proto '=https' --tlsv1.2 --max-filesize 524288 --retry 1 --connect-timeout 8 --max-time 20 \
+            "${eff_base_url%/}/manifest.json" -o "${dl_dir}/manifest.json" 2>/dev/null; then
+            if [ -s "${dl_dir}/manifest.json" ]; then
+                _run_curl_no_lock -fsSL --proto '=https' --tlsv1.2 --max-filesize 4096 --retry 1 --connect-timeout 8 --max-time 15 \
+                    "${eff_base_url%/}/manifest.json.sig" -o "${dl_dir}/manifest.json.sig" 2>/dev/null || rm -f -- "${dl_dir}/manifest.json.sig" 2>/dev/null || true
+            else
+                rm -f -- "${dl_dir}/manifest.json" 2>/dev/null || true
+            fi
+        else
+            rm -f -- "${dl_dir}/manifest.json" 2>/dev/null || true
+        fi
+    }
 
     _download_ip_file_batch() {
         local _batch_ok=1 _rf="" _u=""
@@ -5589,9 +5673,11 @@ sync_ip_lists() {
 
     if ! _download_ip_file_batch "${download_files[@]}"; then
         dl_ok=0
+    else
+        _download_ip_manifest_meta
     fi
 
-    # 整集一致性预检：先将完整候选集放入独立验证目录交由 engine.py 做全量不变量与 CIDR 校验，防止单文件或跨版本混合污染缓存
+    # 整集一致性预检：先将完整候选集放入独立验证目录交由 engine.py 做清单验签、SHA-256、全量不变量与防暴增校验
     local cand_set_dir="${src_dir}/.cand_set"
     if [ "$dl_ok" -eq 1 ]; then
         rm -rf -- "$cand_set_dir" 2>/dev/null || true
@@ -5607,18 +5693,23 @@ sync_ip_lists() {
                     break
                 fi
             done
+            [ -f "${dl_dir}/manifest.json" ] && cp -a "${dl_dir}/manifest.json" "${cand_set_dir}/manifest.json" 2>/dev/null || true
+            [ -f "${dl_dir}/manifest.json.sig" ] && cp -a "${dl_dir}/manifest.json.sig" "${cand_set_dir}/manifest.json.sig" 2>/dev/null || true
         fi
-        if [ "$dl_ok" -eq 1 ] && ! _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+        if [ "$dl_ok" -eq 1 ] && ! _VALIDATE_PREV_CACHE_DIR="$CACHE_DIR" _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
             if [ "${#download_files[@]}" -lt "${#req_files[@]}" ]; then
                 log_warn "增量补拉名单与旧缓存存在版本跨度，正在全量同步整套名单..."
                 rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
                 mkdir -p "$dl_dir" "$cand_set_dir" || dl_ok=0
                 download_files=("${req_files[@]}")
                 if [ "$dl_ok" -eq 1 ] && _download_ip_file_batch "${download_files[@]}"; then
+                    _download_ip_manifest_meta
                     for rf in "${req_files[@]}"; do
                         cp -a "${dl_dir}/${rf}" "${cand_set_dir}/${rf}" || { dl_ok=0; break; }
                     done
-                    if [ "$dl_ok" -eq 1 ] && ! _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+                    [ -f "${dl_dir}/manifest.json" ] && cp -a "${dl_dir}/manifest.json" "${cand_set_dir}/manifest.json" 2>/dev/null || true
+                    [ -f "${dl_dir}/manifest.json.sig" ] && cp -a "${dl_dir}/manifest.json.sig" "${cand_set_dir}/manifest.json.sig" 2>/dev/null || true
+                    if [ "$dl_ok" -eq 1 ] && ! _VALIDATE_PREV_CACHE_DIR="$CACHE_DIR" _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
                         dl_ok=0
                     fi
                 else
@@ -5631,35 +5722,77 @@ sync_ip_lists() {
     fi
 
     if [ "$dl_ok" -eq 1 ]; then
-        mkdir -p "$CACHE_DIR" || {
+        local cache_parent=""
+        cache_parent="$(dirname "$CACHE_DIR")"
+        mkdir -p "$cache_parent" || {
             rm -rf -- "$dl_dir" "$cand_set_dir"
             return 1
         }
-        # 先把所有新文件全部暂存到同一文件系统临时文件，全部就绪后再集中原子替换
-        local -a staged_tmps=() staged_dsts=()
-        local tmp_cache="" stage_ok=1
-        for rf in "${download_files[@]}"; do
-            tmp_cache="$(mktemp "${CACHE_DIR}/.${rf}.tmp.XXXXXX")" || { stage_ok=0; break; }
-            staged_tmps+=("$tmp_cache")
-            staged_dsts+=("${CACHE_DIR}/${rf}")
-            if ! cp -a "${cand_set_dir}/${rf}" "$tmp_cache"; then
-                stage_ok=0
-                break
-            fi
-        done
+        # 整集目录级原子切换：构造完整新快照目录后以单次符号链接 rename(2) 替换 CACHE_DIR，彻底避免新旧混合半套缓存
+        local new_gen_dir="" tmp_link="" old_target="" old_real_dir="" stage_ok=1
+        new_gen_dir="$(mktemp -d "${cache_parent}/.cache_gen.XXXXXX")" || stage_ok=0
         if [ "$stage_ok" -eq 1 ]; then
-            local s_idx
-            for ((s_idx = 0; s_idx < ${#staged_tmps[@]}; s_idx++)); do
-                if ! mv -f -- "${staged_tmps[$s_idx]}" "${staged_dsts[$s_idx]}"; then
-                    stage_ok=0
-                    break
-                fi
+            chmod 0755 "$new_gen_dir" 2>/dev/null || true
+            if [ -d "$CACHE_DIR" ]; then
+                local existing_f="" existing_base=""
+                local ng_was_cache=0
+                shopt -q nullglob && ng_was_cache=1
+                shopt -s nullglob
+                for existing_f in "${CACHE_DIR%/}"/*.txt; do
+                    if [ -f "$existing_f" ] && [ ! -L "$existing_f" ]; then
+                        existing_base="$(basename "$existing_f")"
+                        if [ ! -f "${cand_set_dir}/${existing_base}" ]; then
+                            cp -a "$existing_f" "${new_gen_dir}/${existing_base}" || { stage_ok=0; break; }
+                        fi
+                    fi
+                done
+                [ "$ng_was_cache" -eq 0 ] && shopt -u nullglob
+            fi
+        fi
+        if [ "$stage_ok" -eq 1 ]; then
+            for rf in "${req_files[@]}"; do
+                cp -a "${cand_set_dir}/${rf}" "${new_gen_dir}/${rf}" || { stage_ok=0; break; }
             done
+            [ -f "${cand_set_dir}/manifest.json" ] && cp -a "${cand_set_dir}/manifest.json" "${new_gen_dir}/manifest.json" 2>/dev/null || true
+            [ -f "${cand_set_dir}/manifest.json.sig" ] && cp -a "${cand_set_dir}/manifest.json.sig" "${new_gen_dir}/manifest.json.sig" 2>/dev/null || true
+        fi
+        if [ "$stage_ok" -eq 1 ]; then
+            tmp_link="${cache_parent}/.cache_link.$$.${RANDOM}"
+            rm -f -- "$tmp_link" 2>/dev/null || true
+            if ln -s "$(basename "$new_gen_dir")" "$tmp_link"; then
+                if [ -L "$CACHE_DIR" ]; then
+                    old_target="$(readlink "$CACHE_DIR" 2>/dev/null || true)"
+                    if mv -Tf -- "$tmp_link" "$CACHE_DIR"; then
+                        if [ -n "$old_target" ] && [[ "$old_target" == .cache_gen.* ]] && [ -d "${cache_parent}/${old_target}" ]; then
+                            rm -rf -- "${cache_parent:?}/${old_target:?}" 2>/dev/null || true
+                        fi
+                    else
+                        stage_ok=0
+                    fi
+                elif [ -d "$CACHE_DIR" ]; then
+                    old_real_dir="${cache_parent}/.cache_old.$$.${RANDOM}"
+                    if mv -- "$CACHE_DIR" "$old_real_dir"; then
+                        if mv -Tf -- "$tmp_link" "$CACHE_DIR"; then
+                            rm -rf -- "$old_real_dir" 2>/dev/null || true
+                        else
+                            mv -- "$old_real_dir" "$CACHE_DIR" 2>/dev/null || true
+                            stage_ok=0
+                        fi
+                    else
+                        stage_ok=0
+                    fi
+                else
+                    mv -Tf -- "$tmp_link" "$CACHE_DIR" || stage_ok=0
+                fi
+            else
+                stage_ok=0
+            fi
         fi
         if [ "$stage_ok" -ne 1 ]; then
-            rm -f -- "${staged_tmps[@]}" 2>/dev/null || true
+            rm -f -- "${tmp_link:-}" 2>/dev/null || true
+            [ -n "$new_gen_dir" ] && rm -rf -- "$new_gen_dir" 2>/dev/null || true
             rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
-            log_err "原子更新 IP 缓存文件失败"
+            log_err "原子更新 IP 缓存目录失败"
             return 1
         fi
         for rf in "${req_files[@]}"; do
@@ -5717,6 +5850,7 @@ sync_ip_lists() {
 run_engine_mode() {
     local mode="${1:-generate}"
     SETIP_ENGINE_MODE="$mode" python3 - <<'PY'
+import base64
 import bisect
 import errno
 import hashlib
@@ -5834,7 +5968,10 @@ LOCAL_V4_NETS = [
 DOC_AND_BENCH_V4_NETS = [
     ipaddress.ip_network("192.0.0.0/24"),
     ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("192.31.196.0/24"),
+    ipaddress.ip_network("192.52.193.0/24"),
     ipaddress.ip_network("192.88.99.0/24"),
+    ipaddress.ip_network("192.175.48.0/24"),
     ipaddress.ip_network("198.18.0.0/15"),
     ipaddress.ip_network("198.51.100.0/24"),
     ipaddress.ip_network("203.0.113.0/24"),
@@ -5874,13 +6011,245 @@ META_TSV_FIELDS = (
     "pf_stale_udp",
 )
 
-MAX_IPLIST_FILE_BYTES = 4 * 1024 * 1024
-MAX_IPLIST_LINES = 100_000
+MAX_IPLIST_FILE_BYTES = 1 * 1024 * 1024
+MAX_IPLIST_LINES = 25_000
+MAX_PROVINCE_IPLIST_LINES = 10_000
+MAX_DATASET_TOTAL_LINES = 120_000
+MAX_NATIONAL_EXPAND_RATIO = 0.45
+MAX_PROVINCE_EXPAND_RATIO = 0.60
+
+_GEOIP_BOGON_SPANS = tuple(
+    sorted((int(n.network_address), int(n.broadcast_address)) for n in GEOIP_BOGON_V4_NETS)
+)
+_FOREIGN_CANARY_SPANS = tuple(
+    sorted((int(n.network_address), int(n.broadcast_address)) for n in FOREIGN_CANARY_V4_NETS)
+)
 
 _FILE_NETS_CACHE = {}
 _FILE_INTERVALS_CACHE = {}
+_FILE_META_CACHE = {}
 _FILE_WARNED_KEYS = set()
 _COLLAPSED_CACHE = {}
+
+
+def _merge_raw_intervals(spans):
+    if not spans:
+        return (), ()
+    spans.sort()
+    merged_starts = [spans[0][0]]
+    merged_ends = [spans[0][1]]
+    for s, e in spans[1:]:
+        if s <= merged_ends[-1] + 1:
+            if e > merged_ends[-1]:
+                merged_ends[-1] = e
+        else:
+            merged_starts.append(s)
+            merged_ends.append(e)
+    return tuple(merged_starts), tuple(merged_ends)
+
+
+def _intervals_to_v4_networks(starts, ends):
+    nets = []
+    for s, e in zip(starts, ends):
+        nets.extend(
+            ipaddress.summarize_address_range(
+                ipaddress.IPv4Address(s), ipaddress.IPv4Address(e)
+            )
+        )
+    return tuple(nets)
+
+
+def _intervals_ip_count(iv) -> int:
+    starts, ends = iv
+    return sum(e - s + 1 for s, e in zip(starts, ends))
+
+
+def _intervals_overlap(iv_a, iv_b) -> bool:
+    sa, ea = iv_a
+    sb, eb = iv_b
+    i = j = 0
+    na, nb = len(sa), len(sb)
+    while i < na and j < nb:
+        if ea[i] < sb[j]:
+            i += 1
+        elif eb[j] < sa[i]:
+            j += 1
+        else:
+            return True
+    return False
+
+
+def _span_overlaps_sorted(s: int, e: int, sorted_spans) -> bool:
+    for bs, be in sorted_spans:
+        if be < s:
+            continue
+        if bs > e:
+            return False
+        return True
+    return False
+
+
+def _parse_v4_cidr_fast(v: str):
+    """Fast strict IPv4 CIDR parser returning (start_int, end_int, prefixlen)."""
+    if "/" in v:
+        ip_s, pfx_s = v.split("/", 1)
+        if not pfx_s or not pfx_s.isascii() or not pfx_s.isdigit():
+            raise ValueError(f"invalid prefix: {v}")
+        if len(pfx_s) > 1 and pfx_s[0] == "0":
+            raise ValueError(f"leading zero prefix: {v}")
+        pfx = int(pfx_s)
+        if pfx < 0 or pfx > 32:
+            raise ValueError(f"prefix out of range: {v}")
+    else:
+        ip_s = v
+        pfx = 32
+    parts = ip_s.split(".")
+    if len(parts) != 4:
+        raise ValueError(f"invalid ipv4: {v}")
+    ip_int = 0
+    for oct_s in parts:
+        if (
+            not oct_s
+            or not oct_s.isascii()
+            or not oct_s.isdigit()
+            or (len(oct_s) > 1 and oct_s[0] == "0")
+        ):
+            raise ValueError(f"invalid octet: {v}")
+        val = int(oct_s)
+        if val > 255:
+            raise ValueError(f"octet out of range: {v}")
+        ip_int = (ip_int << 8) | val
+    if pfx == 0:
+        return 0, 0xFFFFFFFF, 0
+    host_mask = (1 << (32 - pfx)) - 1
+    net_int = ip_int & ~host_mask
+    return net_int, net_int | host_mask, pfx
+
+
+def _is_prohibited_geoip_v4_span(
+    start_int: int, end_int: int, prefixlen: int, check_foreign_canary: bool = True
+) -> str:
+    if prefixlen == 0:
+        return "禁止使用 /0 全网放行网段"
+    if prefixlen < 8:
+        return "禁止使用掩码小于 /8 的超大网段"
+    if start_int < V4_MIN_VALID_NET_INT:
+        return "不允许使用未指定/本网络保留段 0.0.0.0/8"
+    if end_int >= V4_MULTICAST_START_INT:
+        return "不允许使用多播/广播/保留地址段 (224.0.0.0/4, 240.0.0.0/4)"
+    if _span_overlaps_sorted(start_int, end_int, _GEOIP_BOGON_SPANS):
+        return "GeoIP 名单禁止包含私网/回环/CGNAT/文档保留网段"
+    if check_foreign_canary and _span_overlaps_sorted(
+        start_int, end_int, _FOREIGN_CANARY_SPANS
+    ):
+        return "检测到境外公共 DNS 保留网段投毒"
+    return ""
+
+
+# Pure-Python RFC 8032 Ed25519 verifier (zero external dependencies)
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_recover_x(y: int, sign: int):
+    if y >= _ED_P:
+        return None
+    x2 = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - x2) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if (x * x - x2) % _ED_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_BX = _ed_recover_x(_ED_BY, 0)
+_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
+
+
+def _ed_point_add(p1, p2):
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * _ED_D * t1 * t2) % _ED_P
+    d = (2 * z1 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed_point_mul(s: int, p):
+    q = (0, 1, 1, 0)
+    r = p
+    while s > 0:
+        if s & 1:
+            q = _ed_point_add(q, r)
+        r = _ed_point_add(r, r)
+        s >>= 1
+    return q
+
+
+def _ed_point_compress(p) -> bytes:
+    x, y, z, _ = p
+    zinv = pow(z, _ED_P - 2, _ED_P)
+    x = (x * zinv) % _ED_P
+    y = (y * zinv) % _ED_P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_point_decompress(b: bytes):
+    if len(b) != 32:
+        return None
+    y = int.from_bytes(b, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+def _parse_ed25519_bytes(raw: str, expected_len: int) -> bytes:
+    s = raw.strip()
+    if not s:
+        raise ValueError("empty key/signature")
+    if len(s) == expected_len * 2:
+        try:
+            data = bytes.fromhex(s)
+            if len(data) == expected_len:
+                return data
+        except ValueError:
+            pass
+    data = base64.b64decode(s, validate=True)
+    if len(data) != expected_len:
+        raise ValueError(f"expected {expected_len} bytes, got {len(data)}")
+    return data
+
+
+def ed25519_verify(pub: bytes, message: bytes, sig: bytes) -> bool:
+    if len(pub) != 32 or len(sig) != 64:
+        return False
+    a_pt = _ed_point_decompress(pub)
+    r_pt = _ed_point_decompress(sig[:32])
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(sig[32:], "little")
+    if s >= _ED_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pub + message).digest(), "little") % _ED_L
+    lhs = _ed_point_mul(s, _ED_B)
+    rhs = _ed_point_add(r_pt, _ed_point_mul(k, a_pt))
+    return _ed_point_compress(lhs) == _ed_point_compress(rhs)
 
 
 def _build_ip_intervals(nets, version: int):
@@ -6113,7 +6482,7 @@ def _intervals_is_subset(sub_iv, sup_iv) -> bool:
     return True
 
 
-def _validate_src_geoip_invariants(src: Path) -> None:
+def _validate_src_geoip_invariants(src: Path, require_disjoint: bool = False) -> None:
     if not src.is_dir():
         return
     p_china = src / "china.txt"
@@ -6121,19 +6490,21 @@ def _validate_src_geoip_invariants(src: Path) -> None:
     china_iv = None
     cn_iv = None
     if p_china.is_file():
-        _, china_iv = _load_file_cached(p_china, warn_invalid=False)
+        china_iv, _ = _load_file_intervals_cached(p_china)
     if p_cn.is_file():
-        _, cn_iv = _load_file_cached(p_cn, warn_invalid=False)
+        cn_iv, _ = _load_file_intervals_cached(p_cn)
     if china_iv is not None and cn_iv is not None:
         if not _intervals_is_subset(china_iv, cn_iv):
             raise SystemExit(
                 "GeoIP 名单不变量校验失败：china.txt 存在超出 cn.txt 的异常网段（疑似名单损坏或投毒）"
             )
+    seen_prov_spans = []
+    seen_prov_iv = ((), ())
     for code, name, short in PROVINCES:
         p_prov = src / f"{code}.txt"
         if not p_prov.is_file():
             continue
-        _, prov_iv = _load_file_cached(p_prov, warn_invalid=False)
+        prov_iv, _ = _load_file_intervals_cached(p_prov)
         if cn_iv is not None and not _intervals_is_subset(prov_iv, cn_iv):
             raise SystemExit(
                 f"GeoIP 名单不变量校验失败：{code}.txt ({name}/{short}) 存在超出 cn.txt 的异常网段（疑似名单投毒）"
@@ -6143,15 +6514,23 @@ def _validate_src_geoip_invariants(src: Path) -> None:
                 raise SystemExit(
                     f"GeoIP 名单不变量校验失败：{code}.txt ({name}/{short}) 存在超出 china.txt 的异常网段（疑似名单投毒）"
                 )
+        if require_disjoint:
+            if seen_prov_iv[0] and _intervals_overlap(prov_iv, seen_prov_iv):
+                raise SystemExit(
+                    f"GeoIP 名单不变量校验失败：{code}.txt ({name}/{short}) 与其他省份存在网段重叠"
+                )
+            seen_prov_spans.extend(zip(prov_iv[0], prov_iv[1]))
+            seen_prov_iv = _merge_raw_intervals(seen_prov_spans)
 
 
-def _load_file_cached(p: Path, warn_invalid: bool = True):
+def _load_file_intervals_cached(p: Path):
     stat_res = p.stat()
     max_bytes = MAX_IPLIST_FILE_BYTES
     env_mb = os.environ.get("SETIP_MAX_IPLIST_BYTES", "").strip()
     if env_mb.isdigit() and int(env_mb) > 0:
         max_bytes = int(env_mb)
-    max_lines = MAX_IPLIST_LINES
+    is_prov_file = len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt")
+    max_lines = MAX_PROVINCE_IPLIST_LINES if is_prov_file else MAX_IPLIST_LINES
     env_ml = os.environ.get("SETIP_MAX_IPLIST_LINES", "").strip()
     if env_ml.isdigit() and int(env_ml) > 0:
         max_lines = int(env_ml)
@@ -6160,21 +6539,12 @@ def _load_file_cached(p: Path, warn_invalid: bool = True):
             f"名单文件 {p.name} 体积超出安全上限 ({stat_res.st_size} > {max_bytes} bytes)"
         )
     cache_key = (str(p.resolve()), stat_res.st_mtime_ns, stat_res.st_size, max_lines)
-    cached = _FILE_NETS_CACHE.get(cache_key)
-    if cached is not None:
-        nets, warnings = cached
-        if warn_invalid and warnings and cache_key not in _FILE_WARNED_KEYS:
-            _FILE_WARNED_KEYS.add(cache_key)
-            for w in warnings:
-                print(w, file=sys.stderr)
-        return nets, _FILE_INTERVALS_CACHE[cache_key]
+    cached_iv = _FILE_INTERVALS_CACHE.get(cache_key)
+    if cached_iv is not None:
+        return cached_iv, _FILE_META_CACHE[cache_key]
 
-    region_nets = []
-    warnings = []
-    is_cn_geoip = (
-        p.name in ("china.txt", "cn.txt", "CN.txt")
-        or (len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt"))
-    )
+    raw_spans = []
+    is_cn_geoip = p.name in ("china.txt", "cn.txt", "CN.txt") or is_prov_file
     with open(p, encoding="utf-8-sig", errors="replace") as f:
         for lineno, line in enumerate(f, start=1):
             if lineno > max_lines:
@@ -6187,34 +6557,50 @@ def _load_file_cached(p: Path, warn_invalid: bool = True):
             v = cleaned_line.split("#", 1)[0].strip()
             if not v:
                 continue
+            if ":" in v:
+                raise SystemExit(
+                    f"名单文件 {p.name} 第 {lineno} 行仅允许公网 IPv4 网段: {v}"
+                )
             try:
-                n = ipaddress.ip_network(v, strict=False)
+                s_int, e_int, pfx = _parse_v4_cidr_fast(v)
             except ValueError:
                 raise SystemExit(
                     f"名单文件 {p.name} 第 {lineno} 行存在无效 CIDR 网段: {v}"
                 )
-            if n.version != 4:
-                raise SystemExit(
-                    f"名单文件 {p.name} 第 {lineno} 行仅允许公网 IPv4 网段: {v}"
-                )
-            bad_reason = _is_prohibited_geoip_v4_net(
-                n, check_foreign_canary=is_cn_geoip
+            bad_reason = _is_prohibited_geoip_v4_span(
+                s_int, e_int, pfx, check_foreign_canary=is_cn_geoip
             )
             if bad_reason:
                 raise SystemExit(
                     f"名单文件 {p.name} 第 {lineno} 行包含非法网段（{bad_reason}）: {v}"
                 )
-            region_nets.append(n)
+            raw_spans.append((s_int, e_int))
 
-    if len(region_nets) < 5:
+    valid_count = len(raw_spans)
+    if valid_count < 5:
         raise SystemExit(
-            f"名单文件 {p.name} 有效公网 IPv4 网段数异常（仅 {len(region_nets)} 条，小于安全阈值 5）"
+            f"名单文件 {p.name} 有效公网 IPv4 网段数异常（仅 {valid_count} 条，小于安全阈值 5）"
         )
-    nets_tuple = tuple(region_nets)
-    warnings_tuple = tuple(warnings)
-    intervals = _build_v4_intervals(nets_tuple)
-    _FILE_NETS_CACHE[cache_key] = (nets_tuple, warnings_tuple)
+    intervals = _merge_raw_intervals(raw_spans)
     _FILE_INTERVALS_CACHE[cache_key] = intervals
+    _FILE_META_CACHE[cache_key] = valid_count
+    return intervals, valid_count
+
+
+def _load_file_cached(p: Path, warn_invalid: bool = True):
+    intervals, _ = _load_file_intervals_cached(p)
+    stat_res = p.stat()
+    is_prov_file = len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt")
+    max_lines = MAX_PROVINCE_IPLIST_LINES if is_prov_file else MAX_IPLIST_LINES
+    env_ml = os.environ.get("SETIP_MAX_IPLIST_LINES", "").strip()
+    if env_ml.isdigit() and int(env_ml) > 0:
+        max_lines = int(env_ml)
+    cache_key = (str(p.resolve()), stat_res.st_mtime_ns, stat_res.st_size, max_lines)
+    cached = _FILE_NETS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached[0], intervals
+    nets_tuple = _intervals_to_v4_networks(intervals[0], intervals[1])
+    _FILE_NETS_CACHE[cache_key] = (nets_tuple, ())
     return nets_tuple, intervals
 
 
@@ -6226,7 +6612,7 @@ def load_file_nets(p: Path, warn_invalid: bool = True):
 def ip_in_file_nets(addr, p: Path, warn_invalid: bool = False) -> bool:
     if addr.version != 4:
         return False
-    _, (starts, ends) = _load_file_cached(p, warn_invalid=warn_invalid)
+    (starts, ends), _ = _load_file_intervals_cached(p)
     return _ip_in_intervals(addr, starts, ends)
 
 
@@ -6248,17 +6634,18 @@ def load_and_collapse(src: Path, shorts):
     if cached_collapsed is not None:
         return list(cached_collapsed)
 
-    nets = []
+    combined_spans = []
     for s in shorts:
         file_key = SHORT_TO_CODE[s]
         p = src / f"{file_key}.txt"
-        region_nets = load_file_nets(p, warn_invalid=True)
-        if len(region_nets) < 5:
+        (starts, ends), valid_count = _load_file_intervals_cached(p)
+        if valid_count < 5:
             raise SystemExit(
-                f"地区 {s} ({p.name}) 有效 IPv4 网段数异常（仅 {len(region_nets)} 条，小于安全阈值 5），中止更新"
+                f"地区 {s} ({p.name}) 有效 IPv4 网段数异常（仅 {valid_count} 条，小于安全阈值 5），中止更新"
             )
-        nets.extend(region_nets)
-    collapsed = list(ipaddress.collapse_addresses(nets))
+        combined_spans.extend(zip(starts, ends))
+    m_starts, m_ends = _merge_raw_intervals(combined_spans)
+    collapsed = list(_intervals_to_v4_networks(m_starts, m_ends))
     if len(collapsed) < 5:
         raise SystemExit(
             f"地区 {shorts} 网段数异常（仅 {len(collapsed)} 条，小于安全阈值 5），中止更新"
@@ -6586,6 +6973,8 @@ def load_json_dict(path_str: str):
 
 
 def load_mock_dns_map():
+    if os.environ.get("SETIP_NO_ROOT_CHECK", "0") != "1":
+        return {}
     raw = os.environ.get("SETIP_MOCK_DNS_MAP", "").strip()
     if not raw:
         return {}
@@ -6601,7 +6990,9 @@ def load_mock_dns_map():
             nk = normalize_domain(str(k), strict=True)
         except ValueError as exc:
             raise SystemExit(f"SETIP_MOCK_DNS_MAP 包含无效域名键 {k!r}: {exc}")
-        if isinstance(v, list):
+        if v is None:
+            items = []
+        elif isinstance(v, list):
             items = [str(item).strip() for item in v if str(item).strip()]
         else:
             sv = str(v).strip()
@@ -6667,6 +7058,9 @@ def _filter_valid_pf_ipv4s(raw_ips, context: str):
 
 
 def _getaddrinfo_ipv4_timeout(norm: str, timeout: float):
+    # RFC 6761 Section 6.4: .invalid MUST never resolve (prevents Fake-IP proxy hijacking)
+    if norm == "invalid" or norm.endswith(".invalid"):
+        raise OSError("RFC 6761 保留域名 .invalid 不可解析 (NXDOMAIN)")
     result_box = {"ips": None, "err": None}
 
     def _resolve():
@@ -7686,6 +8080,8 @@ def run_probe_dns_mode():
 
 
 def _load_mock_tcp_probe_map():
+    if os.environ.get("SETIP_NO_ROOT_CHECK", "0") != "1":
+        return {}
     raw = os.environ.get("SETIP_MOCK_TCP_PROBE", "").strip()
     result = {}
     if not raw:
@@ -8089,25 +8485,142 @@ def run_generate_mode():
         )
 
 
+def _local_name_to_manifest_rel(fname: str) -> str:
+    if fname == "china.txt":
+        return "special/china.txt"
+    if fname in ("cn.txt", "CN.txt"):
+        return "country/CN.txt"
+    if len(fname) == 10 and fname[:6].isdigit() and fname.endswith(".txt"):
+        return f"cncity/{fname}"
+    return ""
+
+
 def run_validate_dataset_mode():
     src = Path(os.environ.get("SRC_DIR", "").strip())
     if not src.is_dir():
         raise SystemExit(f"名单目录不存在: {src}")
     req_raw = os.environ.get("REQ_FILES", "").strip()
     req_files = [x for x in LIST_SPLIT_RE.split(req_raw) if x] if req_raw else []
+    manifest_file = os.environ.get("MANIFEST_FILE", "").strip()
+    manifest_sig_file = os.environ.get("MANIFEST_SIG_FILE", "").strip()
+    data_pubkey = os.environ.get("DATA_PUBKEY", "").strip()
+    require_sig = os.environ.get("REQUIRE_DATA_SIG", "0").strip() == "1"
+    require_disjoint = os.environ.get("REQUIRE_DISJOINT_PROVINCES", "0").strip() == "1"
+    prev_cache_str = os.environ.get("PREV_CACHE_DIR", "").strip()
+    allow_expansion = os.environ.get("ALLOW_EXPANSION", "0").strip() == "1"
+
+    manifest_files_meta = None
+    if manifest_file and Path(manifest_file).is_file():
+        mf_bytes = Path(manifest_file).read_bytes()
+        if len(mf_bytes) > 512 * 1024:
+            raise SystemExit("manifest.json 体积超出安全上限")
+        has_sig = bool(manifest_sig_file and Path(manifest_sig_file).is_file())
+        if has_sig or require_sig:
+            if not has_sig:
+                raise SystemExit("缺少 manifest.json.sig 签名文件")
+            if not data_pubkey:
+                raise SystemExit("未配置数据验签公钥 (DATA_PUBKEY)")
+            try:
+                pub_bytes = _parse_ed25519_bytes(data_pubkey, 32)
+                sig_bytes = _parse_ed25519_bytes(
+                    Path(manifest_sig_file).read_text(encoding="ascii", errors="strict"),
+                    64,
+                )
+            except Exception as exc:
+                raise SystemExit(f"GeoIP 清单签名格式无效: {exc}")
+            if not ed25519_verify(pub_bytes, mf_bytes, sig_bytes):
+                raise SystemExit("GeoIP 清单签名校验失败（疑似数据源被篡改）")
+        try:
+            mf_obj = json.loads(mf_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise SystemExit(f"manifest.json 解析失败: {exc}")
+        if not isinstance(mf_obj, dict) or not isinstance(mf_obj.get("files"), dict):
+            raise SystemExit("manifest.json 结构无效")
+        manifest_files_meta = mf_obj["files"]
+        if mf_obj.get("disjoint_provinces") is True:
+            require_disjoint = True
+    elif require_sig:
+        raise SystemExit("严格验签模式要求提供 manifest.json 与 manifest.json.sig")
+
+    loaded_names = set()
+    total_lines = 0
+    target_files = []
     for rf in req_files:
         p = src / rf
         if not p.is_file():
             raise SystemExit(f"缺少必需名单文件: {rf}")
-        _load_file_cached(p, warn_invalid=False)
+        if rf not in loaded_names:
+            loaded_names.add(rf)
+            target_files.append(p)
     for p in sorted(src.glob("*.txt")):
-        if not p.is_file():
+        if not p.is_file() or p.name in loaded_names:
             continue
         if p.name in ("china.txt", "cn.txt", "CN.txt") or (
             len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt")
         ):
-            _load_file_cached(p, warn_invalid=False)
-    _validate_src_geoip_invariants(src)
+            loaded_names.add(p.name)
+            target_files.append(p)
+
+    custom_ml = os.environ.get("SETIP_MAX_IPLIST_LINES", "").strip()
+    total_ceiling = (
+        max(MAX_DATASET_TOTAL_LINES, int(custom_ml) * 4)
+        if (custom_ml.isdigit() and int(custom_ml) > 0)
+        else MAX_DATASET_TOTAL_LINES
+    )
+
+    loaded_ivs = {}
+    for p in target_files:
+        if manifest_files_meta is not None:
+            rel_key = _local_name_to_manifest_rel(p.name)
+            if rel_key and rel_key in manifest_files_meta:
+                meta = manifest_files_meta[rel_key]
+                expected_sha = str(meta.get("sha256", "")).strip().lower()
+                if expected_sha:
+                    raw_b = p.read_bytes()
+                    actual_sha = hashlib.sha256(raw_b).hexdigest()
+                    if actual_sha != expected_sha:
+                        raise SystemExit(
+                            f"名单文件 {p.name} SHA-256 与 manifest.json 不一致（疑似传输损坏或投毒）"
+                        )
+                    if "bytes" in meta and int(meta["bytes"]) != len(raw_b):
+                        raise SystemExit(
+                            f"名单文件 {p.name} 字节数与 manifest.json 不一致"
+                        )
+        iv, cnt = _load_file_intervals_cached(p)
+        loaded_ivs[p.name] = iv
+        total_lines += cnt
+        if total_lines > total_ceiling:
+            raise SystemExit(
+                f"GeoIP 名单总行数超出安全上限 ({total_lines} > {total_ceiling})"
+            )
+
+    _validate_src_geoip_invariants(src, require_disjoint=require_disjoint)
+
+    if prev_cache_str and not allow_expansion:
+        prev_dir = Path(prev_cache_str)
+        if prev_dir.is_dir():
+            for fname, new_iv in loaded_ivs.items():
+                prev_p = prev_dir / fname
+                if not prev_p.is_file():
+                    continue
+                try:
+                    prev_iv, _ = _load_file_intervals_cached(prev_p)
+                except SystemExit:
+                    continue
+                prev_ips = _intervals_ip_count(prev_iv)
+                if prev_ips < 4096:
+                    continue
+                new_ips = _intervals_ip_count(new_iv)
+                max_expand = (
+                    MAX_NATIONAL_EXPAND_RATIO
+                    if fname in ("china.txt", "cn.txt", "CN.txt")
+                    else MAX_PROVINCE_EXPAND_RATIO
+                )
+                if new_ips > prev_ips * (1.0 + max_expand):
+                    grow_pct = ((new_ips / prev_ips) - 1.0) * 100.0
+                    raise SystemExit(
+                        f"名单文件 {fname} IP 总量异常暴增 (+{grow_pct:.1f}% > {max_expand * 100:.0f}%)，已中止更新"
+                    )
 
 
 def main():
@@ -10286,7 +10799,7 @@ _find_native_nginx_bin() {
 }
 
 _is_native_nginx_process_running() {
-    if [ -n "${SETIP_MOCK_NATIVE_NGINX_RUNNING:-}" ]; then
+    if [ "${SETIP_NO_ROOT_CHECK:-0}" = "1" ] && [ -n "${SETIP_MOCK_NATIVE_NGINX_RUNNING:-}" ]; then
         [ "$SETIP_MOCK_NATIVE_NGINX_RUNNING" = "1" ]
         return $?
     fi
@@ -10891,17 +11404,65 @@ for item in reversed(entries):
                 except Exception:
                     pass
     else:
+        import hashlib
         src_p = Path(src_s)
         dst_p = Path(dst_s)
-        if not src_p.is_file():
-            errs.append(f"missing file backup: {src_s}")
-            continue
+        expected_new_sha = item.get("new_sha256", "")
+        removed_snippets = item.get("removed_snippets") or []
+        orig_uid = item.get("uid", -1)
+        orig_gid = item.get("gid", -1)
+        orig_mode = item.get("mode", -1)
         tmp_name = ""
         try:
-            with tempfile.NamedTemporaryFile(dir=str(dst_p.parent), prefix=f".{dst_p.name}.rb.", delete=False) as tf:
-                tmp_name = tf.name
-            shutil.copy2(src_p, tmp_name)
-            os.replace(tmp_name, dst_p)
+            cur_st = dst_p.stat() if dst_p.is_file() else None
+            use_uid = orig_uid if isinstance(orig_uid, int) and orig_uid >= 0 else (cur_st.st_uid if cur_st else -1)
+            use_gid = orig_gid if isinstance(orig_gid, int) and orig_gid >= 0 else (cur_st.st_gid if cur_st else -1)
+            use_mode = orig_mode if isinstance(orig_mode, int) and orig_mode >= 0 else ((cur_st.st_mode & 0o7777) if cur_st else 0o644)
+
+            cur_bytes = dst_p.read_bytes() if dst_p.is_file() else b""
+            cur_sha = hashlib.sha256(cur_bytes).hexdigest() if dst_p.is_file() else ""
+            if expected_new_sha and cur_sha and cur_sha != expected_new_sha and removed_snippets:
+                # 并发编辑保护：仅补回被清理的 include 片段，保留回滚窗口内的并发修改
+                cur_text = cur_bytes.decode("utf-8", errors="surrogateescape")
+                missing = [s for s in removed_snippets if s and s not in cur_text]
+                if missing:
+                    add_block = "\n".join(missing) + "\n"
+                    rbrace = cur_text.rfind("}")
+                    if rbrace != -1:
+                        merged = cur_text[:rbrace] + ("\n" if rbrace > 0 and not cur_text[:rbrace].endswith("\n") else "") + add_block + cur_text[rbrace:]
+                    else:
+                        merged = cur_text + ("\n" if cur_text and not cur_text.endswith("\n") else "") + add_block
+                    with tempfile.NamedTemporaryFile(
+                        "w",
+                        encoding="utf-8",
+                        errors="surrogateescape",
+                        dir=str(dst_p.parent),
+                        prefix=f".{dst_p.name}.rb.",
+                        delete=False,
+                    ) as tf:
+                        tf.write(merged)
+                        tmp_name = tf.name
+                    os.chmod(tmp_name, use_mode)
+                    if use_uid >= 0 and use_gid >= 0:
+                        try:
+                            os.chown(tmp_name, use_uid, use_gid)
+                        except PermissionError:
+                            pass
+                    os.replace(tmp_name, dst_p)
+            else:
+                if not src_p.is_file():
+                    errs.append(f"missing file backup: {src_s}")
+                    continue
+                with tempfile.NamedTemporaryFile(dir=str(dst_p.parent), prefix=f".{dst_p.name}.rb.", delete=False) as tf:
+                    tmp_name = tf.name
+                shutil.copy2(src_p, tmp_name)
+                os.chmod(tmp_name, use_mode)
+                if use_uid >= 0 and use_gid >= 0:
+                    try:
+                        os.chown(tmp_name, use_uid, use_gid)
+                    except PermissionError:
+                        pass
+                os.replace(tmp_name, dst_p)
         except Exception as exc:
             if tmp_name:
                 try:
@@ -11044,20 +11605,18 @@ clean_npm_geoip_includes() {
             fi
         fi
 
-        if [ "$runtime" = "native" ] || [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]]; then
-            [ -f "/etc/nginx/nginx.conf" ] && ph_files+=("/etc/nginx/nginx.conf")
-            for f in /etc/nginx/conf.d/*.conf /etc/nginx/snippets/*.conf /etc/nginx/sites-enabled/*; do
-                [ -f "$f" ] && ph_files+=("$f")
-            done
-        fi
-        if [ "$runtime" = "native" ] || [[ "$out_dir" == /opt/1panel/* ]]; then
+        if [[ "$out_dir" == /opt/1panel/* ]]; then
             for f in /opt/1panel/apps/openresty/openresty/conf/conf.d/*.conf /opt/1panel/www/sites/*/proxy/*.conf; do
                 [ -f "$f" ] && ph_files+=("$f")
             done
-        fi
-        if [ "$runtime" = "native" ] || [[ "$out_dir" == /www/server/* ]]; then
+        elif [[ "$out_dir" == /www/server/* ]]; then
             [ -f "/www/server/nginx/conf/nginx.conf" ] && ph_files+=("/www/server/nginx/conf/nginx.conf")
             for f in /www/server/panel/vhost/nginx/*.conf; do
+                [ -f "$f" ] && ph_files+=("$f")
+            done
+        elif [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]] || { [ "$runtime" = "native" ] && [ "$has_npm_layout" -eq 0 ]; }; then
+            [ -f "/etc/nginx/nginx.conf" ] && ph_files+=("/etc/nginx/nginx.conf")
+            for f in /etc/nginx/conf.d/*.conf /etc/nginx/snippets/*.conf /etc/nginx/sites-enabled/*; do
                 [ -f "$f" ] && ph_files+=("$f")
             done
         fi
@@ -11085,6 +11644,7 @@ clean_npm_geoip_includes() {
         SETIP_INC_DB_FILES="$(printf '%s\n' "${db_files[@]+"${db_files[@]}"}")" \
         python3 - "${ph_files[@]+"${ph_files[@]}"}" <<'PY'
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -11206,6 +11766,10 @@ def _read_nginx_token(text: str, pos: int):
 
 # 字符级 Nginx 词法扫描器：严格区分引号字符串、注释与跨行语句边界，绝不误删字符串字面量内的 include 文本，完整支持跨行 include
 def strip_includes_from_text(content: str):
+    bom_prefix = ""
+    if content.startswith("\ufeff"):
+        bom_prefix = "\ufeff"
+        content = content[1:]
     n = len(content)
     spans_to_remove = []
     removed_snippets = []
@@ -11272,7 +11836,7 @@ def strip_includes_from_text(content: str):
         stmt_ready = False
 
     if not spans_to_remove:
-        return content, 0, []
+        return bom_prefix + content, 0, []
 
     pieces = []
     prev = 0
@@ -11284,7 +11848,7 @@ def strip_includes_from_text(content: str):
         prev = max(prev, e)
     if prev < n:
         pieces.append(content[prev:])
-    return "".join(pieces), len(spans_to_remove), removed_snippets
+    return bom_prefix + "".join(pieces), len(spans_to_remove), removed_snippets
 
 manifest_path = bak_dir / "manifest.json"
 manifest = []
@@ -11308,27 +11872,42 @@ try:
         if not fpath.is_file():
             continue
         raw_text = fpath.read_text(encoding="utf-8", errors="surrogateescape")
-        new_text, cnt, _ = strip_includes_from_text(raw_text)
+        new_text, cnt, removed_snips = strip_includes_from_text(raw_text)
         if cnt <= 0 or new_text == raw_text:
             continue
+        st = fpath.stat()
+        st_mode = st.st_mode & 0o7777
+        st_uid = st.st_uid
+        st_gid = st.st_gid
         bak_path = bak_dir / f"host_{idx}.bak"
         shutil.copy2(fpath, bak_path)
-        manifest.append({"kind": "file", "bak": str(bak_path), "dst": str(fpath)})
+        new_bytes = new_text.encode("utf-8", errors="surrogateescape")
+        manifest.append({
+            "kind": "file",
+            "bak": str(bak_path),
+            "dst": str(fpath),
+            "new_sha256": hashlib.sha256(new_bytes).hexdigest(),
+            "removed_snippets": removed_snips,
+            "uid": st_uid,
+            "gid": st_gid,
+            "mode": st_mode,
+        })
         flush_manifest()
-        st_mode = fpath.stat().st_mode & 0o7777
         tmp_name = ""
         try:
             with tempfile.NamedTemporaryFile(
-                "w",
-                encoding="utf-8",
-                errors="surrogateescape",
+                "wb",
                 dir=str(fpath.parent),
                 prefix=f".{fpath.name}.tmp.",
                 delete=False,
             ) as tf:
-                tf.write(new_text)
+                tf.write(new_bytes)
                 tmp_name = tf.name
             os.chmod(tmp_name, st_mode)
+            try:
+                os.chown(tmp_name, st_uid, st_gid)
+            except PermissionError:
+                pass
             os.replace(tmp_name, fpath)
         except Exception:
             if tmp_name:
@@ -15570,6 +16149,8 @@ run_ip_test() {
         detected_ssh_ports="$(detect_ssh_ports_cached 2>/dev/null || true)"
     fi
 
+    _acquire_setip_shared_lock
+    local test_rc=0
     SETIP_ENGINE_MODE="test_ip" \
     TEST_IP="$ip" \
     TEST_PORT="$port" \
@@ -15582,7 +16163,9 @@ run_ip_test() {
     ENABLE_NPM="$ENABLE_NPM" \
     NPM_ALL_PROVINCES="$NPM_ALL_PROVINCES" \
     DETECTED_SSH_PORTS="$detected_ssh_ports" \
-    run_engine_mode "test_ip"
+    run_engine_mode "test_ip" || test_rc=$?
+    _release_setip_shared_lock
+    return "$test_rc"
 }
 
 # ==================== 共享加锁 CRUD 辅助与非交互子命令 ====================
@@ -15654,7 +16237,7 @@ _cli_fail() {
     local msg="$2"
     log_err "$msg"
     if [ "$json_out" -eq 1 ]; then
-        _json_print_kv "ok:bool=false" "error=${msg}"
+        _json_print_kv "ok:bool=false" "changed:bool=false" "error=${msg}"
     fi
 }
 
@@ -17071,6 +17654,7 @@ out = {
     "includes_cleaned": int(os.environ.get("J_INC_CLEANED", "0") or 0),
     "host_includes_cleaned": int(os.environ.get("J_HOST_INC_CLEANED", "0") or 0),
     "db_includes_cleaned": int(os.environ.get("J_DB_INC_CLEANED", "0") or 0),
+    "total_include_edits": int(os.environ.get("J_HOST_INC_CLEANED", "0") or 0) + int(os.environ.get("J_DB_INC_CLEANED", "0") or 0),
 }
 for kv in sys.argv[1:]:
     if "=" not in kv:
