@@ -468,7 +468,7 @@ saw_out=0
 last_url=""
 while [ "$i" -lt "${#args[@]}" ]; do
     a="${args[$i]}"
-    if [ "$a" = "-H" ] || [ "$a" = "--header" ] || [ "$a" = "-x" ] || [ "$a" = "--proto" ] || [ "$a" = "--connect-timeout" ] || [ "$a" = "--max-time" ] || [ "$a" = "--parallel-max" ] || [ "$a" = "--retry" ] || [ "$a" = "--retry-delay" ]; then
+    if [ "$a" = "-H" ] || [ "$a" = "--header" ] || [ "$a" = "-x" ] || [ "$a" = "--proto" ] || [ "$a" = "--max-filesize" ] || [ "$a" = "--connect-timeout" ] || [ "$a" = "--max-time" ] || [ "$a" = "--parallel-max" ] || [ "$a" = "--retry" ] || [ "$a" = "--retry-delay" ]; then
         i=$((i + 2))
     elif [ "$a" = "-o" ]; then
         saw_out=1
@@ -790,6 +790,10 @@ if [ "${1:-}" = "ps" ]; then
 elif [ "${1:-}" = "inspect" ]; then
     ct="${!#}"
     if [[ "$*" == *".State.Running"* ]]; then
+        if [ "${SETIP_MOCK_NO_DOCKER:-0}" = "1" ]; then
+            printf 'false\n'
+            exit 1
+        fi
         if [ "$ct" = "npm" ] || { [ "${SETIP_MOCK_DOCKER_BROKEN_MOUNT:-0}" = "1" ] && [ "$ct" = "npm-stale" ]; }; then
             printf 'true\n'
             exit 0
@@ -2409,27 +2413,19 @@ else
     fail "存在严重错误时 setip doctor 应返回非零退出码"
 fi
 
-# -------------------- 10.8 Cloudflare Real-IP 与 NPM 零重载短路 --------------------
-printf '\n=== 10.8 NPM_CF_REALIP=yes、零重载短路与极简 npm-list 测试 ===\n'
+# -------------------- 10.8 NPM 零重载短路与极简 npm-list 测试 --------------------
+printf '\n=== 10.8 零重载短路、废弃配置项兼容与极简 npm-list 测试 ===\n'
 write_conf "yes" "no" "no" "" '    "gx|55822"' ""
-rm -f "${MOCK_STATE}/nginx_reloaded"
-"$SETIP_SH" npm cf-realip on --apply </dev/null >/dev/null
-assert_file_exists "${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf" "NPM_CF_REALIP=yes 生成 cloudflare-realip.conf"
-cf_conf_txt="$(< "${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf")"
-assert_contains "$cf_conf_txt" "set_real_ip_from 173.245.48.0/20;" "cloudflare-realip.conf 包含 CF IPv4 网段"
-assert_contains "$cf_conf_txt" "set_real_ip_from 2400:cb00::/32;" "cloudflare-realip.conf 包含 CF IPv6 网段"
-assert_contains "$cf_conf_txt" "real_ip_header CF-Connecting-IP;" "cloudflare-realip.conf 包含 real_ip_header CF-Connecting-IP;"
-
-cf_npmlist_out="$("$SETIP_SH" npm-list </dev/null 2>&1)"
-assert_contains "$cf_npmlist_out" "include /data/geoip/cloudflare-realip.conf;" "npm-list 输出 cloudflare-realip.conf 引用"
-assert_contains "$cf_npmlist_out" "[!] 开启 CF 还原需限制源站 443 仅允许 CF 回源" "npm-list 输出精简 CF 源站安全提示"
-assert_not_contains "$cf_npmlist_out" "小黄云" "npm-list 已移除冗长 Cloudflare 教程段落"
+printf 'NPM_CF_REALIP="no"\n' >> "${MOCK_SETIP_DIR}/geoip.conf"
+"$SETIP_SH" apply --npm </dev/null >/dev/null
+npmlist_out="$("$SETIP_SH" npm-list </dev/null 2>&1)"
+assert_contains "$npmlist_out" "include /data/geoip/china.conf;" "npm-list 输出内置 china.conf 引用"
+assert_not_contains "$npmlist_out" "cloudflare-realip.conf" "npm-list 已移除 Cloudflare 真实 IP 段落"
 
 rm -f "${MOCK_STATE}/nginx_reloaded"
 noop_npm_out="$("$SETIP_SH" apply --npm </dev/null 2>&1)"
 assert_contains "$noop_npm_out" "NPM 规则无变更，跳过重载" "NPM 内容未变化时触发 cmp -s 零重载短路"
 assert_file_not_exists "${MOCK_STATE}/nginx_reloaded" "NPM 零重载短路后未调用 nginx -s reload"
-"$SETIP_SH" npm cf-realip off --apply </dev/null >/dev/null
 
 # -------------------- 10.9 Sysctl 99-zzz-setip-forward.conf 与旧配置清理 --------------------
 printf '\n=== 10.9 99-zzz-setip-forward.conf 持久化与旧 99-setip-forward.conf 清理 ===\n'
@@ -2826,7 +2822,8 @@ else
 fi
 "$SETIP_SH" apply --npm </dev/null >/dev/null
 bak_cnt_after="$(find "$MOCK_SETIP_DIR" -maxdepth 1 -type d -name 'npm-rollback-backup.*' | wc -l | tr -d '[:space:]')"
-assert_eq "0" "$bak_cnt_after" "deploy_npm_confs 成功后自动清理旧 npm-rollback-backup.*"
+assert_eq "$bak_cnt" "$bak_cnt_after" "deploy_npm_confs 成功后保留失败回滚备份 npm-rollback-backup.*（最多保留 3 份）"
+rm -rf "${MOCK_SETIP_DIR}"/npm-rollback-backup.*
 sed -i 's/^NPM_ALL_PROVINCES=.*/NPM_ALL_PROVINCES="no"/' "${MOCK_SETIP_DIR}/geoip.conf"
 
 # 9) PTY SIGKILL 强杀前台后，脱离会话的看门狗自动回滚内核表并保留 .fw_unconfirmed
@@ -3082,7 +3079,7 @@ pf, fw, npm, hp = [json.loads(x) for x in sys.argv[1:5]]
 assert pf["ok"] is True and isinstance(pf["enable_pf"], bool)
 assert any(r["lport"] == "19090" and r["label"] == "--json" and isinstance(r["enabled"], bool) for r in pf["rules"])
 assert fw["ok"] is True and isinstance(fw["enable_fw"], bool)
-assert npm["ok"] is True and isinstance(npm["enable_npm"], bool) and isinstance(npm["cf_realip"], bool)
+assert npm["ok"] is True and isinstance(npm["enable_npm"], bool) and "cf_realip" not in npm
 assert hp["ok"] is True and "setip" in hp["help"]
 PY
     pass "JSON 契约统一包含 ok/布尔类型，且 --label --json 与 --help --json 处理正确"
@@ -3134,7 +3131,7 @@ import json, sys
 doc = json.loads(sys.argv[1])
 st = json.loads(sys.argv[2])
 assert any(p["resolved_ip"] == "198.51.100.10" and p["status"] == "reserved" and p["latency_ms"] is None for p in doc["probes"])
-assert st["ok"] is True and st["version"] == "2.3.1" and st["modules"]["fw"]["state"] == "active"
+assert st["ok"] is True and st["version"] == "2.4.0" and st["modules"]["fw"]["state"] == "active" and "cf_realip" not in st["modules"]["npm"]
 PY
     pass "doctor 识别 RFC 5737 保留地址 (status=reserved) 且 setip status --json 结构完整"
 else
@@ -3162,13 +3159,11 @@ assert_not_contains "$no_ngx_st" "NPM: ● 已生效" "无 nginx 时 status 不�
 write_conf "no" "no" "no" "" "" ""
 add_j1="$("$SETIP_SH" npm add gx,gd ref_grp --no-enable --json </dev/null)"
 add_j2="$("$SETIP_SH" npm add gx,gd ref_grp --replace --apply --json </dev/null)"
-"$SETIP_SH" npm cf-realip on --apply </dev/null >/dev/null
 REF_SITE_CONF="${MOCK_NPM_DATA}/nginx/proxy_host/99.conf"
 REF_SQLITE="${MOCK_NPM_DATA}/database.sqlite"
 cat > "$REF_SITE_CONF" <<'EOF'
 server {
     listen 443 ssl;
-    include /data/geoip/cloudflare-realip.conf;
     include "/data/geoip/ref_grp.conf"; # custom group
     location / { return 200 "ok"; }
 }
@@ -3180,7 +3175,7 @@ conn.execute("CREATE TABLE IF NOT EXISTS proxy_host (id INTEGER PRIMARY KEY, adv
 conn.execute("DELETE FROM proxy_host")
 conn.execute(
     "INSERT INTO proxy_host (id, advanced_config) VALUES (99, ?)",
-    ('include /data/geoip/cloudflare-realip.conf;\ninclude "/data/geoip/ref_grp.conf";\nadd_header X-Test 1;\n',),
+    ('include "/data/geoip/ref_grp.conf";\nadd_header X-Test 1;\n',),
 )
 conn.commit()
 conn.close()
@@ -3189,44 +3184,37 @@ PY
 set +e
 ret_grp_j="$("$SETIP_SH" npm toggle ref_grp off --apply --json </dev/null 2>/dev/null)"
 ret_grp_rc=$?
-ret_cf_j="$("$SETIP_SH" npm cf-realip off --apply --json </dev/null 2>/dev/null)"
-ret_cf_rc=$?
 set -e
-if [ "$ret_grp_rc" -ne 0 ] && [ "$ret_cf_rc" -ne 0 ] && python3 - "$add_j1" "$add_j2" "$ret_grp_j" "$ret_cf_j" <<'PY'; then
+if [ "$ret_grp_rc" -ne 0 ] && python3 - "$add_j1" "$add_j2" "$ret_grp_j" <<'PY'; then
 import json, sys
-a1, a2, rg, rc = [json.loads(x) for x in sys.argv[1:5]]
+a1, a2, rg = [json.loads(x) for x in sys.argv[1:4]]
 assert a1["ok"] is True and a1["enable_npm"] is False and a1["applied"] is False
 assert a2["ok"] is True and a2["enable_npm"] is True and a2["applied"] is True
 assert rg["ok"] is False and rg["applied"] is False and "ref_grp.conf" in rg["retained"]
-assert rc["ok"] is False and rc["applied"] is False and "cloudflare-realip.conf" in rc["retained"]
 PY
     pass "npm add 默认开启总开关，且被站点引用时 off --apply 诚实返回 ok=false 与 retained 列表"
 else
-    fail "npm add 或被引用 off --apply JSON 契约不符合预期 (a1=${add_j1}, a2=${add_j2}, rg=${ret_grp_j}, rc=${ret_cf_j})"
+    fail "npm add 或被引用 off --apply JSON 契约不符合预期 (a1=${add_j1}, a2=${add_j2}, rg=${ret_grp_j})"
 fi
 
 clean_del_j="$("$SETIP_SH" npm del ref_grp --clean-includes --apply --json </dev/null)"
-clean_cf_j="$("$SETIP_SH" npm cf-realip off --clean-includes --apply --json </dev/null)"
-if python3 - "$clean_del_j" "$clean_cf_j" "$REF_SITE_CONF" "$REF_SQLITE" <<'PY'; then
+if python3 - "$clean_del_j" "$REF_SITE_CONF" "$REF_SQLITE" <<'PY'; then
 import json, sqlite3, sys
 from pathlib import Path
 dj = json.loads(sys.argv[1])
-cj = json.loads(sys.argv[2])
-site_txt = Path(sys.argv[3]).read_text(encoding="utf-8")
-conn = sqlite3.connect(sys.argv[4])
+site_txt = Path(sys.argv[2]).read_text(encoding="utf-8")
+conn = sqlite3.connect(sys.argv[3])
 adv_txt = conn.execute("SELECT advanced_config FROM proxy_host WHERE id = 99").fetchone()[0]
 conn.close()
 assert dj["ok"] is True and dj["applied"] is True and dj["includes_cleaned"] == 1 and "ref_grp.conf" in dj["removed"] and "ref_grp.conf" not in dj["retained"]
-assert cj["ok"] is True and cj["applied"] is True and cj["includes_cleaned"] == 1 and "cloudflare-realip.conf" in cj["removed"] and cj["retained"] == []
-assert "ref_grp.conf" not in site_txt and "cloudflare-realip.conf" not in site_txt and 'return 200 "ok";' in site_txt
-assert "ref_grp.conf" not in adv_txt and "cloudflare-realip.conf" not in adv_txt and "add_header X-Test 1;" in adv_txt
+assert "ref_grp.conf" not in site_txt and 'return 200 "ok";' in site_txt
+assert "ref_grp.conf" not in adv_txt and "add_header X-Test 1;" in adv_txt
 PY
     pass "--clean-includes 自动移除 NPM 站点 .conf 与 database.sqlite 中的 include 引用并清理规则文件"
 else
-    fail "--clean-includes 清理站点与 SQLite include 引用失败 (dj=${clean_del_j}, cj=${clean_cf_j})"
+    fail "--clean-includes 清理站点与 SQLite include 引用失败 (dj=${clean_del_j})"
 fi
 assert_file_not_exists "${MOCK_NPM_DATA}/geoip/ref_grp.conf" "--clean-includes 删除后磁盘不再残留 ref_grp.conf"
-assert_file_not_exists "${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf" "--clean-includes 关闭后磁盘不再残留 cloudflare-realip.conf"
 rm -f "$REF_SITE_CONF" "$REF_SQLITE"
 
 # 16) v2.3.1 回归：SQLite WAL 在线备份与回滚、仅 DB 含 include 时精确计数与触发 reload、SQLite 异常禁止吞错并回滚已改站点 .conf
@@ -3319,13 +3307,231 @@ else
 fi
 rm -f "$REF_SITE_CONF" "$REF_SQLITE" "${REF_SQLITE}-wal" "${REF_SQLITE}-shm"
 
+# 17) v2.4.0 深度回归：
+#   - P1-1: SQLite 行级增量合并回滚（不整库覆盖、不丢并发新建主机与并发字段编辑，支持 locations JSON）
+#   - P1-2: 无运行中容器/Nginx 时 deploy_npm_confs 绝不提前改写磁盘
+#   - P1-3: awk 与 engine.py 校验严格对齐（全 8 个 canary、跨界 bogon 172.0.0.0/11、前导零），以及缓存不一致自动重拉自愈
+#   - P2-1: native 假 nginx 二进制或进程未运行时零重载短路不报 reloaded=1
+#   - P2-2: 词法级 include 清理（不破坏引号内字符串、支持跨行 include、保持符号链接不退化为普通文件）
+#   - P2-3: fw/pf 暂停状态下 --apply --json 返回非零与 ok=false, applied=false
+#   - P2-4: pf add --label 'int:abc' / 'true' 类型不混淆
+#   - 低危: 拒绝符号链接锁文件与日志截断
+
+# 17a: P1-1 行级增量回滚（模拟 reload 期间并发新增主机 id=205 且并发修改 id=102，回滚后均不丢失）+ locations JSON 清理
+python3 - "$REF_SQLITE" <<'PY'
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("CREATE TABLE proxy_host (id INTEGER PRIMARY KEY, advanced_config TEXT, locations TEXT)")
+locs = [{"path": "/api", "advanced_config": "include /data/geoip/loc_grp.conf;\nproxy_set_header X-Loc 1;\n"}]
+conn.execute(
+    "INSERT INTO proxy_host (id, advanced_config, locations) VALUES (102, ?, ?)",
+    ("include /data/geoip/loc_grp.conf;\nadd_header X-Orig 1;\n", json.dumps(locs)),
+)
+conn.commit()
+conn.close()
+PY
+loc_clean_j="$("$SETIP_SH" npm clean-includes loc_grp --apply --json </dev/null)"
+if python3 - "$loc_clean_j" "$REF_SQLITE" <<'PY'; then
+import json, sqlite3, sys
+j = json.loads(sys.argv[1])
+assert j["ok"] is True and j["db_includes_cleaned"] == 2
+conn = sqlite3.connect(sys.argv[2])
+adv, locs_s = conn.execute("SELECT advanced_config, locations FROM proxy_host WHERE id = 102").fetchone()
+conn.close()
+assert "loc_grp.conf" not in adv and "loc_grp.conf" not in locs_s and "X-Loc 1" in locs_s
+PY
+    pass "SQLite proxy_host.locations JSON 内的 advanced_config include 也被精确清理并计数"
+else
+    fail "SQLite locations JSON include 清理异常 (j=${loc_clean_j})"
+fi
+
+# 验证并发新建/编辑主机在行级回滚下零数据丢失（直接模拟 manifest 已生成后并发插入 id=205 + 并发编辑 id=102，再触发 _rollback_npm_include_manifest）
+RB_MANIFEST_DIR="${TEST_ROOT}/rb_merge_bak"
+mkdir -p "$RB_MANIFEST_DIR"
+python3 - "$REF_SQLITE" "$RB_MANIFEST_DIR" <<'PY'
+import json, sqlite3, sys
+from pathlib import Path
+db_p, bak_p = sys.argv[1], Path(sys.argv[2])
+conn = sqlite3.connect(db_p)
+conn.execute("UPDATE proxy_host SET advanced_config = ? WHERE id = 102", ("add_header X-Orig 1;\nadd_header X-Concurrent-Edit 2;\n",))
+conn.execute("INSERT INTO proxy_host (id, advanced_config, locations) VALUES (205, 'add_header X-NewHost 1;', '[]')")
+conn.commit()
+conn.close()
+mf = [{
+    "kind": "sqlite",
+    "dst": db_p,
+    "rows": [{
+        "table": "proxy_host",
+        "id": 102,
+        "adv_changed": True,
+        "old": "include /data/geoip/loc_grp.conf;\nadd_header X-Orig 1;\n",
+        "new": "add_header X-Orig 1;\n",
+        "removed_snippets": ["include /data/geoip/loc_grp.conf;"],
+        "loc_changed": False,
+    }],
+}]
+(bak_p / "manifest.json").write_text(json.dumps(mf), encoding="utf-8")
+PY
+if bash -c 'SETIP_LIB_ONLY=1; source "$1"; _rollback_npm_include_manifest "$2"' _ "$SETIP_SH" "$RB_MANIFEST_DIR" \
+    && python3 - "$REF_SQLITE" <<'PY'; then
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+adv102 = conn.execute("SELECT advanced_config FROM proxy_host WHERE id = 102").fetchone()[0]
+row205 = conn.execute("SELECT advanced_config FROM proxy_host WHERE id = 205").fetchone()
+conn.close()
+assert "include /data/geoip/loc_grp.conf;" in adv102 and "X-Concurrent-Edit 2" in adv102
+assert row205 is not None and "X-NewHost 1" in row205[0]
+PY
+    pass "SQLite 行级增量合并回滚保留并发新增主机与并发字段编辑（零整库覆盖丢数据）"
+else
+    fail "SQLite 行级增量合并回滚丢失了并发新增主机或并发修改"
+fi
+rm -rf "$RB_MANIFEST_DIR" "$REF_SQLITE" "${REF_SQLITE}-wal" "${REF_SQLITE}-shm"
+
+# 17b: P1-2 容器未运行时 apply --npm 不提前改写磁盘上的已有 .conf
+write_conf "yes" "no" "no" "" '    "gx|keep_grp"' ""
+"$SETIP_SH" apply --npm </dev/null >/dev/null
+assert_file_exists "${MOCK_NPM_DATA}/geoip/keep_grp.conf" "容器在线时已生成 keep_grp.conf"
+write_conf "yes" "no" "no" "" '    "gd|new_unapplied_grp"' ""
+if SETIP_MOCK_NO_DOCKER=1 "$SETIP_SH" apply --npm </dev/null >/dev/null 2>&1; then
+    fail "容器停机时 apply --npm 应返回非零"
+else
+    pass "容器停机时 apply --npm 返回非零"
+fi
+assert_file_exists "${MOCK_NPM_DATA}/geoip/keep_grp.conf" "容器停机中止部署时未误删磁盘原有 keep_grp.conf"
+assert_file_not_exists "${MOCK_NPM_DATA}/geoip/new_unapplied_grp.conf" "容器停机中止部署时未提前写入未生效的 new_unapplied_grp.conf"
+
+# 17c: P1-3 _is_valid_ip_list_file 拦截全 8 个 canary、跨界 bogon (172.0.0.0/11)、前导零，且缓存跨文件失配自动重拉自愈
+BAD_CIDR_F="${TEST_ROOT}/bad_cidr_test.txt"
+for _bad_line in "149.112.112.0/24" "208.67.220.0/24" "208.67.222.0/24" "172.0.0.0/11" "01.02.03.0/24" "1.2.3.0/08"; do
+    printf '%s\n116.10.0.0/24\n116.10.1.0/24\n116.10.2.0/24\n116.10.3.0/24\n116.20.0.0/24\n' "$_bad_line" > "$BAD_CIDR_F"
+    if bash -c 'SETIP_LIB_ONLY=1; source "$1"; _is_valid_ip_list_file "$2"' _ "$SETIP_SH" "$BAD_CIDR_F"; then
+        fail "_is_valid_ip_list_file 应拒绝非法/投毒网段: ${_bad_line}"
+    else
+        pass "_is_valid_ip_list_file 严格拒绝非法/投毒网段: ${_bad_line}"
+    fi
+done
+rm -f "$BAD_CIDR_F"
+
+# 往本地缓存 450000.txt 注入一条不在 china.txt 内的合法公网网段（模拟混合版本/投毒），验证 prefer_cache 自动自愈重拉而非卡死
+printf '91.198.174.0/24\n' >> "${MOCK_SETIP_DIR}/cache/450000.txt"
+write_conf "no" "yes" "no" "" '    "gx|55822"' ""
+if "$SETIP_SH" apply --fw --cache </dev/null >/dev/null 2>&1 && ! grep -q '91.198.174.0/24' "${MOCK_SETIP_DIR}/cache/450000.txt"; then
+    pass "本地缓存跨文件不变量失配时 prefer_cache 自动全量重拉自愈"
+else
+    fail "本地缓存跨文件不变量失配时 prefer_cache 未能自动重拉恢复"
+fi
+
+# 17d: P2-1 native 模式下恒失败假 nginx 二进制或进程未运行时，零变更 deploy 不得假报成功/reloaded=1
+FAKE_NGX_BIN="${TEST_ROOT}/fake_ngx_bin"
+mkdir -p "$FAKE_NGX_BIN"
+cat > "${FAKE_NGX_BIN}/nginx" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "${FAKE_NGX_BIN}/nginx"
+write_conf "yes" "no" "no" "" "" ""
+"$SETIP_SH" apply --npm </dev/null >/dev/null
+sed -i 's/^NPM_RUNTIME=.*/NPM_RUNTIME="native"/' "${MOCK_SETIP_DIR}/geoip.conf"
+if PATH="${FAKE_NGX_BIN}:${PATH}" SETIP_MOCK_NATIVE_NGINX_RUNNING=1 "$SETIP_SH" apply --npm </dev/null >/dev/null 2>&1; then
+    fail "假 nginx (nginx -t 恒失败) 下零变更 apply --npm 不应报成功"
+else
+    pass "假 nginx (nginx -t 恒失败) 下零变更 apply --npm 诚实返回失败"
+fi
+if PATH="${FAKE_NGX_BIN}:${PATH}" SETIP_MOCK_NATIVE_NGINX_RUNNING=0 "$SETIP_SH" apply --npm </dev/null >/dev/null 2>&1; then
+    fail "本机 Nginx 进程未运行时 native apply --npm 不应报成功"
+else
+    pass "本机 Nginx 进程未运行时 native apply --npm 诚实返回失败"
+fi
+
+# 17e: P2-2 词法级 include 清理（保留引号内文本、移除跨行 include、保持符号链接不拆断）
+write_conf "yes" "no" "no" "" '    "gx|lex_grp"' ""
+"$SETIP_SH" apply --npm </dev/null >/dev/null
+REAL_VHOST="${TEST_ROOT}/real_site_vhost.conf"
+LINK_VHOST="${MOCK_NPM_DATA}/nginx/proxy_host/188.conf"
+cat > "$REAL_VHOST" <<'EOF'
+server {
+    listen 443 ssl;
+    include
+        "/data/geoip/lex_grp.conf"
+        ; # multiline include
+    location / {
+        add_header X-Hint 'include /data/geoip/lex_grp.conf;';
+        return 200 "include /data/geoip/lex_grp.conf;";
+    }
+}
+EOF
+ln -sf "$REAL_VHOST" "$LINK_VHOST"
+lex_j="$("$SETIP_SH" npm clean-includes lex_grp --json </dev/null)"
+if [ -L "$LINK_VHOST" ] && python3 - "$lex_j" "$REAL_VHOST" <<'PY'; then
+import json, sys
+from pathlib import Path
+j = json.loads(sys.argv[1])
+txt = Path(sys.argv[2]).read_text(encoding="utf-8")
+assert j["ok"] is True and j["includes_cleaned"] == 1
+assert "# multiline include" not in txt
+assert "add_header X-Hint 'include /data/geoip/lex_grp.conf;';" in txt
+assert 'return 200 "include /data/geoip/lex_grp.conf;";' in txt
+PY
+    pass "词法级 include 清理完整保留字符串字面量、正确清理跨行 include 且保持符号链接结构"
+else
+    fail "词法级 include 清理或符号链接保护异常 (is_link=$(test -L "$LINK_VHOST" && echo 1 || echo 0), j=${lex_j})"
+fi
+rm -f "$LINK_VHOST" "$REAL_VHOST"
+
+# 17f: P2-3 & P2-4 fw/pf 暂停状态下 --apply --json 返回 ok=false/applied=false，且 pf --label 'int:abc' / 'true' 类型安全
+write_conf "no" "yes" "yes" "" '    "gx|55822"' ""
+"$SETIP_SH" apply </dev/null >/dev/null
+lbl_j1="$("$SETIP_SH" pf add 19191 198.51.100.10 80 --label 'int:abc' --json </dev/null)"
+lbl_j2="$("$SETIP_SH" pf add 19192 198.51.100.10 80 --label 'true' --json </dev/null)"
+"$SETIP_SH" pause all </dev/null >/dev/null
+set +e
+p_fw_j="$("$SETIP_SH" fw add 19193 gx --apply --json </dev/null 2>/dev/null)"
+p_fw_rc=$?
+p_pf_j="$("$SETIP_SH" pf add 19194 198.51.100.10 80 --apply --json </dev/null 2>/dev/null)"
+p_pf_rc=$?
+set -e
+"$SETIP_SH" resume all </dev/null >/dev/null
+if [ "$p_fw_rc" -ne 0 ] && [ "$p_pf_rc" -ne 0 ] && python3 - "$lbl_j1" "$lbl_j2" "$p_fw_j" "$p_pf_j" <<'PY'; then
+import json, sys
+l1, l2, fwj, pfj = [json.loads(x) for x in sys.argv[1:5]]
+assert l1["ok"] is True and l1["label"] == "int:abc" and l1["applied"] is False
+assert l2["ok"] is True and l2["label"] == "true" and isinstance(l2["label"], str)
+assert fwj["ok"] is False and fwj["applied"] is False
+assert pfj["ok"] is False and pfj["applied"] is False
+PY
+    pass "pf --label 'int:abc'/'true' 无类型混淆，且 fw/pf 暂停时 --apply --json 诚实返回 ok=false, applied=false"
+else
+    fail "pf label 类型或暂停状态 --apply --json 校验异常 (l1=${lbl_j1}, l2=${lbl_j2}, fw=${p_fw_j}, pf=${p_pf_j})"
+fi
+
+# 17g: 低危项：拒绝符号链接锁文件与符号链接日志截断
+VICTIM_F="${TEST_ROOT}/victim_keep.txt"
+printf 'IMPORTANT_DATA_DO_NOT_TRUNCATE\n' > "$VICTIM_F"
+rm -f "${MOCK_SETIP_DIR}/update.log"
+ln -sf "$VICTIM_F" "${MOCK_SETIP_DIR}/update.log"
+bash -c 'SETIP_LIB_ONLY=1; source "$1"; _truncate_log_file "$2" 1' _ "$SETIP_SH" "${MOCK_SETIP_DIR}/update.log"
+rm -f "${MOCK_SETIP_DIR}/update.log"
+assert_contains "$(< "$VICTIM_F")" "IMPORTANT_DATA_DO_NOT_TRUNCATE" "_truncate_log_file 拒绝跟随符号链接截断目标文件"
+
+rm -f "${MOCK_SETIP_DIR}/.setip.lock"
+ln -sf "$VICTIM_F" "${MOCK_SETIP_DIR}/.setip.lock"
+if "$SETIP_SH" fw add 19199 gx --json </dev/null >/dev/null 2>&1; then
+    rm -f "${MOCK_SETIP_DIR}/.setip.lock"
+    fail "并发锁为符号链接时应拒绝加锁"
+else
+    rm -f "${MOCK_SETIP_DIR}/.setip.lock"
+    pass "并发锁为符号链接时已安全拒绝加锁"
+fi
+rm -f "$VICTIM_F"
+
 # -------------------- 10.13 可选 CI 真实 nft / nginx 校验 --------------------
 if [ "${SETIP_REAL_NFT_CHECK:-0}" = "1" ] || [ "${SETIP_REAL_NGINX_CHECK:-0}" = "1" ]; then
     printf '\n=== 10.13 CI 真实 nftables 与 nginx -t 校验 ===\n'
     write_conf "yes" "yes" "yes" "1.2.3.4,2001:db8::1" '    "gx|55822,50000-50010"' '    "50000-50010|198.51.100.10|same|both|range_same"
     "51000-51002|198.51.100.20|52000-52002|tcp|range_off"'
     sed -i 's/^NPM_ALL_PROVINCES=.*/NPM_ALL_PROVINCES="yes"/' "${MOCK_SETIP_DIR}/geoip.conf"
-    "$SETIP_SH" npm cf-realip on </dev/null >/dev/null
     "$SETIP_SH" apply </dev/null >/dev/null
 
     real_prefix=()
@@ -3376,7 +3582,6 @@ http {
     fastcgi_temp_path ${REAL_NGX_DIR}/fastcgi;
     uwsgi_temp_path ${REAL_NGX_DIR}/uwsgi;
     scgi_temp_path ${REAL_NGX_DIR}/scgi;
-    include ${MOCK_NPM_DATA}/geoip/cloudflare-realip.conf;
     server {
         listen 18080;
         include ${MOCK_NPM_DATA}/geoip/gx.conf;
@@ -3385,7 +3590,7 @@ http {
 }
 EOF
         if err_out="$("${real_prefix[@]+"${real_prefix[@]}"}" "$real_nginx" -t -c "${REAL_NGX_DIR}/nginx.conf" -p "$REAL_NGX_DIR" 2>&1)"; then
-            pass "真实 nginx -t 校验 cloudflare-realip.conf + gx.conf 通过"
+            pass "真实 nginx -t 校验 gx.conf 通过"
         else
             fail "真实 nginx -t 校验失败 (${err_out})"
         fi
