@@ -185,4 +185,5 @@ python3 scripts/build.py
 python3 scripts/build.py --check
 python3 -m unittest discover -s tests -p "test_*.py" -v
 bash tests/test_setip.sh
+bash tests/test_regressions.sh   # 免网络、免 nft/nginx 的失败路径回归套件
 ```

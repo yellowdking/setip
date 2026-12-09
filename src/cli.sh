@@ -1621,6 +1621,11 @@ _cli_pf() {
                 ;;
             --label)
                 [ "$#" -ge 2 ] || { _cli_fail "$json_out" "--label 缺少参数"; return 1; }
+                # 备注名是唯一自由文本选项，若下一个 token 仍是选项（如 --label --apply），
+                # 旧实现会把它当作备注名吞掉，导致 --apply 静默失效、规则只写配置不生效
+                case "$2" in
+                    -*) _cli_fail "$json_out" "--label 缺少参数（值不能以 - 开头，疑似漏写备注名）"; return 1 ;;
+                esac
                 label="$2"; shift
                 ;;
             --tport)

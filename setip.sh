@@ -3403,7 +3403,9 @@ clear_firewall_table() {
         log_err "查询 nftables 表状态失败（权限不足或内核不支持），无法确认清空 table inet ${NFT_TABLE}"
         rc=1
     fi
-    if [ -f "$RULES_NFT" ]; then
+    # 仅在确认内核表已不存在（或删除成功）时才移除离线文件：删除失败仍删文件会制造
+    # “内核有表、磁盘无备份”的状态，随后的失败回滚分支会因此删除仍在生效的规则（fail-open）
+    if [ "$rc" -eq 0 ] && [ -f "$RULES_NFT" ]; then
         if rm -f -- "$RULES_NFT"; then
             log_info "已移除离线规则文件: ${RULES_NFT}"
         else
@@ -5499,10 +5501,12 @@ _probe_base_url_mirror() {
     }
     local max_b="${SETIP_MAX_IPLIST_BYTES:-4194304}"
     local pf="" probe_url="" probe_ok=0
+    local -a probe_files=("china.txt" "cn.txt" "450000.txt")
     for cand in "${candidates[@]}"; do
-        rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" 2>/dev/null || true
+        rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" \
+            "${probe_dir}/manifest.json" "${probe_dir}/manifest.json.sig" 2>/dev/null || true
         probe_ok=1
-        for pf in "china.txt" "cn.txt" "450000.txt"; do
+        for pf in "${probe_files[@]}"; do
             probe_url="$(_ip_list_url_for_file "$cand" "$pf")"
             local -a p_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize "$max_b" --retry 1 --connect-timeout 5 --max-time 15)
             if ! _run_curl_no_lock "${p_args[@]}" "$probe_url" -o "${probe_dir}/${pf}" 2>/dev/null || ! _is_valid_ip_list_file "${probe_dir}/${pf}"; then
@@ -5510,8 +5514,20 @@ _probe_base_url_mirror() {
                 break
             fi
         done
-        if [ "$probe_ok" -eq 1 ] && _validate_ip_dataset_dir "$probe_dir" "china.txt" "cn.txt" "450000.txt"; then
-            rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" 2>/dev/null || true
+        # 严格验签模式下必须连 manifest 一起探活：_validate_ip_dataset_dir 在 REQUIRE_DATA_SIG=1 时
+        # 发现缺少 manifest.json(.sig) 会直接判失败，导致每个候选都不可用、镜像切换永远不生效
+        if [ "$probe_ok" -eq 1 ]; then
+            if _run_curl_no_lock -fsSL --proto '=https' --tlsv1.2 --max-filesize 524288 --retry 1 --connect-timeout 5 --max-time 15 \
+                "${cand%/}/manifest.json" -o "${probe_dir}/manifest.json" 2>/dev/null && [ -s "${probe_dir}/manifest.json" ]; then
+                _run_curl_no_lock -fsSL --proto '=https' --tlsv1.2 --max-filesize 4096 --retry 1 --connect-timeout 5 --max-time 15 \
+                    "${cand%/}/manifest.json.sig" -o "${probe_dir}/manifest.json.sig" 2>/dev/null || rm -f -- "${probe_dir}/manifest.json.sig" 2>/dev/null || true
+            else
+                rm -f -- "${probe_dir}/manifest.json" 2>/dev/null || true
+            fi
+        fi
+        if [ "$probe_ok" -eq 1 ] && _validate_ip_dataset_dir "$probe_dir" "${probe_files[@]}"; then
+            rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" \
+                "${probe_dir}/manifest.json" "${probe_dir}/manifest.json.sig" 2>/dev/null || true
             if [ "$cand" != "$eff_base_url" ]; then
                 if [[ "$cand" == *metowolf* ]]; then
                     log_warn "自托管融合数据源不可用，本次临时降级使用单上游镜像: ${cand}" >&2
@@ -5523,7 +5539,8 @@ _probe_base_url_mirror() {
             return 0
         fi
     done
-    rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" 2>/dev/null || true
+    rm -f -- "${probe_dir}/china.txt" "${probe_dir}/cn.txt" "${probe_dir}/450000.txt" \
+        "${probe_dir}/manifest.json" "${probe_dir}/manifest.json.sig" 2>/dev/null || true
     printf '%s' "$eff_base_url"
     return 0
 }
@@ -8859,6 +8876,8 @@ run_python_generator() {
     PF_ONLY="$pf_only" \
     VALIDATE_RULES_SYNTAX="${VALIDATE_RULES_SYNTAX:-0}" \
     SETIP_MOCK_DNS_MAP="${SETIP_MOCK_DNS_MAP:-}" \
+    SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-1048576}" \
+    SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-25000}" \
     run_engine_mode "generate"
 }
 
@@ -8975,13 +8994,11 @@ _is_fw_blocked_by_unconfirmed() {
         return 1
     fi
     local unconfirmed_file="${FW_UNCONFIRMED_FILE:-${SETIP_DIR}/.fw_unconfirmed}"
-    [ -f "$unconfirmed_file" ] || return 1
-    local unconfirmed_hash="" cur_fw_hash=""
-    IFS= read -r unconfirmed_hash < "$unconfirmed_file" || true
-    _trim_var unconfirmed_hash
-    [ -n "$unconfirmed_hash" ] || return 1
-    cur_fw_hash="$(compute_module_hash fw 2>/dev/null || true)"
-    [ -n "$cur_fw_hash" ] && [ "$unconfirmed_hash" = "$cur_fw_hash" ]
+    # 非交互模式：只要存在未确认回滚标记就阻断，不因配置 hash 变化而解除。
+    # 否则用户在回滚后修改规则（最常见的是补 EXTRA_ALLOW 修 SSH）会让标记立即失效，
+    # 定时任务会在没有任何回滚看门狗的情况下重载规则并覆盖开机持久化文件。
+    [ -f "$unconfirmed_file" ] && return 0
+    return 1
 }
 
 # 识别防火墙端口类目标（含合法端口/端口段及手改畸形纯数字/端口段，防止误归类为 NPM 组）
@@ -9305,10 +9322,11 @@ _restore_rb_traps() {
 }
 
 _rollback_nft_before_watchdog() {
-    local has_prev="${1:-0}" prev_backup="${2:-}"
+    local has_prev="${1:-0}" prev_backup="${2:-}" existed_before="${3:-0}"
     if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
         _run_no_lock_fd nft -f "$prev_backup" >/dev/null 2>&1 || true
-    elif _nft_table_exists inet "$NFT_TABLE"; then
+    elif [ "$existed_before" -eq 0 ] && _nft_table_exists inet "$NFT_TABLE"; then
+        # 仅当本次加载前内核本无表时才清表；表原本存在说明 nft -f 事务已自行回滚，旧表仍生效，禁止删除
         _run_no_lock_fd nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
     fi
 }
@@ -9372,7 +9390,7 @@ apply_nft_with_rollback() {
     # 先仅将新规则加载至内核内存，严禁在确认 ok 前提前覆盖开机持久化文件 $RULES_NFT（防止硬重启永久锁死 SSH）
     if ! _run_no_lock_fd nft -f "$final_nft"; then
         log_err "加载 nftables 规则失败，正在恢复之前的规则..."
-        _rollback_nft_before_watchdog "$has_prev" "$prev_backup"
+        _rollback_nft_before_watchdog "$has_prev" "$prev_backup" "$table_existed_before"
         _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
         rm -rf -- "$rb_dir"
         return 1
@@ -9380,7 +9398,7 @@ apply_nft_with_rollback() {
 
     if [ "$rb_interrupted" -ne 0 ]; then
         log_warn "收到中断/断线信号，已立即回滚防火墙规则！"
-        _rollback_nft_before_watchdog "$has_prev" "$prev_backup"
+        _rollback_nft_before_watchdog "$has_prev" "$prev_backup" "$table_existed_before"
         _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
         rm -rf -- "$rb_dir"
         return 1
@@ -9809,7 +9827,7 @@ _apply_fw_only_locked() {
     if _is_fw_blocked_by_unconfirmed; then
         # shellcheck disable=SC2034
         FW_LAST_APPLY_SKIPPED_REASON="unconfirmed"
-        log_err "检测到当前防火墙配置上次未确认已回滚（${FW_UNCONFIRMED_FILE}），非交互模式下未重载防火墙表（请加 --force 或交互确认）"
+        log_err "检测到当前防火墙配置上次未确认已回滚（${FW_UNCONFIRMED_FILE}），非交互模式下未重载防火墙表（请交互执行 setip apply 确认，或加 --force 强制应用；确认成功后标记会自动清除）"
         return 1
     fi
 
@@ -12793,12 +12811,15 @@ _is_local_port_listening() {
 _is_valid_pf_label() {
     local label="${1:-}"
     [ -n "$label" ] || return 1
+    # 拒绝 Shell 元字符：备注名会被写入 geoip.conf，而配置加载器在反转义后会拒绝含 "$(" 或反引号的值，
+    # 一旦写入这类字符，之后所有命令都会因“配置文件语法异常”拒绝加载（自锁）
     case "$label" in
-        *'|'*|*$'\n'*|*$'\r'*|*$'\t'*) return 1 ;;
+        *'|'*|*'$'*|*'`'*|*'"'*|*"'"*|*'\'*|*'{'*|*'}'*|*';'*|*'#'*|*'&'*|*'<'*|*'>'*) return 1 ;;
+        *$'\n'*|*$'\r'*|*$'\t'*) return 1 ;;
+        # 显式 ASCII 控制字符范围：不用 [[:cntrl:]]，因为 C locale 下该字符类会匹配 UTF-8 高位字节，
+        # 导致中文备注名被误拒（原实现的这个判定依赖运行环境 locale）
+        *[$'\001'-$'\037']*|*$'\177'*) return 1 ;;
     esac
-    if [[ "$label" =~ [[:cntrl:]] ]]; then
-        return 1
-    fi
     if [[ "$label" =~ ^[[:space:]] ]] || [[ "$label" =~ [[:space:]]$ ]]; then
         return 1
     fi
@@ -17352,6 +17373,11 @@ _cli_pf() {
                 ;;
             --label)
                 [ "$#" -ge 2 ] || { _cli_fail "$json_out" "--label 缺少参数"; return 1; }
+                # 备注名是唯一自由文本选项，若下一个 token 仍是选项（如 --label --apply），
+                # 旧实现会把它当作备注名吞掉，导致 --apply 静默失效、规则只写配置不生效
+                case "$2" in
+                    -*) _cli_fail "$json_out" "--label 缺少参数（值不能以 - 开头，疑似漏写备注名）"; return 1 ;;
+                esac
                 label="$2"; shift
                 ;;
             --tport)

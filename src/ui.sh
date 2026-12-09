@@ -215,12 +215,15 @@ _is_local_port_listening() {
 _is_valid_pf_label() {
     local label="${1:-}"
     [ -n "$label" ] || return 1
+    # 拒绝 Shell 元字符：备注名会被写入 geoip.conf，而配置加载器在反转义后会拒绝含 "$(" 或反引号的值，
+    # 一旦写入这类字符，之后所有命令都会因“配置文件语法异常”拒绝加载（自锁）
     case "$label" in
-        *'|'*|*$'\n'*|*$'\r'*|*$'\t'*) return 1 ;;
+        *'|'*|*'$'*|*'`'*|*'"'*|*"'"*|*'\'*|*'{'*|*'}'*|*';'*|*'#'*|*'&'*|*'<'*|*'>'*) return 1 ;;
+        *$'\n'*|*$'\r'*|*$'\t'*) return 1 ;;
+        # 显式 ASCII 控制字符范围：不用 [[:cntrl:]]，因为 C locale 下该字符类会匹配 UTF-8 高位字节，
+        # 导致中文备注名被误拒（原实现的这个判定依赖运行环境 locale）
+        *[$'\001'-$'\037']*|*$'\177'*) return 1 ;;
     esac
-    if [[ "$label" =~ [[:cntrl:]] ]]; then
-        return 1
-    fi
     if [[ "$label" =~ ^[[:space:]] ]] || [[ "$label" =~ [[:space:]]$ ]]; then
         return 1
     fi

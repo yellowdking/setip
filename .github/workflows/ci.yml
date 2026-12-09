@@ -102,8 +102,8 @@ jobs:
 
       - name: Syntax check, ShellCheck & Python compile
         run: |
-          bash -n setip.sh tests/test_setip.sh
-          shellcheck -S warning setip.sh tests/test_setip.sh
+          bash -n setip.sh tests/test_setip.sh tests/test_regressions.sh
+          shellcheck -S warning setip.sh tests/test_setip.sh tests/test_regressions.sh
           python3 -m py_compile scripts/build.py scripts/sync_ip_data.py src/engine.py
 
       - name: Run Python unit tests
@@ -111,6 +111,9 @@ jobs:
 
       - name: Run automated test suite
         run: SETIP_REAL_NFT_CHECK=1 SETIP_REAL_NGINX_CHECK=1 bash tests/test_setip.sh
+
+      - name: Run regression suite (fail-open rollback, unconfirmed marker, mirror probe, label validation)
+        run: bash tests/test_regressions.sh
 
   release:
     name: Build Sync & Auto Release

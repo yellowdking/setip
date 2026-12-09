@@ -1,0 +1,9 @@
+# 统一换行符：避免 Windows 上默认 core.autocrlf=true 检出成 CRLF，
+# 导致 scripts/build.py --check 报 "CR byte detected"、bash 无法执行
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sha256 text eol=lf
