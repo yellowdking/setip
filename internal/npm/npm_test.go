@@ -1,0 +1,60 @@
+package npm
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/yellowdking/setip/internal/config"
+)
+
+func TestStripIncludesBOMQuotesCommentsAndMultiline(t *testing.T) {
+	input := "\ufeffinclude /data/geoip/gx_gd.conf;\n" +
+		"server {\n" +
+		"    # include /data/geoip/gx_gd.conf;\n" +
+		"    add_header X-Note \"include /data/geoip/gx_gd.conf;\";\n" +
+		"    include\n" +
+		"        /data/geoip/gx_gd.conf\n" +
+		"        ;\n" +
+		"    include /data/geoip/other.conf;\n" +
+		"}\n"
+
+	out, matches := StripIncludes(input, map[string]bool{"/data/geoip": true}, map[string]bool{"gx_gd.conf": true})
+	if len(matches) != 2 {
+		t.Fatalf("expected 2 matches (BOM line 1 + multiline), got %d: %+v", len(matches), matches)
+	}
+	if !strings.HasPrefix(out, "\ufeff") {
+		t.Fatalf("expected UTF-8 BOM preserved")
+	}
+	if !strings.Contains(out, "# include /data/geoip/gx_gd.conf;") {
+		t.Fatalf("commented include must be preserved")
+	}
+	if !strings.Contains(out, "add_header X-Note \"include /data/geoip/gx_gd.conf;\";") {
+		t.Fatalf("quoted string literal must be preserved")
+	}
+	if !strings.Contains(out, "include /data/geoip/other.conf;") {
+		t.Fatalf("non-target include must be preserved")
+	}
+}
+
+func TestDeployConfsRejectsEmptyOrUnmanagedGenDir(t *testing.T) {
+	cfg := config.Default()
+	cfg.NPM.Enabled = true
+	cfg.NPM.OutDir = filepath.Join(t.TempDir(), "geoip")
+	genDir := t.TempDir()
+
+	// Empty genDir rejected
+	if _, err := DeployConfs(context.Background(), cfg, genDir); err == nil {
+		t.Fatalf("expected empty genDir to be rejected")
+	}
+
+	// Unmanaged bogus.conf rejected
+	if err := os.WriteFile(filepath.Join(genDir, "bogus.conf"), []byte("deny all;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DeployConfs(context.Background(), cfg, genDir); err == nil {
+		t.Fatalf("expected unmanaged bogus.conf to be rejected")
+	}
+}
