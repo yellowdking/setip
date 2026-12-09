@@ -471,6 +471,8 @@ def check_metowolf_freshness(
         commit_dt = dt.datetime.fromisoformat(date_str.replace("Z", "+00:00"))
         now_dt = dt.datetime.now(dt.timezone.utc)
         age_days = (now_dt - commit_dt).total_seconds() / 86400.0
+        if age_days < -1.0:
+            return False, f"invalid future commit timestamp ({age_days:.1f} days; last commit {date_str})"
         if age_days > max_stale_days:
             return False, f"stale ({age_days:.1f} days > {max_stale_days} days; last commit {date_str})"
         return True, f"fresh ({age_days:.1f} days old; last commit {date_str})"

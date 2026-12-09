@@ -27,7 +27,7 @@
    - 支持域名 DNS 试解析、定时自动刷新与联动地区限制，兼容 Docker / Podman / ufw / firewalld。
 
 4. **NPM / 反代地区规则**
-   - 自动识别 Docker / Podman NPM、NPMplus、1Panel OpenResty 与原生 Nginx，生成 `.conf` 规则并校验重载，支持生成 `cloudflare-realip.conf`。
+   - 自动识别 Docker / Podman NPM、NPMplus、1Panel OpenResty 与原生 Nginx，生成 `.conf` 规则并校验重载，支持一键清理站点 `include`。
 
 5. **应急暂停、健康体检与离线测试**
    - `setip pause` / `setip resume` 支持按模块暂停与恢复（可选定时自动恢复）。
@@ -47,7 +47,7 @@
 
 1. **端口限制**：添加 / 修改 / 批量删除 / 启停单条规则、防火墙开关与策略设置
 2. **端口转发**：添加 / 修改 / 批量删除 / 启停单条规则、范围映射、联动地区限制、DNS 刷新与自动刷新开关
-3. **NPM 规则**：开关 NPM、环境检测与目录设置、443 策略、自定义组管理与启停、引用清单、全 34 省开关、Cloudflare 真实 IP
+3. **NPM 规则**：开关 NPM、环境检测与目录设置、443 策略、自定义组管理与启停、引用清单、全 34 省开关、清理站点 `include`
 4. **状态与测试**：查看状态、离线 IP 测试、查看日志、健康体检
 5. **应用与更新**：复用本地缓存应用，或联网更新 IP 库并全量应用
 6. **系统设置**：IPv4/IPv6 白名单、下载代理、定时更新、清理旧版残留、更新脚本（回退见命令行 `self-update --rollback`）、完全卸载、应急暂停/恢复
@@ -79,7 +79,6 @@ setip npm list [--json]
 setip npm add <地区> [组名] [--replace] [--no-enable] [--apply] [--force] [--json]
 setip npm del <组名|序号> [--clean-includes] [--apply] [--json]
 setip npm toggle [组名|序号] [on|off] [--clean-includes] [--apply] [--json]
-setip npm cf-realip [on|off|toggle] [--clean-includes] [--apply] [--json]
 setip npm clean-includes [组名|文件名.conf|--all] [--apply] [--json]
 setip npm-list                           # 打印 NPM 引用清单
 setip detect-npm                         # 自动检测 NPM 环境与挂载目录
@@ -159,17 +158,6 @@ include /data/geoip/gx.conf;
 
 # 允许自定义多省合并组
 include /data/geoip/gx_hb_gd.conf;
-```
-
-若站点经由 Cloudflare 代理，可开启真实 IP 还原并在站点中引入 `cloudflare-realip.conf`（建议限制源站 443 仅允许 Cloudflare 回源）：
-
-```bash
-setip npm cf-realip on --apply
-```
-
-```nginx
-include /data/geoip/cloudflare-realip.conf;
-include /data/geoip/china.conf;
 ```
 
 ---

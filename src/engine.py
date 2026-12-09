@@ -155,6 +155,9 @@ META_TSV_FIELDS = (
     "pf_stale_udp",
 )
 
+MAX_IPLIST_FILE_BYTES = 4 * 1024 * 1024
+MAX_IPLIST_LINES = 100_000
+
 _FILE_NETS_CACHE = {}
 _FILE_INTERVALS_CACHE = {}
 _FILE_WARNED_KEYS = set()
@@ -425,7 +428,19 @@ def _validate_src_geoip_invariants(src: Path) -> None:
 
 def _load_file_cached(p: Path, warn_invalid: bool = True):
     stat_res = p.stat()
-    cache_key = (str(p.resolve()), stat_res.st_mtime_ns, stat_res.st_size)
+    max_bytes = MAX_IPLIST_FILE_BYTES
+    env_mb = os.environ.get("SETIP_MAX_IPLIST_BYTES", "").strip()
+    if env_mb.isdigit() and int(env_mb) > 0:
+        max_bytes = int(env_mb)
+    max_lines = MAX_IPLIST_LINES
+    env_ml = os.environ.get("SETIP_MAX_IPLIST_LINES", "").strip()
+    if env_ml.isdigit() and int(env_ml) > 0:
+        max_lines = int(env_ml)
+    if stat_res.st_size > max_bytes:
+        raise SystemExit(
+            f"名单文件 {p.name} 体积超出安全上限 ({stat_res.st_size} > {max_bytes} bytes)"
+        )
+    cache_key = (str(p.resolve()), stat_res.st_mtime_ns, stat_res.st_size, max_lines)
     cached = _FILE_NETS_CACHE.get(cache_key)
     if cached is not None:
         nets, warnings = cached
@@ -443,6 +458,10 @@ def _load_file_cached(p: Path, warn_invalid: bool = True):
     )
     with open(p, encoding="utf-8-sig", errors="replace") as f:
         for lineno, line in enumerate(f, start=1):
+            if lineno > max_lines:
+                raise SystemExit(
+                    f"名单文件 {p.name} 行数超出安全上限 (>{max_lines} 行)"
+                )
             cleaned_line = line.lstrip("\ufffd").strip()
             if not cleaned_line or cleaned_line.startswith("#"):
                 continue
@@ -529,61 +548,6 @@ def load_and_collapse(src: Path, shorts):
     return collapsed
 
 
-def _load_cf_ip_file(p: Path, version: int, min_count: int):
-    if not p.exists():
-        raise SystemExit(f"缺少 Cloudflare IP 名单文件：{p}")
-    nets = []
-    local_nets = LOCAL_V4_NETS if version == 4 else LOCAL_V6_NETS
-    with open(p, encoding="utf-8-sig", errors="replace") as f:
-        for lineno, line in enumerate(f, start=1):
-            v = line.split("#", 1)[0].strip()
-            if not v:
-                continue
-            try:
-                net = ipaddress.ip_network(v, strict=False)
-            except ValueError:
-                raise SystemExit(
-                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行存在无效 CIDR: {v}"
-                )
-            if net.version != version:
-                raise SystemExit(
-                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行 IP 版本不匹配: {v}"
-                )
-            bad_reason = (
-                _is_prohibited_acl_v4_net(net)
-                if version == 4
-                else _is_prohibited_acl_v6_net(net)
-            )
-            if bad_reason:
-                raise SystemExit(
-                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行包含非法网段（{bad_reason}）: {v}"
-                )
-            if (
-                net.is_loopback
-                or net.is_link_local
-                or net.is_multicast
-                or net.is_unspecified
-                or net.is_reserved
-                or any(net.overlaps(ln) for ln in local_nets)
-            ):
-                raise SystemExit(
-                    f"Cloudflare 名单文件 {p.name} 第 {lineno} 行包含非公网保留网段: {v}"
-                )
-            nets.append(net)
-    collapsed = list(ipaddress.collapse_addresses(nets))
-    if len(collapsed) < min_count:
-        raise SystemExit(
-            f"Cloudflare 名单文件 {p.name} 有效 IPv{version} 网段数异常（仅 {len(collapsed)} 条，小于安全阈值 {min_count}），中止更新"
-        )
-    return collapsed
-
-
-def load_and_collapse_cf_ips(src: Path):
-    cf_v4 = _load_cf_ip_file(src / "cf-ips-v4.txt", 4, 5)
-    cf_v6 = _load_cf_ip_file(src / "cf-ips-v6.txt", 6, 3)
-    return cf_v4 + cf_v6
-
-
 def _atomic_write_text(path: Path, text: str) -> None:
     """Atomically write UTF-8 LF text to path using a temp file in the target directory."""
     target = Path(path)
@@ -616,15 +580,6 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-
-
-def write_cloudflare_realip_conf(gen_npm: Path, all_cf_nets):
-    lines = [
-        f"# GeoIP: cloudflare-realip [Cloudflare Real-IP] (collapsed: {len(all_cf_nets)} CIDRs)"
-    ]
-    lines.extend(f"set_real_ip_from {n};" for n in all_cf_nets)
-    lines.append("real_ip_header CF-Connecting-IP;")
-    _atomic_write_text(gen_npm / "cloudflare-realip.conf", "\n".join(lines) + "\n")
 
 
 def parse_extra_allow_v4_v6(extra_str: str):
@@ -2173,7 +2128,6 @@ def run_generate_mode():
     fw_enabled = parse_yes_no_env("ENABLE_FW", "yes")
     npm_enabled = parse_yes_no_env("ENABLE_NPM", "no")
     npm_all_provinces = parse_yes_no_env("NPM_ALL_PROVINCES", "yes")
-    npm_cf_realip = parse_yes_no_env("NPM_CF_REALIP", "no")
     pf_enabled = parse_yes_no_env("ENABLE_PF", "yes")
     local_allow = parse_yes_no_env("LOCAL_ALLOW", "yes")
     ipv6_drop = parse_ipv6_mode_env("drop")
@@ -2266,8 +2220,6 @@ def run_generate_mode():
                 label = "+".join(f"{SHORT_TO_NAME[s]}({s})" for s in shorts)
                 npm_tasks.append((conf_name, nets, f"[组合: {label}]"))
 
-            all_cf_nets = load_and_collapse_cf_ips(src) if npm_cf_realip else None
-
             gen_npm.mkdir(parents=True, exist_ok=True)
             generated_set = set()
             for conf_name, nets, desc in npm_tasks:
@@ -2278,11 +2230,6 @@ def run_generate_mode():
                 if fname not in generated_set:
                     generated_set.add(fname)
                     npm_generated.append(fname)
-            if all_cf_nets is not None:
-                write_cloudflare_realip_conf(gen_npm, all_cf_nets)
-                if "cloudflare-realip.conf" not in generated_set:
-                    generated_set.add("cloudflare-realip.conf")
-                    npm_generated.append("cloudflare-realip.conf")
 
         # Generate GeoIP nftables table body
         all_fw_ports = [p for _, _, ps, _ in fw_rules for p in ps]
@@ -2423,6 +2370,27 @@ def run_generate_mode():
         )
 
 
+def run_validate_dataset_mode():
+    src = Path(os.environ.get("SRC_DIR", "").strip())
+    if not src.is_dir():
+        raise SystemExit(f"名单目录不存在: {src}")
+    req_raw = os.environ.get("REQ_FILES", "").strip()
+    req_files = [x for x in LIST_SPLIT_RE.split(req_raw) if x] if req_raw else []
+    for rf in req_files:
+        p = src / rf
+        if not p.is_file():
+            raise SystemExit(f"缺少必需名单文件: {rf}")
+        _load_file_cached(p, warn_invalid=False)
+    for p in sorted(src.glob("*.txt")):
+        if not p.is_file():
+            continue
+        if p.name in ("china.txt", "cn.txt", "CN.txt") or (
+            len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt")
+        ):
+            _load_file_cached(p, warn_invalid=False)
+    _validate_src_geoip_invariants(src)
+
+
 def main():
     mode = (
         os.environ.get("SETIP_ENGINE_MODE", "generate").strip().lower()
@@ -2430,6 +2398,8 @@ def main():
     )
     if mode == "generate":
         run_generate_mode()
+    elif mode == "validate_dataset":
+        run_validate_dataset_mode()
     elif mode == "test_ip":
         run_test_ip_mode()
     elif mode == "lookup_ip_province":
