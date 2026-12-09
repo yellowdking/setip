@@ -1927,7 +1927,7 @@ menu_manage_npm() {
             ct_disp="无"
         fi
         printf '\n%s--- 3. NPM 规则 ---%s\n' "$C_CYAN" "$C_RESET"
-        printf '开关: %s | 方式: %s (%s) | 全 34 省: %s | CF 真实 IP: %s\n' "$ENABLE_NPM" "$NPM_RUNTIME" "$ct_disp" "$NPM_ALL_PROVINCES" "${NPM_CF_REALIP:-no}"
+        printf '开关: %s | 方式: %s (%s) | 全 34 省: %s\n' "$ENABLE_NPM" "$NPM_RUNTIME" "$ct_disp" "$NPM_ALL_PROVINCES"
         printf '目录: %s (前缀: %s)\n' "$NPM_OUT_DIR" "$NPM_INCLUDE_PREFIX"
         if port_exists_in_rules "443"; then
             printf '443 : %s防火墙全局限制%s\n' "$C_YELLOW" "$C_RESET"
@@ -1962,11 +1962,10 @@ menu_manage_npm() {
         printf '  6) 查看引用清单\n'
         printf '  7) 切换全 34 省生成 (当前: %s)\n' "$NPM_ALL_PROVINCES"
         printf '  8) 启停自定义组\n'
-        printf '  9) Cloudflare 真实 IP: %s\n' "${NPM_CF_REALIP:-no}"
-        printf '  10) 清理站点 include\n'
+        printf '  9) 清理站点 include\n'
         printf '  0) 返回\n'
         local act="" rc=0
-        prompt_read act "请选择 [0-10]: " "" 0 || rc=$?
+        prompt_read act "请选择 [0-9]: " "" 0 || rc=$?
         if [ "$rc" -eq 2 ]; then
             return 0
         fi
@@ -2503,32 +2502,6 @@ menu_manage_npm() {
                 fi
                 ;;
             9)
-                local prev_cf="${NPM_CF_REALIP:-no}"
-                if [ "$prev_cf" = "yes" ]; then
-                    NPM_CF_REALIP="no"
-                else
-                    NPM_CF_REALIP="yes"
-                fi
-                if ! _ui_save_config; then
-                    NPM_CF_REALIP="$prev_cf"
-                    continue
-                fi
-                log_ok "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
-                if [ "$NPM_CF_REALIP" = "no" ] && find_proxy_host_refs "cloudflare-realip.conf" >/dev/null 2>&1; then
-                    if prompt_confirm "同步移除站点 cloudflare-realip.conf 引用？ [Y/n]: " y; then
-                        if ! clean_npm_geoip_includes "cloudflare-realip.conf"; then
-                            log_warn "清理站点 cloudflare-realip.conf 引用失败"
-                        fi
-                    fi
-                fi
-                if [ "$ENABLE_NPM" = "yes" ]; then
-                    CONFIG_DIRTY=1
-                    prompt_apply_modules npm || true
-                else
-                    set_last_notice ok "Cloudflare 真实 IP: ${NPM_CF_REALIP}（NPM 未开启）"
-                fi
-                ;;
-            10)
                 local inc_target=""
                 rc=0
                 prompt_read inc_target "目标规则名或 all（如 gx_gd / china.conf / all，q 取消）: " "" 1 || rc=$?
