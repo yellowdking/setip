@@ -546,12 +546,16 @@ _atomic_install_file() {
     local src="$1"
     local dst="$2"
     local mode="${3:-0644}"
+    if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+        log_err "原子写入失败：目标路径为目录: ${dst}"
+        return 1
+    fi
     local dst_dir="" dst_base="" tmp_f=""
     dst_dir="$(dirname "$dst")"
     dst_base="$(basename "$dst")"
     [ -d "$dst_dir" ] || mkdir -p "$dst_dir" || return 1
     tmp_f="$(mktemp "${dst_dir}/.${dst_base}.tmp.XXXXXX")" || return 1
-    if ! cp -f -- "$src" "$tmp_f" || ! chmod "$mode" "$tmp_f" || ! mv -f -- "$tmp_f" "$dst"; then
+    if ! cp -f -- "$src" "$tmp_f" || ! chmod "$mode" "$tmp_f" || ! mv -Tf -- "$tmp_f" "$dst"; then
         rm -f -- "$tmp_f" 2>/dev/null || true
         return 1
     fi
@@ -571,19 +575,34 @@ _apply_pf_nft_payload() {
         log_err "端口转发 nftables 规则语法预检失败，已中止应用"
         return 1
     }
-    local prev_pf_existed=0 prev_pf_bak="${work_dir}/prev_pf.nft"
-    if _nft_table_exists ip "$PF_NFT_TABLE" && [ -s "$PF_NFT" ]; then
-        if ! cp -a "$PF_NFT" "$prev_pf_bak"; then
-            log_err "备份现有端口转发内核规则失败，已中止应用"
+    local prev_pf_existed=0 prev_pf_bak="${work_dir}/prev_pf.nft" prev_pf_live_raw="${work_dir}/prev_pf_live.nft"
+    if _nft_table_exists ip "$PF_NFT_TABLE"; then
+        prev_pf_existed=1
+        # 优先从内核实时导出正在生效的转发表，避免磁盘 $PF_NFT 缺失/陈旧导致误删生效表或回滚旧规则
+        if _run_no_lock_fd nft list table ip "$PF_NFT_TABLE" > "$prev_pf_live_raw" 2>/dev/null && [ -s "$prev_pf_live_raw" ]; then
+            if ! _wrap_nft_atomic_table ip "$PF_NFT_TABLE" "$prev_pf_live_raw" "$prev_pf_bak"; then
+                log_err "封装现有端口转发内核表快照失败，已中止应用"
+                return 1
+            fi
+        elif [ -s "$PF_NFT" ]; then
+            if ! cp -a "$PF_NFT" "$prev_pf_bak"; then
+                log_err "备份现有端口转发内核规则失败，已中止应用"
+                return 1
+            fi
+        else
+            log_err "内核表 table ip ${PF_NFT_TABLE} 正在生效，但无法导出快照且无有效磁盘规则备份，已中止应用"
             return 1
         fi
-        prev_pf_existed=1
     fi
     # 同步备份已落盘的规则与 DNS 状态：备份失败立即中止，绝不把备份失败误判为“文件原本不存在”
     local prev_pf_file_bak="${work_dir}/prev_pf_file.nft"
     local prev_pf_state_bak="${work_dir}/prev_pf_state.json"
     local had_pf_file=0 had_pf_state=0
     if [ -e "$PF_NFT" ]; then
+        if [ -d "$PF_NFT" ] && [ ! -L "$PF_NFT" ]; then
+            log_err "端口转发规则路径异常（为目录）: ${PF_NFT}"
+            return 1
+        fi
         if ! cp -a "$PF_NFT" "$prev_pf_file_bak"; then
             log_err "备份现有端口转发规则文件失败 (${PF_NFT})，已中止应用"
             return 1
@@ -591,12 +610,21 @@ _apply_pf_nft_payload() {
         had_pf_file=1
     fi
     if [ -e "$PF_DNS_STATE" ]; then
+        if [ -d "$PF_DNS_STATE" ] && [ ! -L "$PF_DNS_STATE" ]; then
+            log_err "端口转发 DNS 状态路径异常（为目录）: ${PF_DNS_STATE}"
+            return 1
+        fi
         if ! cp -a "$PF_DNS_STATE" "$prev_pf_state_bak"; then
             log_err "备份现有端口转发 DNS 状态失败 (${PF_DNS_STATE})，已中止应用"
             return 1
         fi
         had_pf_state=1
     fi
+    local prev_ip_fwd=""
+    if [ -r /proc/sys/net/ipv4/ip_forward ]; then
+        prev_ip_fwd="$(tr -d '[:space:]' < /proc/sys/net/ipv4/ip_forward 2>/dev/null || true)"
+    fi
+    local sysctl_applied=0 compat_applied=0
     _run_no_lock_fd nft -f "$final_pf_nft" || {
         log_err "加载端口转发 nftables 规则失败"
         return 1
@@ -607,23 +635,48 @@ _apply_pf_nft_payload() {
         _atomic_install_file "$out_pf_dns_state" "$PF_DNS_STATE" 0644 || post_err=1
     fi
     if [ "$post_err" -eq 0 ]; then
-        sync_forward_sysctl 1 || post_err=1
+        if sync_forward_sysctl 1; then
+            sysctl_applied=1
+        else
+            post_err=1
+        fi
     fi
     if [ "$post_err" -eq 0 ]; then
-        sync_pf_forward_compat 1 || post_err=1
+        if sync_pf_forward_compat 1; then
+            compat_applied=1
+        else
+            post_err=1
+        fi
     fi
     if [ "$post_err" -eq 0 ] && [ "$sync_systemd_flag" = "1" ]; then
         sync_systemd || post_err=1
     fi
     if [ "$post_err" -ne 0 ]; then
-        log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE} 与已落盘文件"
-        if [ "$prev_pf_existed" -eq 1 ] && [ -s "$prev_pf_bak" ]; then
-            if ! _run_no_lock_fd nft -f "$prev_pf_bak" >/dev/null 2>&1; then
-                log_err "回滚内核端口转发表失败 (table ip ${PF_NFT_TABLE})"
+        log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE}、磁盘文件与网络副作用"
+        if [ "$prev_pf_existed" -eq 1 ]; then
+            if [ -s "$prev_pf_bak" ]; then
+                if ! _run_no_lock_fd nft -f "$prev_pf_bak" >/dev/null 2>&1; then
+                    log_err "回滚内核端口转发表失败 (table ip ${PF_NFT_TABLE})"
+                fi
+            else
+                log_err "缺少有效内核转发表快照，已保留当前 table ip ${PF_NFT_TABLE} 不予删除"
             fi
         else
             if ! _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE" >/dev/null 2>&1; then
                 log_err "回滚清理内核端口转发表失败 (table ip ${PF_NFT_TABLE})"
+            fi
+        fi
+        if [ "$compat_applied" -eq 1 ] && [ "$prev_pf_existed" -eq 0 ]; then
+            if ! sync_pf_forward_compat 0; then
+                log_err "回滚清理转发兼容规则 (DOCKER-USER/firewalld) 失败"
+            fi
+        fi
+        if [ "$sysctl_applied" -eq 1 ] && [ "$prev_pf_existed" -eq 0 ]; then
+            if ! sync_forward_sysctl 0; then
+                log_err "回滚清理转发 sysctl 配置失败"
+            fi
+            if [ "$prev_ip_fwd" = "0" ] && [ "${SETIP_SKIP_SYSCTL:-0}" != "1" ] && [ -w /proc/sys/net/ipv4/ip_forward ]; then
+                printf '0\n' > /proc/sys/net/ipv4/ip_forward 2>/dev/null || log_err "回滚恢复 ip_forward=0 失败"
             fi
         fi
         if [ "$had_pf_file" -eq 1 ]; then
@@ -4026,6 +4079,7 @@ _apply_fw_only_locked() {
     local -a fw_state_kv=("APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp")
     [ -n "${PENDING_DATA_TS:-}" ] && fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
     write_applied_state_field "${fw_state_kv[@]}" || return 1
+    PENDING_DATA_TS=""
     save_fw_last_good || return 1
     invalidate_session_caches || true
     if [ -z "$(get_dirty_modules)" ]; then
@@ -4128,6 +4182,7 @@ _apply_npm_only_locked() {
         local -a npm_state_kv=("APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp")
         [ -n "${PENDING_DATA_TS:-}" ] && npm_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
         write_applied_state_field "${npm_state_kv[@]}" || return 1
+        PENDING_DATA_TS=""
     else
         write_applied_state_field "APPLIED_NPM_HASH" "" "APPLIED_NPM_CACHE_HASH" "" || return 1
     fi
@@ -4256,6 +4311,7 @@ _apply_all_locked_impl() {
         local -a fw_state_kv=("APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp")
     [ -n "${PENDING_DATA_TS:-}" ] && fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
     write_applied_state_field "${fw_state_kv[@]}" || return 1
+    PENDING_DATA_TS=""
         save_fw_last_good || return 1
     fi
 
@@ -4370,8 +4426,14 @@ _apply_all_locked_impl() {
             npm_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
             if [ "$npm_failed" -eq 0 ]; then
                 local -a npm_all_kv=("APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp")
-                [ -n "${PENDING_DATA_TS:-}" ] && npm_all_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+                # 仅当 NPM 实际开启并成功重载时才推进 APPLIED_DATA_TS；避免 FW 被跳过且 NPM 关闭时错误推进基线
+                if [ "$ENABLE_NPM" = "yes" ] && [ "${NPM_LAST_DEPLOY_RELOADED:-0}" -eq 1 ] && [ -n "${PENDING_DATA_TS:-}" ]; then
+                    npm_all_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+                fi
                 write_applied_state_field "${npm_all_kv[@]}" || npm_failed=1
+                if [ "$npm_failed" -eq 0 ] && [ "$ENABLE_NPM" = "yes" ] && [ "${NPM_LAST_DEPLOY_RELOADED:-0}" -eq 1 ]; then
+                    PENDING_DATA_TS=""
+                fi
             fi
         else
             write_applied_state_field "APPLIED_NPM_HASH" "" "APPLIED_NPM_CACHE_HASH" "" || npm_failed=1
@@ -4395,8 +4457,10 @@ _apply_all_locked_impl() {
 }
 
 _apply_all_locked() {
+    PENDING_DATA_TS=""
     local rc=0
     _apply_all_locked_impl "$@" || rc=$?
+    PENDING_DATA_TS=""
     _truncate_log_file "${LOG_FILE:-}" 500
     return "$rc"
 }

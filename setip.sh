@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.4"
+SETIP_VERSION="2.5.5"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -549,7 +549,7 @@ escape_conf_val() {
     local bt='`'
     v="${v//$'\r'/}"
     v="${v//$'\n'/}"
-    if [[ "$v" != *\\* && "$v" != *\"* && "$v" != *\$* && "$v" != *"$bt"* ]]; then
+    if [[ "$v" != *\\* && "$v" != *\"* && "$v" != *\$* && "$v" != *"$bt"* && "$v" != *$'\t'* ]]; then
         printf '%s' "$v"
         return 0
     fi
@@ -558,6 +558,7 @@ escape_conf_val() {
         ch="${v:i:1}"
         case "$ch" in
             \\|\"|\$|"$bt") out+="\\${ch}" ;;
+            $'\t') out+='\t' ;;
             *) out+="$ch" ;;
         esac
     done
@@ -746,12 +747,19 @@ _parse_quoted_conf_token() {
                 _pq_next="${_pq_in:_pq_i:1}"
                 case "$_pq_next" in
                     \\|\"|\$|"$_pq_bt") _pq_out+="$_pq_next" ;;
+                    t) _pq_out+=$'\t' ;;
                     *) _pq_out+="\\${_pq_next}" ;;
                 esac
             elif [ "$_pq_ch" = '"' ]; then
                 _pq_closed=1
                 _pq_i=$((_pq_i + 1))
                 break
+            elif [ "$_pq_ch" = "$_pq_bt" ]; then
+                # 拒绝未转义的反引号命令替换
+                return 1
+            elif [ "$_pq_ch" = '$' ] && [ $((_pq_i + 1)) -lt "$_pq_len" ] && [ "${_pq_in:_pq_i+1:1}" = '(' ]; then
+                # 拒绝未转义的 $(...) 命令替换（save_config 会将其转义为 \$(，可安全往返）
+                return 1
             else
                 _pq_out+="$_pq_ch"
             fi
@@ -850,7 +858,9 @@ _source_conf_file_safe() {
                     break
                 fi
                 # 拦截恶意命令替换或控制字符字面量污染关键标量字段
-                if [[ "$_scf_val" == *'$('* || "$_scf_val" == *'`'* || "$_scf_val" == *[[:cntrl:]]* ]]; then
+                # 拦截非法控制字符（允许已转义的 \t 制表符与字面 \$( / \` 往返）
+                local _scf_no_tab="${_scf_val//$'\t'/}"
+                if [[ "$_scf_no_tab" == *[[:cntrl:]]* ]]; then
                     _scf_parse_err=1
                     break
                 fi
@@ -885,7 +895,9 @@ _source_conf_file_safe() {
                     _scf_parse_err=1
                     break
                 fi
-                if [[ "$_scf_val" == *'$('* || "$_scf_val" == *'`'* || "$_scf_val" == *[[:cntrl:]]* ]]; then
+                # 拦截非法控制字符（允许已转义的 \t 制表符与字面 \$( / \` 往返）
+                local _scf_no_tab="${_scf_val//$'\t'/}"
+                if [[ "$_scf_no_tab" == *[[:cntrl:]]* ]]; then
                     _scf_parse_err=1
                     break
                 fi
@@ -938,6 +950,36 @@ _source_conf_file_safe() {
     ENABLE_PF="${ENABLE_PF-yes}"
     PF_DNS_CRON="${PF_DNS_CRON-yes}"
     ENABLE_CRON="${ENABLE_CRON-yes}"
+
+    # 标量值域语义校验：拒绝拼写错误（如 ENABLE_FW="maybe"）静默退化为关闭防火墙
+    local _chk_bool=""
+    for _chk_bool in "$ENABLE_NPM" "$NPM_ALL_PROVINCES" "$ENABLE_FW" "$LOCAL_ALLOW" "$ENABLE_SSH_ROLLBACK" "$ENABLE_PF" "$PF_DNS_CRON" "$ENABLE_CRON"; do
+        case "$_chk_bool" in
+            yes|no) ;;
+            *)
+                _reset_config_defaults
+                return 1
+                ;;
+        esac
+    done
+    case "$NPM_RUNTIME" in
+        auto|docker|podman|native) ;;
+        *)
+            _reset_config_defaults
+            return 1
+            ;;
+    esac
+    case "$IPV6_MODE" in
+        drop|ignore|allow) ;;
+        *)
+            _reset_config_defaults
+            return 1
+            ;;
+    esac
+    if ! [[ "$SSH_ROLLBACK_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+        _reset_config_defaults
+        return 1
+    fi
     CRON_SCHEDULE="${CRON_SCHEDULE-30 4 * * 2}"
     return 0
 }
@@ -3764,12 +3806,16 @@ _atomic_install_file() {
     local src="$1"
     local dst="$2"
     local mode="${3:-0644}"
+    if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+        log_err "原子写入失败：目标路径为目录: ${dst}"
+        return 1
+    fi
     local dst_dir="" dst_base="" tmp_f=""
     dst_dir="$(dirname "$dst")"
     dst_base="$(basename "$dst")"
     [ -d "$dst_dir" ] || mkdir -p "$dst_dir" || return 1
     tmp_f="$(mktemp "${dst_dir}/.${dst_base}.tmp.XXXXXX")" || return 1
-    if ! cp -f -- "$src" "$tmp_f" || ! chmod "$mode" "$tmp_f" || ! mv -f -- "$tmp_f" "$dst"; then
+    if ! cp -f -- "$src" "$tmp_f" || ! chmod "$mode" "$tmp_f" || ! mv -Tf -- "$tmp_f" "$dst"; then
         rm -f -- "$tmp_f" 2>/dev/null || true
         return 1
     fi
@@ -3789,19 +3835,34 @@ _apply_pf_nft_payload() {
         log_err "端口转发 nftables 规则语法预检失败，已中止应用"
         return 1
     }
-    local prev_pf_existed=0 prev_pf_bak="${work_dir}/prev_pf.nft"
-    if _nft_table_exists ip "$PF_NFT_TABLE" && [ -s "$PF_NFT" ]; then
-        if ! cp -a "$PF_NFT" "$prev_pf_bak"; then
-            log_err "备份现有端口转发内核规则失败，已中止应用"
+    local prev_pf_existed=0 prev_pf_bak="${work_dir}/prev_pf.nft" prev_pf_live_raw="${work_dir}/prev_pf_live.nft"
+    if _nft_table_exists ip "$PF_NFT_TABLE"; then
+        prev_pf_existed=1
+        # 优先从内核实时导出正在生效的转发表，避免磁盘 $PF_NFT 缺失/陈旧导致误删生效表或回滚旧规则
+        if _run_no_lock_fd nft list table ip "$PF_NFT_TABLE" > "$prev_pf_live_raw" 2>/dev/null && [ -s "$prev_pf_live_raw" ]; then
+            if ! _wrap_nft_atomic_table ip "$PF_NFT_TABLE" "$prev_pf_live_raw" "$prev_pf_bak"; then
+                log_err "封装现有端口转发内核表快照失败，已中止应用"
+                return 1
+            fi
+        elif [ -s "$PF_NFT" ]; then
+            if ! cp -a "$PF_NFT" "$prev_pf_bak"; then
+                log_err "备份现有端口转发内核规则失败，已中止应用"
+                return 1
+            fi
+        else
+            log_err "内核表 table ip ${PF_NFT_TABLE} 正在生效，但无法导出快照且无有效磁盘规则备份，已中止应用"
             return 1
         fi
-        prev_pf_existed=1
     fi
     # 同步备份已落盘的规则与 DNS 状态：备份失败立即中止，绝不把备份失败误判为“文件原本不存在”
     local prev_pf_file_bak="${work_dir}/prev_pf_file.nft"
     local prev_pf_state_bak="${work_dir}/prev_pf_state.json"
     local had_pf_file=0 had_pf_state=0
     if [ -e "$PF_NFT" ]; then
+        if [ -d "$PF_NFT" ] && [ ! -L "$PF_NFT" ]; then
+            log_err "端口转发规则路径异常（为目录）: ${PF_NFT}"
+            return 1
+        fi
         if ! cp -a "$PF_NFT" "$prev_pf_file_bak"; then
             log_err "备份现有端口转发规则文件失败 (${PF_NFT})，已中止应用"
             return 1
@@ -3809,12 +3870,21 @@ _apply_pf_nft_payload() {
         had_pf_file=1
     fi
     if [ -e "$PF_DNS_STATE" ]; then
+        if [ -d "$PF_DNS_STATE" ] && [ ! -L "$PF_DNS_STATE" ]; then
+            log_err "端口转发 DNS 状态路径异常（为目录）: ${PF_DNS_STATE}"
+            return 1
+        fi
         if ! cp -a "$PF_DNS_STATE" "$prev_pf_state_bak"; then
             log_err "备份现有端口转发 DNS 状态失败 (${PF_DNS_STATE})，已中止应用"
             return 1
         fi
         had_pf_state=1
     fi
+    local prev_ip_fwd=""
+    if [ -r /proc/sys/net/ipv4/ip_forward ]; then
+        prev_ip_fwd="$(tr -d '[:space:]' < /proc/sys/net/ipv4/ip_forward 2>/dev/null || true)"
+    fi
+    local sysctl_applied=0 compat_applied=0
     _run_no_lock_fd nft -f "$final_pf_nft" || {
         log_err "加载端口转发 nftables 规则失败"
         return 1
@@ -3825,23 +3895,48 @@ _apply_pf_nft_payload() {
         _atomic_install_file "$out_pf_dns_state" "$PF_DNS_STATE" 0644 || post_err=1
     fi
     if [ "$post_err" -eq 0 ]; then
-        sync_forward_sysctl 1 || post_err=1
+        if sync_forward_sysctl 1; then
+            sysctl_applied=1
+        else
+            post_err=1
+        fi
     fi
     if [ "$post_err" -eq 0 ]; then
-        sync_pf_forward_compat 1 || post_err=1
+        if sync_pf_forward_compat 1; then
+            compat_applied=1
+        else
+            post_err=1
+        fi
     fi
     if [ "$post_err" -eq 0 ] && [ "$sync_systemd_flag" = "1" ]; then
         sync_systemd || post_err=1
     fi
     if [ "$post_err" -ne 0 ]; then
-        log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE} 与已落盘文件"
-        if [ "$prev_pf_existed" -eq 1 ] && [ -s "$prev_pf_bak" ]; then
-            if ! _run_no_lock_fd nft -f "$prev_pf_bak" >/dev/null 2>&1; then
-                log_err "回滚内核端口转发表失败 (table ip ${PF_NFT_TABLE})"
+        log_err "端口转发规则配套持久化或内核转发配置失败，正在回滚 table ip ${PF_NFT_TABLE}、磁盘文件与网络副作用"
+        if [ "$prev_pf_existed" -eq 1 ]; then
+            if [ -s "$prev_pf_bak" ]; then
+                if ! _run_no_lock_fd nft -f "$prev_pf_bak" >/dev/null 2>&1; then
+                    log_err "回滚内核端口转发表失败 (table ip ${PF_NFT_TABLE})"
+                fi
+            else
+                log_err "缺少有效内核转发表快照，已保留当前 table ip ${PF_NFT_TABLE} 不予删除"
             fi
         else
             if ! _run_no_lock_fd nft delete table ip "$PF_NFT_TABLE" >/dev/null 2>&1; then
                 log_err "回滚清理内核端口转发表失败 (table ip ${PF_NFT_TABLE})"
+            fi
+        fi
+        if [ "$compat_applied" -eq 1 ] && [ "$prev_pf_existed" -eq 0 ]; then
+            if ! sync_pf_forward_compat 0; then
+                log_err "回滚清理转发兼容规则 (DOCKER-USER/firewalld) 失败"
+            fi
+        fi
+        if [ "$sysctl_applied" -eq 1 ] && [ "$prev_pf_existed" -eq 0 ]; then
+            if ! sync_forward_sysctl 0; then
+                log_err "回滚清理转发 sysctl 配置失败"
+            fi
+            if [ "$prev_ip_fwd" = "0" ] && [ "${SETIP_SKIP_SYSCTL:-0}" != "1" ] && [ -w /proc/sys/net/ipv4/ip_forward ]; then
+                printf '0\n' > /proc/sys/net/ipv4/ip_forward 2>/dev/null || log_err "回滚恢复 ip_forward=0 失败"
             fi
         fi
         if [ "$had_pf_file" -eq 1 ]; then
@@ -10171,6 +10266,7 @@ _apply_fw_only_locked() {
     local -a fw_state_kv=("APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp")
     [ -n "${PENDING_DATA_TS:-}" ] && fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
     write_applied_state_field "${fw_state_kv[@]}" || return 1
+    PENDING_DATA_TS=""
     save_fw_last_good || return 1
     invalidate_session_caches || true
     if [ -z "$(get_dirty_modules)" ]; then
@@ -10273,6 +10369,7 @@ _apply_npm_only_locked() {
         local -a npm_state_kv=("APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp")
         [ -n "${PENDING_DATA_TS:-}" ] && npm_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
         write_applied_state_field "${npm_state_kv[@]}" || return 1
+        PENDING_DATA_TS=""
     else
         write_applied_state_field "APPLIED_NPM_HASH" "" "APPLIED_NPM_CACHE_HASH" "" || return 1
     fi
@@ -10401,6 +10498,7 @@ _apply_all_locked_impl() {
         local -a fw_state_kv=("APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp")
     [ -n "${PENDING_DATA_TS:-}" ] && fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
     write_applied_state_field "${fw_state_kv[@]}" || return 1
+    PENDING_DATA_TS=""
         save_fw_last_good || return 1
     fi
 
@@ -10515,8 +10613,14 @@ _apply_all_locked_impl() {
             npm_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
             if [ "$npm_failed" -eq 0 ]; then
                 local -a npm_all_kv=("APPLIED_NPM_HASH" "$npm_hash" "APPLIED_NPM_CACHE_HASH" "$npm_cache_fp")
-                [ -n "${PENDING_DATA_TS:-}" ] && npm_all_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+                # 仅当 NPM 实际开启并成功重载时才推进 APPLIED_DATA_TS；避免 FW 被跳过且 NPM 关闭时错误推进基线
+                if [ "$ENABLE_NPM" = "yes" ] && [ "${NPM_LAST_DEPLOY_RELOADED:-0}" -eq 1 ] && [ -n "${PENDING_DATA_TS:-}" ]; then
+                    npm_all_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+                fi
                 write_applied_state_field "${npm_all_kv[@]}" || npm_failed=1
+                if [ "$npm_failed" -eq 0 ] && [ "$ENABLE_NPM" = "yes" ] && [ "${NPM_LAST_DEPLOY_RELOADED:-0}" -eq 1 ]; then
+                    PENDING_DATA_TS=""
+                fi
             fi
         else
             write_applied_state_field "APPLIED_NPM_HASH" "" "APPLIED_NPM_CACHE_HASH" "" || npm_failed=1
@@ -10540,8 +10644,10 @@ _apply_all_locked_impl() {
 }
 
 _apply_all_locked() {
+    PENDING_DATA_TS=""
     local rc=0
     _apply_all_locked_impl "$@" || rc=$?
+    PENDING_DATA_TS=""
     _truncate_log_file "${LOG_FILE:-}" 500
     return "$rc"
 }
@@ -11107,8 +11213,12 @@ _restore_npm_backup() {
     done
     for _rb_src in ${bak_files[@]+"${bak_files[@]}"}; do
         _rb_base="$(basename "$_rb_src")"
-        _rb_tmp="${target_out_dir}/.${_rb_base}.restore.$$"
-        if ! cp -a "$_rb_src" "$_rb_tmp" || ! mv -f -- "$_rb_tmp" "${target_out_dir}/${_rb_base}"; then
+        if [ -L "${target_out_dir}/${_rb_base}" ] || [ -d "${target_out_dir}/${_rb_base}" ]; then
+            log_err "安全校验失败：NPM 回滚目标为符号链接或目录: ${target_out_dir}/${_rb_base}"
+            return 1
+        fi
+        _rb_tmp="$(mktemp "${target_out_dir}/.${_rb_base}.restore.XXXXXX")" || return 1
+        if ! cp -P -p -- "$_rb_src" "$_rb_tmp" || ! mv -Tf -- "$_rb_tmp" "${target_out_dir}/${_rb_base}"; then
             rm -f -- "$_rb_tmp" 2>/dev/null || true
             return 1
         fi
@@ -11534,10 +11644,15 @@ deploy_npm_confs() {
         local -a staged_dests=()
         for nf in "${new_files[@]}"; do
             nf_base="$(basename "$nf")"
-            tmp_stage="${target_out_dir}/.${nf_base}.tmp.$$"
+            if [ -L "${target_out_dir}/${nf_base}" ] || [ -d "${target_out_dir}/${nf_base}" ]; then
+                log_err "安全校验失败：NPM 部署目标为符号链接或目录: ${target_out_dir}/${nf_base}"
+                stage_err=1
+                break
+            fi
+            tmp_stage="$(mktemp "${target_out_dir}/.${nf_base}.tmp.XXXXXX")" || { stage_err=1; break; }
             staged_tmps+=("$tmp_stage")
             staged_dests+=("${target_out_dir}/${nf_base}")
-            if ! install -m 0644 "$nf" "$tmp_stage"; then
+            if ! cp -f -- "$nf" "$tmp_stage" || ! chmod 0644 "$tmp_stage"; then
                 stage_err=1
                 break
             fi
@@ -11545,7 +11660,7 @@ deploy_npm_confs() {
         if [ "$stage_err" -eq 0 ]; then
             local idx
             for ((idx = 0; idx < ${#staged_tmps[@]}; idx++)); do
-                if ! mv -f -- "${staged_tmps[$idx]}" "${staged_dests[$idx]}"; then
+                if ! mv -Tf -- "${staged_tmps[$idx]}" "${staged_dests[$idx]}"; then
                     stage_err=1
                     break
                 fi
@@ -11590,6 +11705,9 @@ deploy_npm_confs() {
         NPM_LAST_RETAINED_CONFS=()
         return 1
     else
+        _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
+            "NPM/Nginx 运行环境异常或重载中断 (rc=${reload_rc})，正在自动回滚 ${target_out_dir} ..." \
+            "已回滚到之前的 NPM 规则文件，请检查 NPM/Nginx 运行状态"
         [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
         NPM_LAST_REMOVED_CONFS=()
         NPM_LAST_RETAINED_CONFS=()
@@ -12018,7 +12136,12 @@ clean_npm_geoip_includes() {
             elif [[ "$norm_name" != *.conf ]]; then
                 norm_name="${norm_name}.conf"
             fi
-            [[ "$norm_name" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] && _inc_target_map["$norm_name"]=1
+            if [[ "$norm_name" =~ ^[A-Za-z0-9_.-]+\.conf$ ]]; then
+                _inc_target_map["$norm_name"]=1
+            else
+                log_err "无效的 include 清理目标名称: ${arg}"
+                return 1
+            fi
         fi
     done
 
@@ -17907,13 +18030,15 @@ PY
                 return 1
             fi
 
-            local i pfr lp th tp pr lb st exact_hit=0
+            local i pfr lp th tp pr lb st exact_hit=0 exact_idx=-1 existing_label=""
             for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
                 pfr="${PF_RULES[$i]}"
                 [ -z "${pfr//[[:space:]]/}" ] && continue
                 _parse_pf_rule "$pfr" lp th tp pr lb st || continue
                 if [ "$st" = "on" ] && [ "$lp" = "$in_lport" ] && [ "${th,,}" = "${in_host,,}" ] && [ "$tp" = "$in_tport" ] && [ "$pr" = "$proto" ]; then
                     exact_hit=1
+                    exact_idx="$i"
+                    existing_label="$lb"
                     break
                 fi
             done
@@ -17924,19 +18049,46 @@ PY
                 return 1
             fi
 
-            local fw_changed=0
-            if [ -n "$parsed_geo" ] && ! port_exists_in_rules "$in_lport"; then
-                RULES+=("$(_format_fw_rule "$parsed_geo" "$in_lport" "on")")
-                ENABLE_FW="yes"
-                fw_changed=1
+            local fw_changed=0 pf_changed=0 effective_label="$label"
+            if [ -n "$parsed_geo" ]; then
+                if ! port_exists_in_rules "$in_lport"; then
+                    RULES+=("$(_format_fw_rule "$parsed_geo" "$in_lport" "on")")
+                    ENABLE_FW="yes"
+                    fw_changed=1
+                else
+                    # 端口已有防火墙规则：若地区不一致则显式报错，绝不静默忽略 --geoip
+                    local _fw_match_same=0 _fr="" _fc="" _ft="" _fs=""
+                    for _fr in ${RULES[@]+"${RULES[@]}"}; do
+                        [ -z "${_fr//[[:space:]]/}" ] && continue
+                        _parse_fw_rule "$_fr" _fc _ft _fs || continue
+                        if [ "$_fs" = "on" ] && [ "$_ft" = "$in_lport" ] && _regions_equal "$_fc" "$parsed_geo"; then
+                            _fw_match_same=1
+                            break
+                        fi
+                    done
+                    if [ "$_fw_match_same" -eq 0 ]; then
+                        _release_setip_lock
+                        _cli_fail "$json_out" "端口 ${in_lport} 已存在其他地区规则，无法静默覆盖 --geoip（请先用 fw del/add 调整）"
+                        return 1
+                    fi
+                fi
             fi
 
             if [ "$exact_hit" -eq 0 ]; then
                 PF_RULES+=("$(_format_pf_rule "$in_lport" "$in_host" "$in_tport" "$proto" "$label" "on")")
                 ENABLE_PF="yes"
+                pf_changed=1
+            else
+                if [ -n "$label" ] && [ "$label" != "$existing_label" ]; then
+                    PF_RULES[$exact_idx]="$(_format_pf_rule "$in_lport" "$in_host" "$in_tport" "$proto" "$label" "on")"
+                    pf_changed=1
+                    effective_label="$label"
+                else
+                    effective_label="$existing_label"
+                fi
             fi
 
-            if [ "$exact_hit" -eq 0 ] || [ "$fw_changed" -eq 1 ]; then
+            if [ "$pf_changed" -eq 1 ] || [ "$fw_changed" -eq 1 ]; then
                 if ! save_config; then
                     _release_setip_lock
                     _cli_fail "$json_out" "保存配置失败"
@@ -17944,10 +18096,12 @@ PY
                 fi
             fi
 
-            if [ "$exact_hit" -eq 1 ]; then
+            if [ "$exact_hit" -eq 1 ] && [ "$pf_changed" -eq 0 ]; then
                 _cli_log_ok "$json_out" "转发规则已存在: ${in_lport}/${proto} -> ${in_host}:${in_tport}"
+            elif [ "$exact_hit" -eq 1 ]; then
+                _cli_log_ok "$json_out" "已更新转发规则备注: ${in_lport}/${proto} -> ${in_host}:${in_tport} [${effective_label}]"
             else
-                _cli_log_ok "$json_out" "已添加转发规则: ${in_lport}/${proto} -> ${in_host}:${in_tport} [${label}]"
+                _cli_log_ok "$json_out" "已添加转发规则: ${in_lport}/${proto} -> ${in_host}:${in_tport} [${effective_label}]"
             fi
 
             local apply_rc=0 applied_str="false"
@@ -17961,7 +18115,9 @@ PY
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _json_print_kv "ok:bool=true" "action=add" "applied:bool=${applied_str}" "lport=${in_lport}" "thost=${in_host}" "tport=${in_tport}" "proto=${proto}" "label=${label}"
+                    local _pf_ch_str="false"
+                    [ "$pf_changed" -eq 1 ] || [ "$fw_changed" -eq 1 ] && _pf_ch_str="true"
+                    _json_print_kv "ok:bool=true" "action=add" "changed:bool=${_pf_ch_str}" "applied:bool=${applied_str}" "lport=${in_lport}" "thost=${in_host}" "tport=${in_tport}" "proto=${proto}" "label=${effective_label}"
                 else
                     local _pf_err="应用端口转发规则失败"
                     [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
@@ -19235,6 +19391,22 @@ self_update() {
             log_err "备份脚本完整性校验失败: ${PREV_BIN_FILE}"
             return 1
         fi
+        local rb_unsafe_reason=""
+        if ! validate_safe_path "$SETIP_BIN_PATH"; then
+            _release_setip_lock
+            log_err "安全校验失败：拒绝回滚至不安全路径: ${SETIP_BIN_PATH}"
+            return 1
+        fi
+        if rb_unsafe_reason="$(_destructive_target_reason "$SETIP_BIN_PATH")"; then
+            _release_setip_lock
+            log_err "安全校验失败：拒绝回滚覆盖 ${SETIP_BIN_PATH}（${rb_unsafe_reason}）"
+            return 1
+        fi
+        if [ -L "$SETIP_BIN_PATH" ] || [ -d "$SETIP_BIN_PATH" ]; then
+            _release_setip_lock
+            log_err "安全校验失败：回滚目标不能为符号链接或目录: ${SETIP_BIN_PATH}"
+            return 1
+        fi
         local bin_dir="" tmp_rb=""
         bin_dir="$(dirname "$SETIP_BIN_PATH")"
         if ! mkdir -p "$bin_dir"; then
@@ -19245,7 +19417,7 @@ self_update() {
         if ! tmp_rb="$(mktemp "${bin_dir}/.setip.rb.XXXXXX")" \
             || ! cp "$PREV_BIN_FILE" "$tmp_rb" \
             || ! chmod 0755 "$tmp_rb" \
-            || ! mv -f -- "$tmp_rb" "$SETIP_BIN_PATH"; then
+            || ! mv -Tf -- "$tmp_rb" "$SETIP_BIN_PATH"; then
             rm -f -- "${tmp_rb:-}" 2>/dev/null || true
             _release_setip_lock
             log_err "回滚至 ${SETIP_BIN_PATH} 失败"

@@ -2,6 +2,19 @@
 
 本项目遵循语义化版本。日期为 UTC。
 
+## v2.5.5 — 2026-12-09
+
+一次性修复 v2.5.4 审计发现的 8 项边界与一致性问题。
+
+### 修复
+
+- **`APPLIED_DATA_TS` 仅在实际生效时推进且不跨操作残留**：`_apply_all_locked_impl` 仅在 NPM 开启并实际重载成功时才写入 `PENDING_DATA_TS`，FW 被 pause/unconfirmed 跳过且 NPM 关闭时不再误推进基线；`apply_*` 入口与出口统一清零 `PENDING_DATA_TS`。
+- **PF 回滚覆盖 `sysctl`/`compat` 副作用并优先备份实时内核表**：`_apply_pf_nft_payload` 优先通过 `nft list table ip setip_forward` 导出实时内核表快照（内核表在但磁盘 `$PF_NFT` 缺失时不再误删生效表）；`sync_systemd` 等后置步骤失败时同步回滚 `sync_pf_forward_compat 0` 与 `sync_forward_sysctl 0`（并恢复 `ip_forward=0`）。
+- **原子写拒绝目录目标**：`_atomic_install_file` 显式拒绝目录目标并改用 `mv -Tf`，防止将临时文件移入目录造成假成功。
+- **配置加载补齐标量语义校验与转义往返修复**：`_source_conf_file_safe` 严格校验 `yes/no` 开关、`NPM_RUNTIME`、`IPV6_MODE` 与 `SSH_ROLLBACK_TIMEOUT` 值域，拒绝 `ENABLE_FW="maybe"` 等拼写错误静默关防火墙；`escape_conf_val` 与 `_parse_quoted_conf_token` 支持 `\t` 与转义后的 `\$(` / `` \` `` 安全往返（消除代理密码含特殊字符时 `save_config` 自锁），同时继续拒绝手工注入的未转义 `$(` / 反引号。
+- **NPM 回滚防符号链接、`reload_rc=4` 自动回滚与无效清理目标报错**：`_restore_npm_backup` 与 `deploy_npm_confs` 改用 `mktemp` 随机临时名、禁止符号链接/目录目标并使用 `cp -P -p` + `mv -Tf`；`deploy_npm_confs` 在 `reload_rc=4`（容器/Nginx 中途异常）时同样触发回滚；`clean_npm_geoip_includes` 收到非法目标名返回非零不再假成功。
+- **`pf add` 幂等命中诚实更新/校验与 `self-update --rollback` 路径保护**：`pf add` 命中已有规则时更新新 `label`（JSON 如实返回存储值）并在 `--geoip` 与已有防火墙地区冲突时显式报错；`self-update --rollback` 补齐 `validate_safe_path`、`_destructive_target_reason` 与符号链接/目录保护。
+
 ## v2.5.4 — 2026-12-09
 
 修复 v2.5.3 中防回滚基线主路径与端口转发备份/回滚的 5 项回归与隐患。

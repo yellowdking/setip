@@ -1840,13 +1840,15 @@ PY
                 return 1
             fi
 
-            local i pfr lp th tp pr lb st exact_hit=0
+            local i pfr lp th tp pr lb st exact_hit=0 exact_idx=-1 existing_label=""
             for ((i = 0; i < ${#PF_RULES[@]}; i++)); do
                 pfr="${PF_RULES[$i]}"
                 [ -z "${pfr//[[:space:]]/}" ] && continue
                 _parse_pf_rule "$pfr" lp th tp pr lb st || continue
                 if [ "$st" = "on" ] && [ "$lp" = "$in_lport" ] && [ "${th,,}" = "${in_host,,}" ] && [ "$tp" = "$in_tport" ] && [ "$pr" = "$proto" ]; then
                     exact_hit=1
+                    exact_idx="$i"
+                    existing_label="$lb"
                     break
                 fi
             done
@@ -1857,19 +1859,46 @@ PY
                 return 1
             fi
 
-            local fw_changed=0
-            if [ -n "$parsed_geo" ] && ! port_exists_in_rules "$in_lport"; then
-                RULES+=("$(_format_fw_rule "$parsed_geo" "$in_lport" "on")")
-                ENABLE_FW="yes"
-                fw_changed=1
+            local fw_changed=0 pf_changed=0 effective_label="$label"
+            if [ -n "$parsed_geo" ]; then
+                if ! port_exists_in_rules "$in_lport"; then
+                    RULES+=("$(_format_fw_rule "$parsed_geo" "$in_lport" "on")")
+                    ENABLE_FW="yes"
+                    fw_changed=1
+                else
+                    # 端口已有防火墙规则：若地区不一致则显式报错，绝不静默忽略 --geoip
+                    local _fw_match_same=0 _fr="" _fc="" _ft="" _fs=""
+                    for _fr in ${RULES[@]+"${RULES[@]}"}; do
+                        [ -z "${_fr//[[:space:]]/}" ] && continue
+                        _parse_fw_rule "$_fr" _fc _ft _fs || continue
+                        if [ "$_fs" = "on" ] && [ "$_ft" = "$in_lport" ] && _regions_equal "$_fc" "$parsed_geo"; then
+                            _fw_match_same=1
+                            break
+                        fi
+                    done
+                    if [ "$_fw_match_same" -eq 0 ]; then
+                        _release_setip_lock
+                        _cli_fail "$json_out" "端口 ${in_lport} 已存在其他地区规则，无法静默覆盖 --geoip（请先用 fw del/add 调整）"
+                        return 1
+                    fi
+                fi
             fi
 
             if [ "$exact_hit" -eq 0 ]; then
                 PF_RULES+=("$(_format_pf_rule "$in_lport" "$in_host" "$in_tport" "$proto" "$label" "on")")
                 ENABLE_PF="yes"
+                pf_changed=1
+            else
+                if [ -n "$label" ] && [ "$label" != "$existing_label" ]; then
+                    PF_RULES[$exact_idx]="$(_format_pf_rule "$in_lport" "$in_host" "$in_tport" "$proto" "$label" "on")"
+                    pf_changed=1
+                    effective_label="$label"
+                else
+                    effective_label="$existing_label"
+                fi
             fi
 
-            if [ "$exact_hit" -eq 0 ] || [ "$fw_changed" -eq 1 ]; then
+            if [ "$pf_changed" -eq 1 ] || [ "$fw_changed" -eq 1 ]; then
                 if ! save_config; then
                     _release_setip_lock
                     _cli_fail "$json_out" "保存配置失败"
@@ -1877,10 +1906,12 @@ PY
                 fi
             fi
 
-            if [ "$exact_hit" -eq 1 ]; then
+            if [ "$exact_hit" -eq 1 ] && [ "$pf_changed" -eq 0 ]; then
                 _cli_log_ok "$json_out" "转发规则已存在: ${in_lport}/${proto} -> ${in_host}:${in_tport}"
+            elif [ "$exact_hit" -eq 1 ]; then
+                _cli_log_ok "$json_out" "已更新转发规则备注: ${in_lport}/${proto} -> ${in_host}:${in_tport} [${effective_label}]"
             else
-                _cli_log_ok "$json_out" "已添加转发规则: ${in_lport}/${proto} -> ${in_host}:${in_tport} [${label}]"
+                _cli_log_ok "$json_out" "已添加转发规则: ${in_lport}/${proto} -> ${in_host}:${in_tport} [${effective_label}]"
             fi
 
             local apply_rc=0 applied_str="false"
@@ -1894,7 +1925,9 @@ PY
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _json_print_kv "ok:bool=true" "action=add" "applied:bool=${applied_str}" "lport=${in_lport}" "thost=${in_host}" "tport=${in_tport}" "proto=${proto}" "label=${label}"
+                    local _pf_ch_str="false"
+                    [ "$pf_changed" -eq 1 ] || [ "$fw_changed" -eq 1 ] && _pf_ch_str="true"
+                    _json_print_kv "ok:bool=true" "action=add" "changed:bool=${_pf_ch_str}" "applied:bool=${applied_str}" "lport=${in_lport}" "thost=${in_host}" "tport=${in_tport}" "proto=${proto}" "label=${effective_label}"
                 else
                     local _pf_err="应用端口转发规则失败"
                     [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
@@ -3168,6 +3201,22 @@ self_update() {
             log_err "备份脚本完整性校验失败: ${PREV_BIN_FILE}"
             return 1
         fi
+        local rb_unsafe_reason=""
+        if ! validate_safe_path "$SETIP_BIN_PATH"; then
+            _release_setip_lock
+            log_err "安全校验失败：拒绝回滚至不安全路径: ${SETIP_BIN_PATH}"
+            return 1
+        fi
+        if rb_unsafe_reason="$(_destructive_target_reason "$SETIP_BIN_PATH")"; then
+            _release_setip_lock
+            log_err "安全校验失败：拒绝回滚覆盖 ${SETIP_BIN_PATH}（${rb_unsafe_reason}）"
+            return 1
+        fi
+        if [ -L "$SETIP_BIN_PATH" ] || [ -d "$SETIP_BIN_PATH" ]; then
+            _release_setip_lock
+            log_err "安全校验失败：回滚目标不能为符号链接或目录: ${SETIP_BIN_PATH}"
+            return 1
+        fi
         local bin_dir="" tmp_rb=""
         bin_dir="$(dirname "$SETIP_BIN_PATH")"
         if ! mkdir -p "$bin_dir"; then
@@ -3178,7 +3227,7 @@ self_update() {
         if ! tmp_rb="$(mktemp "${bin_dir}/.setip.rb.XXXXXX")" \
             || ! cp "$PREV_BIN_FILE" "$tmp_rb" \
             || ! chmod 0755 "$tmp_rb" \
-            || ! mv -f -- "$tmp_rb" "$SETIP_BIN_PATH"; then
+            || ! mv -Tf -- "$tmp_rb" "$SETIP_BIN_PATH"; then
             rm -f -- "${tmp_rb:-}" 2>/dev/null || true
             _release_setip_lock
             log_err "回滚至 ${SETIP_BIN_PATH} 失败"

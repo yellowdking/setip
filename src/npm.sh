@@ -422,8 +422,12 @@ _restore_npm_backup() {
     done
     for _rb_src in ${bak_files[@]+"${bak_files[@]}"}; do
         _rb_base="$(basename "$_rb_src")"
-        _rb_tmp="${target_out_dir}/.${_rb_base}.restore.$$"
-        if ! cp -a "$_rb_src" "$_rb_tmp" || ! mv -f -- "$_rb_tmp" "${target_out_dir}/${_rb_base}"; then
+        if [ -L "${target_out_dir}/${_rb_base}" ] || [ -d "${target_out_dir}/${_rb_base}" ]; then
+            log_err "安全校验失败：NPM 回滚目标为符号链接或目录: ${target_out_dir}/${_rb_base}"
+            return 1
+        fi
+        _rb_tmp="$(mktemp "${target_out_dir}/.${_rb_base}.restore.XXXXXX")" || return 1
+        if ! cp -P -p -- "$_rb_src" "$_rb_tmp" || ! mv -Tf -- "$_rb_tmp" "${target_out_dir}/${_rb_base}"; then
             rm -f -- "$_rb_tmp" 2>/dev/null || true
             return 1
         fi
@@ -849,10 +853,15 @@ deploy_npm_confs() {
         local -a staged_dests=()
         for nf in "${new_files[@]}"; do
             nf_base="$(basename "$nf")"
-            tmp_stage="${target_out_dir}/.${nf_base}.tmp.$$"
+            if [ -L "${target_out_dir}/${nf_base}" ] || [ -d "${target_out_dir}/${nf_base}" ]; then
+                log_err "安全校验失败：NPM 部署目标为符号链接或目录: ${target_out_dir}/${nf_base}"
+                stage_err=1
+                break
+            fi
+            tmp_stage="$(mktemp "${target_out_dir}/.${nf_base}.tmp.XXXXXX")" || { stage_err=1; break; }
             staged_tmps+=("$tmp_stage")
             staged_dests+=("${target_out_dir}/${nf_base}")
-            if ! install -m 0644 "$nf" "$tmp_stage"; then
+            if ! cp -f -- "$nf" "$tmp_stage" || ! chmod 0644 "$tmp_stage"; then
                 stage_err=1
                 break
             fi
@@ -860,7 +869,7 @@ deploy_npm_confs() {
         if [ "$stage_err" -eq 0 ]; then
             local idx
             for ((idx = 0; idx < ${#staged_tmps[@]}; idx++)); do
-                if ! mv -f -- "${staged_tmps[$idx]}" "${staged_dests[$idx]}"; then
+                if ! mv -Tf -- "${staged_tmps[$idx]}" "${staged_dests[$idx]}"; then
                     stage_err=1
                     break
                 fi
@@ -905,6 +914,9 @@ deploy_npm_confs() {
         NPM_LAST_RETAINED_CONFS=()
         return 1
     else
+        _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
+            "NPM/Nginx 运行环境异常或重载中断 (rc=${reload_rc})，正在自动回滚 ${target_out_dir} ..." \
+            "已回滚到之前的 NPM 规则文件，请检查 NPM/Nginx 运行状态"
         [ "$target_dir_created" -eq 1 ] && rmdir "$target_out_dir" 2>/dev/null || true
         NPM_LAST_REMOVED_CONFS=()
         NPM_LAST_RETAINED_CONFS=()
@@ -1333,7 +1345,12 @@ clean_npm_geoip_includes() {
             elif [[ "$norm_name" != *.conf ]]; then
                 norm_name="${norm_name}.conf"
             fi
-            [[ "$norm_name" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] && _inc_target_map["$norm_name"]=1
+            if [[ "$norm_name" =~ ^[A-Za-z0-9_.-]+\.conf$ ]]; then
+                _inc_target_map["$norm_name"]=1
+            else
+                log_err "无效的 include 清理目标名称: ${arg}"
+                return 1
+            fi
         fi
     done
 

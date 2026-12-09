@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.4"
+SETIP_VERSION="2.5.5"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -549,7 +549,7 @@ escape_conf_val() {
     local bt='`'
     v="${v//$'\r'/}"
     v="${v//$'\n'/}"
-    if [[ "$v" != *\\* && "$v" != *\"* && "$v" != *\$* && "$v" != *"$bt"* ]]; then
+    if [[ "$v" != *\\* && "$v" != *\"* && "$v" != *\$* && "$v" != *"$bt"* && "$v" != *$'\t'* ]]; then
         printf '%s' "$v"
         return 0
     fi
@@ -558,6 +558,7 @@ escape_conf_val() {
         ch="${v:i:1}"
         case "$ch" in
             \\|\"|\$|"$bt") out+="\\${ch}" ;;
+            $'\t') out+='\t' ;;
             *) out+="$ch" ;;
         esac
     done
@@ -746,12 +747,19 @@ _parse_quoted_conf_token() {
                 _pq_next="${_pq_in:_pq_i:1}"
                 case "$_pq_next" in
                     \\|\"|\$|"$_pq_bt") _pq_out+="$_pq_next" ;;
+                    t) _pq_out+=$'\t' ;;
                     *) _pq_out+="\\${_pq_next}" ;;
                 esac
             elif [ "$_pq_ch" = '"' ]; then
                 _pq_closed=1
                 _pq_i=$((_pq_i + 1))
                 break
+            elif [ "$_pq_ch" = "$_pq_bt" ]; then
+                # 拒绝未转义的反引号命令替换
+                return 1
+            elif [ "$_pq_ch" = '$' ] && [ $((_pq_i + 1)) -lt "$_pq_len" ] && [ "${_pq_in:_pq_i+1:1}" = '(' ]; then
+                # 拒绝未转义的 $(...) 命令替换（save_config 会将其转义为 \$(，可安全往返）
+                return 1
             else
                 _pq_out+="$_pq_ch"
             fi
@@ -850,7 +858,9 @@ _source_conf_file_safe() {
                     break
                 fi
                 # 拦截恶意命令替换或控制字符字面量污染关键标量字段
-                if [[ "$_scf_val" == *'$('* || "$_scf_val" == *'`'* || "$_scf_val" == *[[:cntrl:]]* ]]; then
+                # 拦截非法控制字符（允许已转义的 \t 制表符与字面 \$( / \` 往返）
+                local _scf_no_tab="${_scf_val//$'\t'/}"
+                if [[ "$_scf_no_tab" == *[[:cntrl:]]* ]]; then
                     _scf_parse_err=1
                     break
                 fi
@@ -885,7 +895,9 @@ _source_conf_file_safe() {
                     _scf_parse_err=1
                     break
                 fi
-                if [[ "$_scf_val" == *'$('* || "$_scf_val" == *'`'* || "$_scf_val" == *[[:cntrl:]]* ]]; then
+                # 拦截非法控制字符（允许已转义的 \t 制表符与字面 \$( / \` 往返）
+                local _scf_no_tab="${_scf_val//$'\t'/}"
+                if [[ "$_scf_no_tab" == *[[:cntrl:]]* ]]; then
                     _scf_parse_err=1
                     break
                 fi
@@ -938,6 +950,36 @@ _source_conf_file_safe() {
     ENABLE_PF="${ENABLE_PF-yes}"
     PF_DNS_CRON="${PF_DNS_CRON-yes}"
     ENABLE_CRON="${ENABLE_CRON-yes}"
+
+    # 标量值域语义校验：拒绝拼写错误（如 ENABLE_FW="maybe"）静默退化为关闭防火墙
+    local _chk_bool=""
+    for _chk_bool in "$ENABLE_NPM" "$NPM_ALL_PROVINCES" "$ENABLE_FW" "$LOCAL_ALLOW" "$ENABLE_SSH_ROLLBACK" "$ENABLE_PF" "$PF_DNS_CRON" "$ENABLE_CRON"; do
+        case "$_chk_bool" in
+            yes|no) ;;
+            *)
+                _reset_config_defaults
+                return 1
+                ;;
+        esac
+    done
+    case "$NPM_RUNTIME" in
+        auto|docker|podman|native) ;;
+        *)
+            _reset_config_defaults
+            return 1
+            ;;
+    esac
+    case "$IPV6_MODE" in
+        drop|ignore|allow) ;;
+        *)
+            _reset_config_defaults
+            return 1
+            ;;
+    esac
+    if ! [[ "$SSH_ROLLBACK_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+        _reset_config_defaults
+        return 1
+    fi
     CRON_SCHEDULE="${CRON_SCHEDULE-30 4 * * 2}"
     return 0
 }
