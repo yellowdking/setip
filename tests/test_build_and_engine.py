@@ -618,6 +618,7 @@ class TestEngineV140(unittest.TestCase):
                     "OUT_META_TSV": str(out_tsv),
                     "PF_DNS_CACHE_FILE": str(cache_json),
                     "PF_RULES_STR": "8096|emby.example.com|8096|both|emby",
+                    "SETIP_NO_ROOT_CHECK": "1",
                     "SETIP_MOCK_DNS_MAP": '{"emby.example.com":"203.0.113.20"}',
                 }
             )
@@ -648,6 +649,7 @@ class TestEngineV140(unittest.TestCase):
                                 "9001|missing.invalid|9001|tcp|bad_dns",
                             ]
                         ),
+                        "SETIP_NO_ROOT_CHECK": "1",
                         "SETIP_MOCK_DNS_MAP": '{"emby.example.com":"203.0.113.20"}',
                         "SETIP_MOCK_TCP_PROBE": "203.0.113.20:8096=28,198.51.100.20:8443=timeout",
                     }
@@ -679,7 +681,7 @@ class TestEngineV140(unittest.TestCase):
             raw_bytes = b"\xff\xfe# bad bytes\n116.10.0.0/24\n116.10.1.0/24\n116.10.2.0/24\n116.10.3.0/24\n116.20.0.0/24\n"
             (cache / "450000.txt").write_bytes(raw_bytes)
             nets = engine.load_file_nets(cache / "450000.txt", warn_invalid=False)
-            self.assertEqual(len(nets), 5)
+            self.assertEqual(sum(n.num_addresses for n in nets), 5 * 256)
 
             out_test, _ = _run_engine_with_env(
                 {
@@ -748,6 +750,7 @@ class TestEngineV140(unittest.TestCase):
                                 "9001|stale.invalid|9001|tcp|cached_fail",
                             ]
                         ),
+                        "SETIP_NO_ROOT_CHECK": "1",
                         "SETIP_MOCK_TCP_PROBE": "198.51.100.10:8096=refused",
                     }
                 )
@@ -950,6 +953,155 @@ class TestEngineV140(unittest.TestCase):
             cols = stdout.strip().split("\t")
             self.assertEqual(cols[7], "reserved")
             self.assertEqual(cols[8], "-")
+
+    def test_v250_manifest_ed25519_disjoint_anti_expansion_iana_and_rfc6761(self) -> None:
+        import base64
+        import hashlib
+        import sync_ip_data
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "cache"
+            _write_sample_ip_cache(cache)
+
+            # 1) Signed manifest.json + SHA-256 + disjoint_provinces passes
+            seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+            pub = sync_ip_data.ed25519_public_from_seed(seed)
+            files_meta = {}
+            for local_name, rel_key in (
+                ("china.txt", "special/china.txt"),
+                ("cn.txt", "country/CN.txt"),
+                ("450000.txt", "cncity/450000.txt"),
+                ("440000.txt", "cncity/440000.txt"),
+            ):
+                b = (cache / local_name).read_bytes()
+                files_meta[rel_key] = {
+                    "bytes": len(b),
+                    "sha256": hashlib.sha256(b).hexdigest(),
+                }
+            mf_bytes = (
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "disjoint_provinces": True,
+                        "files": files_meta,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            ).encode("utf-8")
+            mf_path = cache / "manifest.json"
+            sig_path = cache / "manifest.json.sig"
+            mf_path.write_bytes(mf_bytes)
+            sig_raw = sync_ip_data.ed25519_sign(seed, mf_bytes)
+            sig_path.write_text(base64.b64encode(sig_raw).decode("ascii") + "\n", encoding="ascii")
+
+            _run_engine_with_env(
+                {
+                    "SETIP_ENGINE_MODE": "validate_dataset",
+                    "SRC_DIR": str(cache),
+                    "REQ_FILES": "china.txt cn.txt 450000.txt 440000.txt",
+                    "MANIFEST_FILE": str(mf_path),
+                    "MANIFEST_SIG_FILE": str(sig_path),
+                    "DATA_PUBKEY": pub.hex(),
+                    "REQUIRE_DATA_SIG": "1",
+                }
+            )
+
+            # 2) Tampered signature fails
+            bad_sig = bytearray(sig_raw)
+            bad_sig[0] ^= 0x01
+            bad_sig_path = cache / "bad.sig"
+            bad_sig_path.write_text(base64.b64encode(bytes(bad_sig)).decode("ascii") + "\n", encoding="ascii")
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt cn.txt 450000.txt",
+                        "MANIFEST_FILE": str(mf_path),
+                        "MANIFEST_SIG_FILE": str(bad_sig_path),
+                        "DATA_PUBKEY": pub.hex(),
+                        "REQUIRE_DATA_SIG": "1",
+                    }
+                )
+
+            # 3) Tampered file SHA-256 fails
+            (cache / "450000.txt").write_text(
+                (cache / "450000.txt").read_text(encoding="utf-8") + "# tampered\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt cn.txt 450000.txt",
+                        "MANIFEST_FILE": str(mf_path),
+                        "MANIFEST_SIG_FILE": str(sig_path),
+                        "DATA_PUBKEY": pub.hex(),
+                    }
+                )
+
+            # 4) Disjoint province overlap fails when REQUIRE_DISJOINT_PROVINCES=1
+            _write_sample_ip_cache(cache)
+            (cache / "440000.txt").write_text(
+                (cache / "440000.txt").read_text(encoding="utf-8") + "116.10.0.0/24\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt cn.txt 450000.txt 440000.txt",
+                        "REQUIRE_DISJOINT_PROVINCES": "1",
+                    }
+                )
+
+            # 5) IANA AS112/AMT special blocks rejected
+            for bad_cidr in ("192.31.196.0/24", "192.52.193.0/24", "192.175.48.0/24"):
+                _write_sample_ip_cache(cache)
+                (cache / "450000.txt").write_text(
+                    f"{bad_cidr}\n116.10.0.0/24\n116.10.1.0/24\n116.10.2.0/24\n116.10.3.0/24\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(SystemExit):
+                    _run_engine_with_env(
+                        {
+                            "SETIP_ENGINE_MODE": "validate_dataset",
+                            "SRC_DIR": str(cache),
+                            "REQ_FILES": "450000.txt",
+                        }
+                    )
+
+            # 6) Anti-expansion guard rejects >60% IP surge vs prev cache
+            prev_c = root / "prev_cache"
+            new_c = root / "new_cache"
+            prev_c.mkdir()
+            new_c.mkdir()
+            base_lines = [f"116.10.{i}.0/24" for i in range(20)]  # 5120 IPs
+            surge_lines = base_lines + [f"116.11.{i}.0/24" for i in range(25)]  # +125%
+            (prev_c / "450000.txt").write_text("\n".join(base_lines) + "\n", encoding="utf-8")
+            (new_c / "450000.txt").write_text("\n".join(surge_lines) + "\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(new_c),
+                        "REQ_FILES": "450000.txt",
+                        "PREV_CACHE_DIR": str(prev_c),
+                    }
+                )
+
+            # 7) RFC 6761 .invalid fails hermetically without touching socket.getaddrinfo
+            with mock.patch("socket.getaddrinfo", side_effect=AssertionError("must not query DNS for .invalid")):
+                with self.assertRaises(OSError):
+                    engine._getaddrinfo_ipv4_timeout("emby.fallback.invalid", 2.0)
+
+            # 8) SETIP_MOCK_DNS_MAP ignored when SETIP_NO_ROOT_CHECK != 1
+            with mock.patch.dict(os.environ, {"SETIP_MOCK_DNS_MAP": '{"a.example":"203.0.113.1"}'}, clear=True):
+                self.assertEqual(engine.load_mock_dns_map(), {})
 
 
 if __name__ == "__main__":
