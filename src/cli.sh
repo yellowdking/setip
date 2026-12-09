@@ -605,7 +605,7 @@ run_ip_test() {
         detected_ssh_ports="$(detect_ssh_ports_cached 2>/dev/null || true)"
     fi
 
-    _acquire_setip_shared_lock
+    _acquire_setip_shared_lock || return 1
     local test_rc=0
     SETIP_ENGINE_MODE="test_ip" \
     TEST_IP="$ip" \
@@ -2781,6 +2781,20 @@ run_doctor() {
         fi
     fi
 
+    # 3b. 旧版已废弃配置/残留文件检测
+    local cf_legacy_notes=()
+    if [ -f "$CONF_FILE" ] && grep -qE '^[[:space:]]*NPM_CF_REALIP=' "$CONF_FILE" 2>/dev/null; then
+        cf_legacy_notes+=("geoip.conf 含旧键 NPM_CF_REALIP")
+    fi
+    if [ -n "${NPM_OUT_DIR:-}" ] && [ -f "${NPM_OUT_DIR%/}/cloudflare-realip.conf" ]; then
+        cf_legacy_notes+=("残留 ${NPM_OUT_DIR%/}/cloudflare-realip.conf")
+    fi
+    if [ "${#cf_legacy_notes[@]}" -gt 0 ]; then
+        local cf_joined=""
+        cf_joined="$(IFS='; '; printf '%s' "${cf_legacy_notes[*]}")"
+        _doc_add_check "cf_legacy" "warn" "旧版残留" "$cf_joined"
+    fi
+
     # 3. IP 缓存时效
     if [ "$ENABLE_FW" = "yes" ] || [ "$ENABLE_NPM" = "yes" ]; then
         if [ ! -s "${CACHE_DIR}/china.txt" ]; then
@@ -3581,6 +3595,7 @@ main() {
                     --npm) do_npm=1 ;;
                     --refresh) cache_mode="force_refresh" ;;
                     --strict-refresh) cache_mode="force_refresh"; SETIP_STRICT_REFRESH="1" ;;
+                    --allow-unsigned) SETIP_ALLOW_UNSIGNED_DATA="1"; SETIP_REQUIRE_DATA_SIG="0" ;;
                     --cache) cache_mode="prefer_cache" ;;
                     -h|--help) print_help; return 0 ;;
                     *) log_err "未知参数: $1"; return 1 ;;
