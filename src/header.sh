@@ -13,15 +13,15 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.3.1"
+SETIP_VERSION="2.4.0"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
 SETIP_BASE_URL_MIRRORS="${SETIP_BASE_URL_MIRRORS:-}"
 SETIP_GH_MIRROR="${SETIP_GH_MIRROR:-}"
 SETIP_UPDATE_SHA256_URL="${SETIP_UPDATE_SHA256_URL:-}"
-SETIP_CF_V4_URL="${SETIP_CF_V4_URL:-https://www.cloudflare.com/ips-v4}"
-SETIP_CF_V6_URL="${SETIP_CF_V6_URL:-https://www.cloudflare.com/ips-v6}"
+SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-4194304}"
+SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-100000}"
 
 # 可通过环境变量覆盖，便于无 root 隔离测试
 SETIP_DIR="${SETIP_DIR:-/opt/geoip}"
@@ -79,7 +79,6 @@ NPM_CONTAINER="npm"
 NPM_OUT_DIR="/opt/npm/data/geoip"
 NPM_INCLUDE_PREFIX="/data/geoip"
 NPM_ALL_PROVINCES="yes"
-NPM_CF_REALIP="no"
 ENABLE_FW="yes"
 LOCAL_ALLOW="yes"
 IPV6_MODE="drop"
@@ -548,7 +547,6 @@ _reset_config_defaults() {
     NPM_OUT_DIR="/opt/npm/data/geoip"
     NPM_INCLUDE_PREFIX="/data/geoip"
     NPM_ALL_PROVINCES="yes"
-    NPM_CF_REALIP="no"
     ENABLE_FW="yes"
     LOCAL_ALLOW="yes"
     IPV6_MODE="drop"
@@ -761,7 +759,9 @@ _source_conf_file_safe() {
                     _scf_parse_err=1
                     break
                 fi
-                printf -v "$_scf_key" '%s' "$_scf_val"
+                if [ "$_scf_key" != "NPM_CF_REALIP" ]; then
+                    printf -v "$_scf_key" '%s' "$_scf_val"
+                fi
                 continue
             else
                 _scf_parse_err=1
@@ -834,7 +834,6 @@ _source_conf_file_safe() {
     NPM_OUT_DIR="${NPM_OUT_DIR-/opt/npm/data/geoip}"
     NPM_INCLUDE_PREFIX="${NPM_INCLUDE_PREFIX-/data/geoip}"
     NPM_ALL_PROVINCES="${NPM_ALL_PROVINCES-yes}"
-    NPM_CF_REALIP="${NPM_CF_REALIP-no}"
     ENABLE_FW="${ENABLE_FW-yes}"
     LOCAL_ALLOW="${LOCAL_ALLOW-yes}"
     IPV6_MODE="${IPV6_MODE-drop}"
@@ -871,7 +870,6 @@ save_config() {
         printf 'NPM_OUT_DIR="%s"\n' "$(escape_conf_val "${NPM_OUT_DIR:-}")"
         printf 'NPM_INCLUDE_PREFIX="%s"\n' "$(escape_conf_val "${NPM_INCLUDE_PREFIX:-}")"
         printf 'NPM_ALL_PROVINCES="%s"\n' "$(escape_conf_val "${NPM_ALL_PROVINCES:-}")"
-        printf 'NPM_CF_REALIP="%s"\n' "$(escape_conf_val "${NPM_CF_REALIP:-}")"
         printf '\n'
         printf '# 防火墙配置\n'
         printf 'ENABLE_FW="%s"\n' "$(escape_conf_val "${ENABLE_FW:-}")"
@@ -2790,9 +2788,6 @@ compute_module_hash() {
                 printf 'NPM_OUT_DIR=%s\n' "$(strip_trailing_slash "${NPM_OUT_DIR:-}")"
                 printf 'NPM_INCLUDE_PREFIX=%s\n' "$(strip_trailing_slash "${NPM_INCLUDE_PREFIX:-}")"
                 printf 'NPM_ALL_PROVINCES=%s\n' "${NPM_ALL_PROVINCES:-}"
-                if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-                    printf 'NPM_CF_REALIP=yes\n'
-                fi
                 printf 'EXTRA_ALLOW=%s\n' "$norm_extra"
                 for r in ${RULES[@]+"${RULES[@]}"}; do
                     _parse_fw_rule "$r" codes target state || continue
@@ -3036,9 +3031,6 @@ module_is_dirty() {
                 for _sh in "${!PROV_SHORT_TO_CODE[@]}"; do
                     [ -s "${out_dir}/${_sh}.conf" ] || return 0
                 done
-            fi
-            if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-                [ -s "${out_dir}/cloudflare-realip.conf" ] || return 0
             fi
             local _r="" _codes="" _target="" _state=""
             for _r in ${RULES[@]+"${RULES[@]}"}; do
