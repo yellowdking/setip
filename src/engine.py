@@ -386,12 +386,26 @@ def _parse_ed25519_bytes(raw: str, expected_len: int) -> bytes:
     return data
 
 
+_ED_IDENTITY = (0, 1, 1, 0)
+
+
+def _ed_is_small_order(pt) -> bool:
+    """[8]P == 单位元 表示 P 属于小阶子群（含单位元本身）。"""
+    try:
+        return _ed_point_compress(_ed_point_mul(8, pt)) == _ed_point_compress(_ED_IDENTITY)
+    except Exception:
+        return True
+
+
 def ed25519_verify(pub: bytes, message: bytes, sig: bytes) -> bool:
     if len(pub) != 32 or len(sig) != 64:
         return False
     a_pt = _ed_point_decompress(pub)
     r_pt = _ed_point_decompress(sig[:32])
     if a_pt is None or r_pt is None:
+        return False
+    # 拒绝小阶公钥 / 小阶 R：否则 identity 公钥可对任意消息伪造有效签名
+    if _ed_is_small_order(a_pt) or _ed_is_small_order(r_pt):
         return False
     s = int.from_bytes(sig[32:], "little")
     if s >= _ED_L:
@@ -2724,18 +2738,46 @@ def run_validate_dataset_mode():
     if manifest_ts is not None and prev_cache_str:
         prev_mf = Path(prev_cache_str) / "manifest.json"
         if prev_mf.is_file():
+            baseline_ok = False
+            prev_bytes = None
             try:
-                prev_obj = json.loads(prev_mf.read_text(encoding="utf-8"))
-                if isinstance(prev_obj, dict) and "generated_at" in prev_obj:
-                    prev_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
-                    if manifest_ts < prev_ts:
-                        raise SystemExit(
-                            "manifest.json generated_at 早于本地已缓存版本，拒绝重放回滚"
+                prev_bytes = prev_mf.read_bytes()
+            except OSError:
+                prev_bytes = None
+            if prev_bytes is not None:
+                if require_sig and data_pubkey:
+                    # 防回滚基线本身必须先验签：否则能写缓存者可伪造旧的未来时间戳阻断合法更新，
+                    # 或写坏旧 manifest 让基线比较静默失效
+                    try:
+                        prev_sig_path = Path(prev_cache_str) / "manifest.json.sig"
+                        prev_sig = _parse_ed25519_bytes(
+                            prev_sig_path.read_text(encoding="ascii", errors="strict"), 64
                         )
-            except SystemExit:
-                raise
-            except Exception:
-                pass
+                        baseline_ok = ed25519_verify(
+                            _parse_ed25519_bytes(data_pubkey, 32), prev_bytes, prev_sig
+                        )
+                    except Exception:
+                        baseline_ok = False
+                    if not baseline_ok:
+                        print(
+                            "[WARN] 本地缓存 manifest.json 签名无效或缺失，已跳过防回滚基线比较",
+                            file=sys.stderr,
+                        )
+                else:
+                    baseline_ok = True
+            if baseline_ok:
+                try:
+                    prev_obj = json.loads(prev_bytes.decode("utf-8"))
+                    if isinstance(prev_obj, dict) and "generated_at" in prev_obj:
+                        prev_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
+                        if manifest_ts < prev_ts:
+                            raise SystemExit(
+                                "manifest.json generated_at 早于本地已缓存版本，拒绝重放回滚"
+                            )
+                except SystemExit:
+                    raise
+                except Exception:
+                    pass
 
     loaded_names = set()
     total_lines = 0

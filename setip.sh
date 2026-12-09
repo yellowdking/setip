@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.1"
+SETIP_VERSION="2.5.2"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -33,7 +33,13 @@ SETIP_ALLOW_UNSIGNED_DATA="${SETIP_ALLOW_UNSIGNED_DATA:-0}"
 if [ "$SETIP_ALLOW_UNSIGNED_DATA" = "1" ]; then
     SETIP_REQUIRE_DATA_SIG="0"
 else
-    SETIP_REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-1}"
+    # 验签开关收敛为单一入口：只认 SETIP_ALLOW_UNSIGNED_DATA / --allow-unsigned。
+    # 直接用 SETIP_REQUIRE_DATA_SIG=0 关闭验签不再生效，避免环境变量静默绕过签名校验。
+    if [ "${SETIP_REQUIRE_DATA_SIG:-1}" = "0" ]; then
+        printf '%s[WARN]%s 环境变量 SETIP_REQUIRE_DATA_SIG=0 已被忽略：关闭验签请显式使用 --allow-unsigned 或 SETIP_ALLOW_UNSIGNED_DATA=1\n' \
+            "${C_YELLOW:-}" "${C_RESET:-}" >&2
+    fi
+    SETIP_REQUIRE_DATA_SIG="1"
 fi
 SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-1048576}"
 [[ "$SETIP_MAX_IPLIST_BYTES" =~ ^[1-9][0-9]*$ ]] || SETIP_MAX_IPLIST_BYTES="1048576"
@@ -552,6 +558,14 @@ escape_conf_val() {
         esac
     done
     printf '%s' "$out"
+}
+
+# 判断两个地区码串是否等价（忽略顺序与重复），用于 add 子命令的幂等判定
+_codes_equal() {
+    local _ce_a="" _ce_b=""
+    _ce_a="$(printf '%s' "${1:-}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | LC_ALL=C sort -u | tr '\n' ',')"
+    _ce_b="$(printf '%s' "${2:-}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | LC_ALL=C sort -u | tr '\n' ',')"
+    [ -n "$_ce_a" ] && [ "$_ce_a" = "$_ce_b" ]
 }
 
 # 原子写文件：内容走 stdin，先写同目录临时文件再 rename，避免写到一半留下截断文件
@@ -3202,6 +3216,10 @@ _acquire_setip_lock() {
         log_err "创建并发锁目录失败: ${lock_dir}"
         return 1
     }
+    # 状态目录由取锁路径先创建时，必须同时收紧权限；否则 load_config 里“仅在目录不存在时 chmod 0700”永远不会执行
+    if [ "$lock_dir" = "${SETIP_DIR:-}" ]; then
+        chmod 0700 "$lock_dir" 2>/dev/null || true
+    fi
     if [ -L "$lock_file" ] || [ -L "${lock_file}.mkdirlock" ]; then
         log_err "安全校验失败：并发锁文件不能为符号链接: ${lock_file}"
         return 1
@@ -3236,7 +3254,12 @@ _acquire_setip_lock() {
     local waited=0 holder_pid=""
     while true; do
         if mkdir "$mlock" 2>/dev/null; then
-            printf '%s\n' "$$" > "${mlock}/pid" 2>/dev/null || true
+            if ! printf '%s\n' "$$" > "${mlock}/pid" 2>/dev/null; then
+                # pid 写入失败必须回滚目录，否则该锁永远不会被判定为陈旧，后续所有调用都会等满超时
+                rmdir "$mlock" 2>/dev/null || true
+                log_err "创建并发锁 pid 文件失败: ${mlock}/pid"
+                return 1
+            fi
             _SETIP_LOCK_FD=""
             _SETIP_LOCK_MKDIR="$mlock"
             _SETIP_LOCK_DEPTH=1
@@ -3247,6 +3270,16 @@ _acquire_setip_lock() {
             IFS= read -r holder_pid < "${mlock}/pid" 2>/dev/null || true
             _trim_var holder_pid
             if [[ "$holder_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$holder_pid" 2>/dev/null; then
+                rm -rf -- "$mlock" 2>/dev/null || true
+                continue
+            fi
+        else
+            # pid 文件缺失（写盘被强杀等）：目录超过 60 秒未更新即视为陈旧锁
+            local lock_now="" lock_mt=""
+            lock_now="$(date +%s 2>/dev/null || printf '0')"
+            lock_mt="$(stat -c '%Y' "$mlock" 2>/dev/null || printf '0')"
+            if [[ "$lock_now" =~ ^[0-9]+$ ]] && [[ "$lock_mt" =~ ^[0-9]+$ ]] \
+                && [ "$lock_now" -gt 0 ] && [ $((lock_now - lock_mt)) -gt 60 ]; then
                 rm -rf -- "$mlock" 2>/dev/null || true
                 continue
             fi
@@ -3422,14 +3455,18 @@ _truncate_log_file() {
     line_count="$(wc -l < "$log_path" 2>/dev/null || printf '0')"
     line_count="${line_count//[[:space:]]/}"
     if [[ "$line_count" =~ ^[0-9]+$ ]] && [ "$line_count" -gt "$max_lines" ]; then
-        local tmp_log=""
+        # 保留原 inode 与原权限：用 mv 换新文件会让仍在 >> 追加的进程写丢内容，并把 0644 改成 0600
+        local tmp_log="" orig_mode="0644"
+        [ -L "$log_path" ] && return 0
+        orig_mode="$(stat -c '%a' "$log_path" 2>/dev/null || stat -f '%Lp' "$log_path" 2>/dev/null || printf '0644')"
+        [[ "$orig_mode" =~ ^[0-7]{3,4}$ ]] || orig_mode="0644"
         tmp_log="$(mktemp "${log_path}.tmp.XXXXXX" 2>/dev/null)" || return 0
-        if tail -n "$max_lines" "$log_path" > "$tmp_log" 2>/dev/null && [ ! -L "$log_path" ]; then
-            chmod 0600 "$tmp_log" 2>/dev/null || true
-            mv -f -- "$tmp_log" "$log_path" 2>/dev/null || rm -f -- "$tmp_log" 2>/dev/null || true
-        else
-            rm -f -- "$tmp_log" 2>/dev/null || true
+        if tail -n "$max_lines" "$log_path" > "$tmp_log" 2>/dev/null; then
+            if cat "$tmp_log" > "$log_path" 2>/dev/null; then
+                chmod "$orig_mode" "$log_path" 2>/dev/null || true
+            fi
         fi
+        rm -f -- "$tmp_log" 2>/dev/null || true
     fi
 }
 
@@ -5476,7 +5513,7 @@ _validate_ip_dataset_dir() {
     REQUIRE_DISJOINT_PROVINCES="${SETIP_REQUIRE_DISJOINT_PROVINCES:-0}" \
     PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
     ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
-    ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-0}" \
+    ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-${SETIP_ALLOW_STALE_MANIFEST:-0}}" \
     SETIP_MAX_IPLIST_BYTES="$max_bytes" \
     SETIP_MAX_IPLIST_LINES="$max_lines" \
     run_engine_mode "validate_dataset" >/dev/null 2>&1
@@ -6342,12 +6379,26 @@ def _parse_ed25519_bytes(raw: str, expected_len: int) -> bytes:
     return data
 
 
+_ED_IDENTITY = (0, 1, 1, 0)
+
+
+def _ed_is_small_order(pt) -> bool:
+    """[8]P == 单位元 表示 P 属于小阶子群（含单位元本身）。"""
+    try:
+        return _ed_point_compress(_ed_point_mul(8, pt)) == _ed_point_compress(_ED_IDENTITY)
+    except Exception:
+        return True
+
+
 def ed25519_verify(pub: bytes, message: bytes, sig: bytes) -> bool:
     if len(pub) != 32 or len(sig) != 64:
         return False
     a_pt = _ed_point_decompress(pub)
     r_pt = _ed_point_decompress(sig[:32])
     if a_pt is None or r_pt is None:
+        return False
+    # 拒绝小阶公钥 / 小阶 R：否则 identity 公钥可对任意消息伪造有效签名
+    if _ed_is_small_order(a_pt) or _ed_is_small_order(r_pt):
         return False
     s = int.from_bytes(sig[32:], "little")
     if s >= _ED_L:
@@ -8680,18 +8731,46 @@ def run_validate_dataset_mode():
     if manifest_ts is not None and prev_cache_str:
         prev_mf = Path(prev_cache_str) / "manifest.json"
         if prev_mf.is_file():
+            baseline_ok = False
+            prev_bytes = None
             try:
-                prev_obj = json.loads(prev_mf.read_text(encoding="utf-8"))
-                if isinstance(prev_obj, dict) and "generated_at" in prev_obj:
-                    prev_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
-                    if manifest_ts < prev_ts:
-                        raise SystemExit(
-                            "manifest.json generated_at 早于本地已缓存版本，拒绝重放回滚"
+                prev_bytes = prev_mf.read_bytes()
+            except OSError:
+                prev_bytes = None
+            if prev_bytes is not None:
+                if require_sig and data_pubkey:
+                    # 防回滚基线本身必须先验签：否则能写缓存者可伪造旧的未来时间戳阻断合法更新，
+                    # 或写坏旧 manifest 让基线比较静默失效
+                    try:
+                        prev_sig_path = Path(prev_cache_str) / "manifest.json.sig"
+                        prev_sig = _parse_ed25519_bytes(
+                            prev_sig_path.read_text(encoding="ascii", errors="strict"), 64
                         )
-            except SystemExit:
-                raise
-            except Exception:
-                pass
+                        baseline_ok = ed25519_verify(
+                            _parse_ed25519_bytes(data_pubkey, 32), prev_bytes, prev_sig
+                        )
+                    except Exception:
+                        baseline_ok = False
+                    if not baseline_ok:
+                        print(
+                            "[WARN] 本地缓存 manifest.json 签名无效或缺失，已跳过防回滚基线比较",
+                            file=sys.stderr,
+                        )
+                else:
+                    baseline_ok = True
+            if baseline_ok:
+                try:
+                    prev_obj = json.loads(prev_bytes.decode("utf-8"))
+                    if isinstance(prev_obj, dict) and "generated_at" in prev_obj:
+                        prev_ts = _parse_iso_utc_ts(prev_obj.get("generated_at"))
+                        if manifest_ts < prev_ts:
+                            raise SystemExit(
+                                "manifest.json generated_at 早于本地已缓存版本，拒绝重放回滚"
+                            )
+                except SystemExit:
+                    raise
+                except Exception:
+                    pass
 
     loaded_names = set()
     total_lines = 0
@@ -17049,7 +17128,7 @@ PY
 
             if [ "$exact_match_idx" -ge 0 ]; then
                 _parse_fw_rule "${RULES[$exact_match_idx]}" codes target state
-                if [ "$codes" = "$parsed_regions" ]; then
+                if _codes_equal "$codes" "$parsed_regions"; then
                     _cli_log_ok "$json_out" "规则已存在: ${norm_ports} -> $(format_regions_display "$parsed_regions")"
                     local apply_rc=0 applied_str="false"
                     if [ "$do_apply" -eq 1 ]; then
@@ -18655,16 +18734,26 @@ run_doctor() {
 
     # 4. 内核表与内核转发
     if [ "$nft_perm_err" -eq 0 ] && command -v nft >/dev/null 2>&1; then
-        if [ "$ENABLE_FW" = "yes" ] && [ "$has_fw_rules" -eq 1 ] && ! _is_module_paused fw && ! module_is_dirty fw; then
+        # 表是否存在必须先判：module_is_dirty 把“内核表缺失”也算作 dirty，
+        # 若先判 !dirty 再查表，“表被外部清空”会被降级为“待应用”而不是 error
+        if [ "$ENABLE_FW" = "yes" ] && [ "$has_fw_rules" -eq 1 ] && ! _is_module_paused fw; then
             if _nft_table_exists inet "$NFT_TABLE"; then
-                _doc_add_check "nft_fw" "ok" "防火墙内核表" "table inet ${NFT_TABLE} 已加载"
+                if module_is_dirty fw; then
+                    _doc_add_check "nft_fw" "warn" "防火墙内核表" "table inet ${NFT_TABLE} 已加载，但配置待应用"
+                else
+                    _doc_add_check "nft_fw" "ok" "防火墙内核表" "table inet ${NFT_TABLE} 已加载"
+                fi
             else
                 _doc_add_check "nft_fw" "error" "防火墙内核表" "table inet ${NFT_TABLE} 未加载"
             fi
         fi
-        if [ "$ENABLE_PF" = "yes" ] && [ "$has_pf_rules" -eq 1 ] && ! _is_module_paused pf && ! module_is_dirty pf; then
+        if [ "$ENABLE_PF" = "yes" ] && [ "$has_pf_rules" -eq 1 ] && ! _is_module_paused pf; then
             if _nft_table_exists ip "$PF_NFT_TABLE"; then
-                _doc_add_check "nft_pf" "ok" "转发内核表" "table ip ${PF_NFT_TABLE} 已加载"
+                if module_is_dirty pf; then
+                    _doc_add_check "nft_pf" "warn" "转发内核表" "table ip ${PF_NFT_TABLE} 已加载，但配置待应用"
+                else
+                    _doc_add_check "nft_pf" "ok" "转发内核表" "table ip ${PF_NFT_TABLE} 已加载"
+                fi
             else
                 _doc_add_check "nft_pf" "error" "转发内核表" "table ip ${PF_NFT_TABLE} 未加载"
             fi
@@ -19382,6 +19471,7 @@ setip v${SETIP_VERSION}
 用法:
   setip                                        启动交互菜单
   setip apply [--fw|--pf|--npm] [--refresh] [--cache] [--force]
+                                               [--allow-unsigned] [--allow-stale-manifest]
                                                应用规则（默认更新 IP 库并全量同步；
                                                --fw/--pf/--npm 默认复用缓存）
   setip update [--fw|--pf|--npm] [--cache] [--force]
@@ -19450,6 +19540,7 @@ main() {
                     --refresh) cache_mode="force_refresh" ;;
                     --strict-refresh) cache_mode="force_refresh"; SETIP_STRICT_REFRESH="1" ;;
                     --allow-unsigned) SETIP_ALLOW_UNSIGNED_DATA="1"; SETIP_REQUIRE_DATA_SIG="0" ;;
+                    --allow-stale-manifest) SETIP_ALLOW_STALE_MANIFEST="1" ;;
                     --cache) cache_mode="prefer_cache" ;;
                     -h|--help) print_help; return 0 ;;
                     *) log_err "未知参数: $1"; return 1 ;;

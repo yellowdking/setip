@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.1"
+SETIP_VERSION="2.5.2"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -33,7 +33,13 @@ SETIP_ALLOW_UNSIGNED_DATA="${SETIP_ALLOW_UNSIGNED_DATA:-0}"
 if [ "$SETIP_ALLOW_UNSIGNED_DATA" = "1" ]; then
     SETIP_REQUIRE_DATA_SIG="0"
 else
-    SETIP_REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-1}"
+    # 验签开关收敛为单一入口：只认 SETIP_ALLOW_UNSIGNED_DATA / --allow-unsigned。
+    # 直接用 SETIP_REQUIRE_DATA_SIG=0 关闭验签不再生效，避免环境变量静默绕过签名校验。
+    if [ "${SETIP_REQUIRE_DATA_SIG:-1}" = "0" ]; then
+        printf '%s[WARN]%s 环境变量 SETIP_REQUIRE_DATA_SIG=0 已被忽略：关闭验签请显式使用 --allow-unsigned 或 SETIP_ALLOW_UNSIGNED_DATA=1\n' \
+            "${C_YELLOW:-}" "${C_RESET:-}" >&2
+    fi
+    SETIP_REQUIRE_DATA_SIG="1"
 fi
 SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-1048576}"
 [[ "$SETIP_MAX_IPLIST_BYTES" =~ ^[1-9][0-9]*$ ]] || SETIP_MAX_IPLIST_BYTES="1048576"
@@ -552,6 +558,14 @@ escape_conf_val() {
         esac
     done
     printf '%s' "$out"
+}
+
+# 判断两个地区码串是否等价（忽略顺序与重复），用于 add 子命令的幂等判定
+_codes_equal() {
+    local _ce_a="" _ce_b=""
+    _ce_a="$(printf '%s' "${1:-}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | LC_ALL=C sort -u | tr '\n' ',')"
+    _ce_b="$(printf '%s' "${2:-}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | LC_ALL=C sort -u | tr '\n' ',')"
+    [ -n "$_ce_a" ] && [ "$_ce_a" = "$_ce_b" ]
 }
 
 # 原子写文件：内容走 stdin，先写同目录临时文件再 rename，避免写到一半留下截断文件

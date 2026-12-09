@@ -44,6 +44,10 @@ _acquire_setip_lock() {
         log_err "创建并发锁目录失败: ${lock_dir}"
         return 1
     }
+    # 状态目录由取锁路径先创建时，必须同时收紧权限；否则 load_config 里“仅在目录不存在时 chmod 0700”永远不会执行
+    if [ "$lock_dir" = "${SETIP_DIR:-}" ]; then
+        chmod 0700 "$lock_dir" 2>/dev/null || true
+    fi
     if [ -L "$lock_file" ] || [ -L "${lock_file}.mkdirlock" ]; then
         log_err "安全校验失败：并发锁文件不能为符号链接: ${lock_file}"
         return 1
@@ -78,7 +82,12 @@ _acquire_setip_lock() {
     local waited=0 holder_pid=""
     while true; do
         if mkdir "$mlock" 2>/dev/null; then
-            printf '%s\n' "$$" > "${mlock}/pid" 2>/dev/null || true
+            if ! printf '%s\n' "$$" > "${mlock}/pid" 2>/dev/null; then
+                # pid 写入失败必须回滚目录，否则该锁永远不会被判定为陈旧，后续所有调用都会等满超时
+                rmdir "$mlock" 2>/dev/null || true
+                log_err "创建并发锁 pid 文件失败: ${mlock}/pid"
+                return 1
+            fi
             _SETIP_LOCK_FD=""
             _SETIP_LOCK_MKDIR="$mlock"
             _SETIP_LOCK_DEPTH=1
@@ -89,6 +98,16 @@ _acquire_setip_lock() {
             IFS= read -r holder_pid < "${mlock}/pid" 2>/dev/null || true
             _trim_var holder_pid
             if [[ "$holder_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$holder_pid" 2>/dev/null; then
+                rm -rf -- "$mlock" 2>/dev/null || true
+                continue
+            fi
+        else
+            # pid 文件缺失（写盘被强杀等）：目录超过 60 秒未更新即视为陈旧锁
+            local lock_now="" lock_mt=""
+            lock_now="$(date +%s 2>/dev/null || printf '0')"
+            lock_mt="$(stat -c '%Y' "$mlock" 2>/dev/null || printf '0')"
+            if [[ "$lock_now" =~ ^[0-9]+$ ]] && [[ "$lock_mt" =~ ^[0-9]+$ ]] \
+                && [ "$lock_now" -gt 0 ] && [ $((lock_now - lock_mt)) -gt 60 ]; then
                 rm -rf -- "$mlock" 2>/dev/null || true
                 continue
             fi
@@ -264,14 +283,18 @@ _truncate_log_file() {
     line_count="$(wc -l < "$log_path" 2>/dev/null || printf '0')"
     line_count="${line_count//[[:space:]]/}"
     if [[ "$line_count" =~ ^[0-9]+$ ]] && [ "$line_count" -gt "$max_lines" ]; then
-        local tmp_log=""
+        # 保留原 inode 与原权限：用 mv 换新文件会让仍在 >> 追加的进程写丢内容，并把 0644 改成 0600
+        local tmp_log="" orig_mode="0644"
+        [ -L "$log_path" ] && return 0
+        orig_mode="$(stat -c '%a' "$log_path" 2>/dev/null || stat -f '%Lp' "$log_path" 2>/dev/null || printf '0644')"
+        [[ "$orig_mode" =~ ^[0-7]{3,4}$ ]] || orig_mode="0644"
         tmp_log="$(mktemp "${log_path}.tmp.XXXXXX" 2>/dev/null)" || return 0
-        if tail -n "$max_lines" "$log_path" > "$tmp_log" 2>/dev/null && [ ! -L "$log_path" ]; then
-            chmod 0600 "$tmp_log" 2>/dev/null || true
-            mv -f -- "$tmp_log" "$log_path" 2>/dev/null || rm -f -- "$tmp_log" 2>/dev/null || true
-        else
-            rm -f -- "$tmp_log" 2>/dev/null || true
+        if tail -n "$max_lines" "$log_path" > "$tmp_log" 2>/dev/null; then
+            if cat "$tmp_log" > "$log_path" 2>/dev/null; then
+                chmod "$orig_mode" "$log_path" 2>/dev/null || true
+            fi
         fi
+        rm -f -- "$tmp_log" 2>/dev/null || true
     fi
 }
 
@@ -2318,7 +2341,7 @@ _validate_ip_dataset_dir() {
     REQUIRE_DISJOINT_PROVINCES="${SETIP_REQUIRE_DISJOINT_PROVINCES:-0}" \
     PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
     ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
-    ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-0}" \
+    ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-${SETIP_ALLOW_STALE_MANIFEST:-0}}" \
     SETIP_MAX_IPLIST_BYTES="$max_bytes" \
     SETIP_MAX_IPLIST_LINES="$max_lines" \
     run_engine_mode "validate_dataset" >/dev/null 2>&1

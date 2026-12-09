@@ -1225,7 +1225,7 @@ PY
 
             if [ "$exact_match_idx" -ge 0 ]; then
                 _parse_fw_rule "${RULES[$exact_match_idx]}" codes target state
-                if [ "$codes" = "$parsed_regions" ]; then
+                if _codes_equal "$codes" "$parsed_regions"; then
                     _cli_log_ok "$json_out" "规则已存在: ${norm_ports} -> $(format_regions_display "$parsed_regions")"
                     local apply_rc=0 applied_str="false"
                     if [ "$do_apply" -eq 1 ]; then
@@ -2831,16 +2831,26 @@ run_doctor() {
 
     # 4. 内核表与内核转发
     if [ "$nft_perm_err" -eq 0 ] && command -v nft >/dev/null 2>&1; then
-        if [ "$ENABLE_FW" = "yes" ] && [ "$has_fw_rules" -eq 1 ] && ! _is_module_paused fw && ! module_is_dirty fw; then
+        # 表是否存在必须先判：module_is_dirty 把“内核表缺失”也算作 dirty，
+        # 若先判 !dirty 再查表，“表被外部清空”会被降级为“待应用”而不是 error
+        if [ "$ENABLE_FW" = "yes" ] && [ "$has_fw_rules" -eq 1 ] && ! _is_module_paused fw; then
             if _nft_table_exists inet "$NFT_TABLE"; then
-                _doc_add_check "nft_fw" "ok" "防火墙内核表" "table inet ${NFT_TABLE} 已加载"
+                if module_is_dirty fw; then
+                    _doc_add_check "nft_fw" "warn" "防火墙内核表" "table inet ${NFT_TABLE} 已加载，但配置待应用"
+                else
+                    _doc_add_check "nft_fw" "ok" "防火墙内核表" "table inet ${NFT_TABLE} 已加载"
+                fi
             else
                 _doc_add_check "nft_fw" "error" "防火墙内核表" "table inet ${NFT_TABLE} 未加载"
             fi
         fi
-        if [ "$ENABLE_PF" = "yes" ] && [ "$has_pf_rules" -eq 1 ] && ! _is_module_paused pf && ! module_is_dirty pf; then
+        if [ "$ENABLE_PF" = "yes" ] && [ "$has_pf_rules" -eq 1 ] && ! _is_module_paused pf; then
             if _nft_table_exists ip "$PF_NFT_TABLE"; then
-                _doc_add_check "nft_pf" "ok" "转发内核表" "table ip ${PF_NFT_TABLE} 已加载"
+                if module_is_dirty pf; then
+                    _doc_add_check "nft_pf" "warn" "转发内核表" "table ip ${PF_NFT_TABLE} 已加载，但配置待应用"
+                else
+                    _doc_add_check "nft_pf" "ok" "转发内核表" "table ip ${PF_NFT_TABLE} 已加载"
+                fi
             else
                 _doc_add_check "nft_pf" "error" "转发内核表" "table ip ${PF_NFT_TABLE} 未加载"
             fi
@@ -3558,6 +3568,7 @@ setip v${SETIP_VERSION}
 用法:
   setip                                        启动交互菜单
   setip apply [--fw|--pf|--npm] [--refresh] [--cache] [--force]
+                                               [--allow-unsigned] [--allow-stale-manifest]
                                                应用规则（默认更新 IP 库并全量同步；
                                                --fw/--pf/--npm 默认复用缓存）
   setip update [--fw|--pf|--npm] [--cache] [--force]
@@ -3626,6 +3637,7 @@ main() {
                     --refresh) cache_mode="force_refresh" ;;
                     --strict-refresh) cache_mode="force_refresh"; SETIP_STRICT_REFRESH="1" ;;
                     --allow-unsigned) SETIP_ALLOW_UNSIGNED_DATA="1"; SETIP_REQUIRE_DATA_SIG="0" ;;
+                    --allow-stale-manifest) SETIP_ALLOW_STALE_MANIFEST="1" ;;
                     --cache) cache_mode="prefer_cache" ;;
                     -h|--help) print_help; return 0 ;;
                     *) log_err "未知参数: $1"; return 1 ;;

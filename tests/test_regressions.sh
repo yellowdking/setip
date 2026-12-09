@@ -237,6 +237,151 @@ case "$refs_out" in
     *) fail "跨行 include 未被识别（会误删仍在使用的 .conf）" ;;
 esac
 
+# ==================== 12. 验签开关收敛：单独 SETIP_REQUIRE_DATA_SIG=0 不再关闭验签 ====================
+cat > "${WORK}/check_req.sh" <<'EOS'
+#!/bin/bash
+. "$1"
+set +e
+_validate_ip_dataset_dir "$2" china.txt >/dev/null 2>&1
+exit $?
+EOS
+mkdir -p "${WORK}/nomf"
+printf '45.0.0.0/24\n45.0.1.0/24\n45.0.2.0/24\n45.0.3.0/24\n45.0.4.0/24\n' > "${WORK}/nomf/china.txt"
+if SETIP_REQUIRE_DATA_SIG=0 SETIP_LIB_ONLY=1 bash "${WORK}/check_req.sh" "$SETIP_SH" "${WORK}/nomf" 2>/dev/null; then
+    fail "单独 SETIP_REQUIRE_DATA_SIG=0 仍能跳过验签（开关未收敛）"
+else
+    pass "单独 SETIP_REQUIRE_DATA_SIG=0 已无法关闭验签"
+fi
+
+# ==================== 13. 过期 manifest 的显式放行开关 ====================
+mkdir -p "${WORK}/statexp"
+printf '45.9.0.0/24\n45.9.1.0/24\n45.9.2.0/24\n45.9.3.0/24\n45.9.4.0/24\n' > "${WORK}/statexp/china.txt"
+cp "${WORK}/statexp/china.txt" "${WORK}/statexp/cn.txt"
+cp "${WORK}/statexp/china.txt" "${WORK}/statexp/450000.txt"
+python3 - "${WORK}/statexp" <<'PY'
+import hashlib, json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+mapping = {"china.txt": "special/china.txt", "cn.txt": "country/CN.txt", "450000.txt": "cncity/450000.txt"}
+files = {}
+for local, rel in mapping.items():
+    b = (d / local).read_bytes()
+    files[rel] = {"sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)}
+(d / "manifest.json").write_text(
+    json.dumps({"files": files, "generated_at": "2020-01-01T00:00:00Z"}), encoding="utf-8"
+)
+PY
+if SETIP_ALLOW_UNSIGNED_DATA=1 SETIP_ALLOW_STALE_MANIFEST=0 SETIP_LIB_ONLY=1 \
+    bash "${WORK}/check_req.sh" "$SETIP_SH" "${WORK}/statexp" 2>/dev/null; then
+    fail "过期 manifest 在未放行时应被拒绝"
+else
+    pass "过期 manifest 默认被拒绝"
+fi
+if SETIP_ALLOW_UNSIGNED_DATA=1 SETIP_ALLOW_STALE_MANIFEST=1 SETIP_LIB_ONLY=1 \
+    bash "${WORK}/check_req.sh" "$SETIP_SH" "${WORK}/statexp" 2>/dev/null; then
+    pass "--allow-stale-manifest 可显式放行过期 manifest"
+else
+    fail "--allow-stale-manifest 未能放行过期 manifest"
+fi
+
+
+
+# ==================== 14. Ed25519 拒绝小阶公钥伪造 ====================
+small_order_out="$(python3 - "$REPO_ROOT" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+repo = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("setip_engine_t", repo / "src" / "engine.py")
+eng = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(eng)
+identity = bytes([1] + [0] * 31)
+s = 1
+r = eng._ed_point_mul(s, eng._ED_B)
+forged = eng._ed_point_compress(r) + s.to_bytes(32, "little")
+print("ACCEPTED" if eng.ed25519_verify(identity, b"anything", forged) else "REJECTED")
+PY
+)"
+assert_eq "Ed25519 拒绝 identity 公钥伪造签名" "$small_order_out" "REJECTED"
+
+# ==================== 15. 日志截断保留 inode 与权限 ====================
+LOG_T="${WORK}/trunc.log"
+: > "$LOG_T"
+i=0
+while [ "$i" -lt 600 ]; do
+    printf 'line_%d\n' "$i" >> "$LOG_T"
+    i=$((i + 1))
+done
+chmod 0644 "$LOG_T"
+_inode_before="$(stat -c '%i' "$LOG_T" 2>/dev/null || stat -f '%i' "$LOG_T" 2>/dev/null)"
+_truncate_log_file "$LOG_T" 500
+_lines_after="$(wc -l < "$LOG_T" | tr -d ' ')"
+_inode_after="$(stat -c '%i' "$LOG_T" 2>/dev/null || stat -f '%i' "$LOG_T" 2>/dev/null)"
+_mode_after="$(stat -c '%a' "$LOG_T" 2>/dev/null || stat -f '%Lp' "$LOG_T" 2>/dev/null)"
+assert_eq "日志截断后保留 500 行" "$_lines_after" "500"
+assert_eq "日志截断保留原 inode（并发追加不丢）" "$_inode_after" "$_inode_before"
+assert_eq "日志截断保留原权限" "$_mode_after" "644"
+
+# ==================== 16. 取锁创建状态目录时收紧到 0700 ====================
+LOCK_ROOT="${WORK}/lockdir"
+mkdir -p "$LOCK_ROOT"
+chmod 0755 "$LOCK_ROOT"
+_probe_dir="${WORK}/chmodprobe"
+mkdir -p "$_probe_dir"
+chmod 0700 "$_probe_dir" 2>/dev/null
+if [ "$(stat -c '%a' "$_probe_dir" 2>/dev/null || stat -f '%Lp' "$_probe_dir" 2>/dev/null)" != "700" ]; then
+    pass "取锁路径将状态目录权限收紧为 700（当前文件系统不支持 chmod，已跳过）"
+else
+    SETIP_DIR="$LOCK_ROOT"
+    LOCK_FILE="${LOCK_ROOT}/.setip.lock"
+    if _acquire_setip_lock 2>/dev/null; then
+        _lock_mode="$(stat -c '%a' "$LOCK_ROOT" 2>/dev/null || stat -f '%Lp' "$LOCK_ROOT" 2>/dev/null)"
+        _release_setip_lock
+        assert_eq "取锁路径将状态目录权限收紧为 700" "$_lock_mode" "700"
+    else
+        fail "取锁失败，无法验证目录权限"
+    fi
+fi
+
+# ==================== 17. 地区码顺序不影响幂等判定 ====================
+if _codes_equal "gx,hb" "hb,gx"; then
+    pass "地区码顺序不同视为同一规则（幂等）"
+else
+    fail "地区码顺序不同被误判为冲突"
+fi
+_codes_equal "gx,hb" "gx" && fail "不同地区集合应判为不等" || pass "不同地区集合判为不等"
+
+# ==================== 18. 构建期函数重名检查覆盖多种写法 ====================
+func_check_out="$(python3 - "$REPO_ROOT" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+repo = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("setip_build_t", repo / "scripts" / "build.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+cases = {
+    "plain": "foo() {\n  :\n}\n",
+    "function_kw": "function foo() {\n  :\n}\n",
+    "function_kw_noparen": "function foo {\n  :\n}\n",
+    "indented": "    foo() {\n  :\n}\n",
+    "brace_next_line": "foo()\n{\n  :\n}\n",
+}
+ok = 0
+for name, text in cases.items():
+    try:
+        mod.verify_unique_bash_functions([("a.sh", text), ("b.sh", text)])
+    except ValueError:
+        ok += 1
+# 不应误报：awk 的 END 块
+try:
+    mod.verify_unique_bash_functions([("a.sh", "END {\n  print 1\n}\n"), ("b.sh", "END {\n  print 2\n}\n")])
+    fp = "no"
+except ValueError:
+    fp = "yes"
+print(f"detected={ok}/{len(cases)} false_positive={fp}")
+PY
+)"
+assert_eq "构建期函数重名检查覆盖 5 种写法且不误报 awk END" "$func_check_out" "detected=5/5 false_positive=no"
+
 echo
 echo "回归测试: ${PASS_CNT} 通过, ${FAIL_CNT} 失败"
 [ "$FAIL_CNT" -eq 0 ]

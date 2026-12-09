@@ -14,7 +14,13 @@ from pathlib import Path
 EMBED_MARKER = "# @@EMBED_ENGINE_PY@@"
 HEREDOC_DELIM = "PY"
 EXPECTED_PROVINCE_COUNT = 34
-TOP_FUNC_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
+TOP_FUNC_RE = re.compile(
+    r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([ \t]*\)[ \t]*\{?[ \t]*$"
+)
+TOP_FUNC_KW_RE = re.compile(
+    r"^[ \t]*function[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\([ \t]*\))?[ \t]*\{?[ \t]*$"
+)
+TOP_BRACE_RE = re.compile(r"^[ \t]*\{[ \t]*$")
 VERSION_RE = re.compile(r'(?m)^SETIP_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"[ \t]*$')
 
 
@@ -59,21 +65,30 @@ def verify_header_metadata(header_text: str) -> None:
 
 
 def verify_unique_bash_functions(modules: list[tuple[str, str]]) -> None:
-    """Ensure top-level Bash function definitions do not silently collide across src/*.sh."""
+    """Ensure top-level Bash function definitions do not silently collide across src/*.sh.
+
+    Covers `name() {`, `function name() {`, `function name {`, indented definitions, and
+    `{` on the following line — all legal and equivalent in Bash.
+    """
     seen: dict[str, tuple[str, int]] = {}
     for rel_name, text in modules:
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            match = TOP_FUNC_RE.match(line)
+        lines = text.splitlines()
+        for idx, line in enumerate(lines, start=1):
+            match = TOP_FUNC_RE.match(line) or TOP_FUNC_KW_RE.match(line)
             if not match:
                 continue
+            # 行内没有 `{` 时，要求下一行（可能缩进）以 `{` 开头，避免把普通单词行误判为函数定义
+            if "{" not in line:
+                if idx >= len(lines) or not TOP_BRACE_RE.match(lines[idx]):
+                    continue
             fn_name = match.group(1)
             if fn_name in seen:
                 prev_file, prev_line = seen[fn_name]
                 raise ValueError(
                     f"Duplicate top-level Bash function '{fn_name}' in "
-                    f"{rel_name}:{lineno} (already defined in {prev_file}:{prev_line})"
+                    f"{rel_name}:{idx} (already defined in {prev_file}:{prev_line})"
                 )
-            seen[fn_name] = (rel_name, lineno)
+            seen[fn_name] = (rel_name, idx)
 
 
 def parse_header_provinces(header_text: str) -> list[tuple[str, str, str]]:
