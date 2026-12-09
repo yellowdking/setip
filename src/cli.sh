@@ -2030,6 +2030,8 @@ _print_npm_op_json() {
     J_REMOVED="$rem_nl" \
     J_RETAINED="$ret_nl" \
     J_INC_CLEANED="${NPM_LAST_CLEANED_INCLUDES_COUNT:-0}" \
+    J_HOST_INC_CLEANED="${NPM_LAST_CLEANED_HOST_INCLUDES_COUNT:-0}" \
+    J_DB_INC_CLEANED="${NPM_LAST_CLEANED_DB_INCLUDES_COUNT:-0}" \
     J_ERR="$err_msg" \
     python3 - "$@" <<'PY'
 import json, os, sys
@@ -2041,6 +2043,8 @@ out = {
     "removed": [x for x in os.environ.get("J_REMOVED", "").splitlines() if x],
     "retained": [x for x in os.environ.get("J_RETAINED", "").splitlines() if x],
     "includes_cleaned": int(os.environ.get("J_INC_CLEANED", "0") or 0),
+    "host_includes_cleaned": int(os.environ.get("J_HOST_INC_CLEANED", "0") or 0),
+    "db_includes_cleaned": int(os.environ.get("J_DB_INC_CLEANED", "0") or 0),
 }
 for kv in sys.argv[1:]:
     if "=" not in kv:
@@ -2085,6 +2089,8 @@ _cli_npm() {
     NPM_LAST_RETAINED_CONFS=()
     NPM_LAST_CLEANED_HOST_FILES=()
     NPM_LAST_CLEANED_INCLUDES_COUNT=0
+    NPM_LAST_CLEANED_HOST_INCLUDES_COUNT=0
+    NPM_LAST_CLEANED_DB_INCLUDES_COUNT=0
     NPM_LAST_DEPLOY_RELOADED=0
 
     local -a pos=()
@@ -2315,7 +2321,10 @@ PY
             local codes target state
             _parse_fw_rule "${RULES[$match_idx]}" codes target state
             if [ "$do_clean_includes" -eq 1 ]; then
-                _cli_run_apply "$json_out" clean_npm_geoip_includes "${target}.conf" || {
+                local -a _del_inc_args=()
+                [ "$do_apply" -eq 1 ] && _del_inc_args+=("--reload")
+                _del_inc_args+=("${target}.conf")
+                _cli_run_apply "$json_out" clean_npm_geoip_includes "${_del_inc_args[@]}" || {
                     _release_setip_lock
                     [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "del" "false" "自动移除站点 include 引用失败" "name=${target}"
                     return 1
@@ -2391,6 +2400,17 @@ PY
                     else
                         new_en="yes"
                     fi
+                    local apply_rc=0 applied_str="false" err_msg=""
+                    if [ "$new_en" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
+                        local -a _tog_all_inc_args=()
+                        [ "$do_apply" -eq 1 ] && _tog_all_inc_args+=("--reload")
+                        _tog_all_inc_args+=("--all")
+                        if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tog_all_inc_args[@]}"; then
+                            _release_setip_lock
+                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "enable_npm=bool:${ENABLE_NPM}"
+                            return 1
+                        fi
+                    fi
                     ENABLE_NPM="$new_en"
                     if ! save_config; then
                         _release_setip_lock
@@ -2398,10 +2418,6 @@ PY
                         return 1
                     fi
                     _cli_log_ok "$json_out" "NPM 开关: ${ENABLE_NPM}"
-                    local apply_rc=0 applied_str="false" err_msg=""
-                    if [ "$ENABLE_NPM" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
-                        _cli_run_apply "$json_out" clean_npm_geoip_includes --all || apply_rc=$?
-                    fi
                     if [ "$apply_rc" -eq 0 ] && [ "$do_apply" -eq 1 ]; then
                         if [ "$ENABLE_NPM" = "yes" ]; then
                             if _cli_run_apply "$json_out" apply_npm_only prefer_cache; then
@@ -2464,14 +2480,21 @@ PY
                     fi
                     local tog_rc=0 applied_str="false" err_msg=""
                     if [ "$next_st" = "off" ] && [ "$do_clean_includes" -eq 1 ]; then
-                        _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tt}.conf" || tog_rc=$?
+                        local -a _tog_inc_args=()
+                        [ "$do_apply" -eq 1 ] && _tog_inc_args+=("--reload")
+                        _tog_inc_args+=("${_tt}.conf")
+                        if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tog_inc_args[@]}"; then
+                            _release_setip_lock
+                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "target=${_tt}" "state=${_ts}" "enabled=bool:${_ts}"
+                            return 1
+                        fi
                     fi
                     if [ "$tog_rc" -eq 0 ]; then
                         _cli_run_apply "$json_out" setip_npm_toggle_indices_locked "$match_idx" "$explicit" "$do_apply" || tog_rc=$?
                     fi
                     if [ "$do_apply" -eq 1 ]; then
                         if [ "$tog_rc" -ne 0 ]; then
-                            err_msg="应用 NPM 自定义组状态变更失败"
+                            [ -z "$err_msg" ] && err_msg="应用 NPM 自定义组状态变更失败"
                         elif [ "$next_st" = "off" ] && _npm_target_was_retained "${_tt}.conf"; then
                             tog_rc=1
                             err_msg="${_tt}.conf 仍被站点引用而保留生效中（可加 --clean-includes 自动移除站点 include 引用）"
@@ -2527,6 +2550,17 @@ PY
                     return 1
                     ;;
             esac
+            local apply_rc=0 applied_str="false" err_msg=""
+            if [ "$new_cf" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
+                local -a _cf_inc_args=()
+                [ "$do_apply" -eq 1 ] && _cf_inc_args+=("--reload")
+                _cf_inc_args+=("cloudflare-realip.conf")
+                if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_cf_inc_args[@]}"; then
+                    _release_setip_lock
+                    [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "cf-realip" "false" "自动移除站点 include 引用失败" "cf_realip=bool:${NPM_CF_REALIP:-no}"
+                    return 1
+                fi
+            fi
             NPM_CF_REALIP="$new_cf"
             if ! save_config; then
                 _release_setip_lock
@@ -2534,10 +2568,6 @@ PY
                 return 1
             fi
             _cli_log_ok "$json_out" "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
-            local apply_rc=0 applied_str="false" err_msg=""
-            if [ "$NPM_CF_REALIP" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
-                _cli_run_apply "$json_out" clean_npm_geoip_includes "cloudflare-realip.conf" || apply_rc=$?
-            fi
             if [ "$apply_rc" -eq 0 ] && [ "$do_apply" -eq 1 ]; then
                 if [ "$ENABLE_NPM" = "yes" ]; then
                     _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?
@@ -3427,7 +3457,11 @@ uninstall_setip() {
         uninst_err=1
     fi
     if [ "$clean_inc" = "1" ]; then
-        NPM_OUT_DIR="$npm_out_dir_hint" clean_npm_geoip_includes --all || uninst_err=1
+        if [ "$purge_npm" = "1" ] && [ -d "$npm_out_dir_hint" ]; then
+            NPM_OUT_DIR="$npm_out_dir_hint" clean_npm_geoip_includes --all || uninst_err=1
+        else
+            NPM_OUT_DIR="$npm_out_dir_hint" clean_npm_geoip_includes --reload --all || uninst_err=1
+        fi
     fi
     if [ "$purge_npm" = "1" ] && [ -d "$npm_out_dir_hint" ]; then
         NPM_OUT_DIR="$npm_out_dir_hint" cleanup_unreferenced_npm_confs || uninst_err=1
