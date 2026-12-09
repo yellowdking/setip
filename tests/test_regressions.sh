@@ -28,6 +28,16 @@ SETIP_LIB_ONLY=1
 . "$SETIP_SH"
 set +e
 
+# cp 包装：默认透传，_CP_FAIL=1 时模拟拷贝失败（供 NPM 回滚用例使用）。
+# 必须在使用 cp 之前定义，否则 shellcheck SC2218 会报「函数定义晚于使用」。
+_CP_FAIL=0
+cp() {
+    if [ "$_CP_FAIL" = "1" ]; then
+        return 1
+    fi
+    command cp "$@"
+}
+
 # ==================== 1. 失败回滚不得删除仍在生效的表 ====================
 _rollback_calls=""
 _nft_table_exists() { return 0; }
@@ -202,10 +212,10 @@ fi
 mkdir -p "${WORK}/npm_out" "${WORK}/npm_bak"
 printf '# GeoIP: managed\nset_real_ip_from 1.2.3.4;\n' > "${WORK}/npm_out/gx.conf"
 printf '# GeoIP: managed\n' > "${WORK}/npm_bak/gx.conf"
-cp() { return 1; }   # 模拟拷贝失败
+_CP_FAIL=1   # 模拟拷贝失败
 _restore_rc=0
 _restore_npm_backup "${WORK}/npm_out" "${WORK}/npm_bak" || _restore_rc=$?
-unset -f cp
+_CP_FAIL=0
 if [ -f "${WORK}/npm_out/gx.conf" ]; then
     pass "NPM 回滚拷贝失败时保留现有规则文件（不再先删后拷）"
 else
