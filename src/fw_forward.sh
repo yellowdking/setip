@@ -125,6 +125,34 @@ _release_setip_lock() {
     return 0
 }
 
+# 只读共享锁（供 setip test 等只读查询避免与缓存整集切换竞争）
+_acquire_setip_shared_lock() {
+    if [ "${_SETIP_LOCK_DEPTH:-0}" -gt 0 ] || [ -n "${_SETIP_SHARED_LOCK_FD:-}" ]; then
+        return 0
+    fi
+    command -v flock >/dev/null 2>&1 || return 0
+    local lock_file="${LOCK_FILE:-${SETIP_DIR}/.setip.lock}"
+    [ -r "$lock_file" ] && [ ! -L "$lock_file" ] || return 0
+    local new_fd=""
+    if exec {new_fd}<"$lock_file" 2>/dev/null; then
+        if flock -s -w 10 "$new_fd" 2>/dev/null; then
+            _SETIP_SHARED_LOCK_FD="$new_fd"
+        else
+            exec {new_fd}<&- 2>/dev/null || true
+        fi
+    fi
+    return 0
+}
+
+_release_setip_shared_lock() {
+    if [ -n "${_SETIP_SHARED_LOCK_FD:-}" ]; then
+        flock -u "$_SETIP_SHARED_LOCK_FD" 2>/dev/null || true
+        exec {_SETIP_SHARED_LOCK_FD}<&- 2>/dev/null || true
+        _SETIP_SHARED_LOCK_FD=""
+    fi
+    return 0
+}
+
 # 回收指定起始下标之后注册的临时工作目录（确保早退 return 1 路径也不残留 /tmp 目录）
 _cleanup_work_from_index() {
     local start_idx="${1:-0}"
@@ -1303,9 +1331,22 @@ EOF
     fi
 
     if [ "$changed" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
-        _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
-        [ "$need_geoip" -eq 1 ] && _run_no_lock_fd systemctl --no-ask-password enable --now "$u_timer" >/dev/null 2>&1 || true
-        [ "$need_pf" -eq 1 ] && _run_no_lock_fd systemctl --no-ask-password enable --now "$p_timer" >/dev/null 2>&1 || true
+        if ! _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1; then
+            log_err "systemd daemon-reload 失败，无法同步定时任务"
+            return 1
+        fi
+        if [ "$need_geoip" -eq 1 ]; then
+            if ! _run_no_lock_fd systemctl --no-ask-password enable --now "$u_timer" >/dev/null 2>&1; then
+                log_err "启用 systemd 定时器失败: ${u_timer}"
+                return 1
+            fi
+        fi
+        if [ "$need_pf" -eq 1 ]; then
+            if ! _run_no_lock_fd systemctl --no-ask-password enable --now "$p_timer" >/dev/null 2>&1; then
+                log_err "启用 systemd 定时器失败: ${p_timer}"
+                return 1
+            fi
+        fi
     fi
     return 0
 }
@@ -1329,13 +1370,16 @@ sync_cron() {
     fi
 
     local use_systemd_timers=0
-    if [ "${SETIP_MOCK_SYSTEMD_TIMERS:-0}" = "1" ]; then
+    if [ "${SETIP_NO_ROOT_CHECK:-0}" = "1" ] && [ "${SETIP_MOCK_SYSTEMD_TIMERS:-0}" = "1" ]; then
         if [ "$SETIP_SKIP_SYSTEMD" != "1" ]; then
             use_systemd_timers=1
         fi
     elif ! command -v crontab >/dev/null 2>&1; then
         if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
             use_systemd_timers=1
+        elif [ "$need_geoip_cron" -eq 1 ] || [ "$need_pf_cron" -eq 1 ]; then
+            log_err "系统未安装 crontab 且无可用 systemd，无法启用定时自动更新"
+            return 1
         else
             return 0
         fi
@@ -1543,7 +1587,31 @@ collect_proxy_host_ref_map() {
             fi
         fi
 
-        if [ "${NPM_RUNTIME:-auto}" = "native" ] || [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]]; then
+        if [[ "$out_dir" == /opt/1panel/* ]]; then
+            if [ -d "/opt/1panel/apps/openresty/openresty/conf/conf.d" ]; then
+                PROXY_HOST_DIR_FOUND=1
+                for f in /opt/1panel/apps/openresty/openresty/conf/conf.d/*.conf; do
+                    [ -f "$f" ] && ph_files+=("$f")
+                done
+            fi
+            for f in /opt/1panel/www/sites/*/proxy/*.conf; do
+                if [ -f "$f" ]; then
+                    PROXY_HOST_DIR_FOUND=1
+                    ph_files+=("$f")
+                fi
+            done
+        elif [[ "$out_dir" == /www/server/* ]]; then
+            if [ -f "/www/server/nginx/conf/nginx.conf" ]; then
+                PROXY_HOST_DIR_FOUND=1
+                ph_files+=("/www/server/nginx/conf/nginx.conf")
+            fi
+            if [ -d "/www/server/panel/vhost/nginx" ]; then
+                PROXY_HOST_DIR_FOUND=1
+                for f in /www/server/panel/vhost/nginx/*.conf; do
+                    [ -f "$f" ] && ph_files+=("$f")
+                done
+            fi
+        elif [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]] || { [ "${NPM_RUNTIME:-auto}" = "native" ] && [ "$PROXY_HOST_DIR_FOUND" -eq 0 ]; }; then
             if [ -f "/etc/nginx/nginx.conf" ]; then
                 PROXY_HOST_DIR_FOUND=1
                 ph_files+=("/etc/nginx/nginx.conf")
@@ -1563,34 +1631,6 @@ collect_proxy_host_ref_map() {
             if [ -d "/etc/nginx/sites-enabled" ]; then
                 PROXY_HOST_DIR_FOUND=1
                 for f in /etc/nginx/sites-enabled/*; do
-                    [ -f "$f" ] && ph_files+=("$f")
-                done
-            fi
-        fi
-
-        if [ "${NPM_RUNTIME:-auto}" = "native" ] || [[ "$out_dir" == /opt/1panel/* ]]; then
-            if [ -d "/opt/1panel/apps/openresty/openresty/conf/conf.d" ]; then
-                PROXY_HOST_DIR_FOUND=1
-                for f in /opt/1panel/apps/openresty/openresty/conf/conf.d/*.conf; do
-                    [ -f "$f" ] && ph_files+=("$f")
-                done
-            fi
-            for f in /opt/1panel/www/sites/*/proxy/*.conf; do
-                if [ -f "$f" ]; then
-                    PROXY_HOST_DIR_FOUND=1
-                    ph_files+=("$f")
-                fi
-            done
-        fi
-
-        if [ "${NPM_RUNTIME:-auto}" = "native" ] || [[ "$out_dir" == /www/server/* ]]; then
-            if [ -f "/www/server/nginx/conf/nginx.conf" ]; then
-                PROXY_HOST_DIR_FOUND=1
-                ph_files+=("/www/server/nginx/conf/nginx.conf")
-            fi
-            if [ -d "/www/server/panel/vhost/nginx" ]; then
-                PROXY_HOST_DIR_FOUND=1
-                for f in /www/server/panel/vhost/nginx/*.conf; do
                     [ -f "$f" ] && ph_files+=("$f")
                 done
             fi
@@ -2129,13 +2169,15 @@ _warn_if_cache_stale() {
     fi
 }
 
-# 严格校验 IP 名单文件（与 engine.py 完全一致）：限制体积与行数，拒绝前导零、畸形行、< /8 超大网段、全部 12 组私网/保留/CGNAT/文档段跨界覆盖及全部 8 组境外公共 DNS 投毒段
+# 严格校验 IP 名单文件（与 engine.py 完全一致）：限制体积与行数，拒绝前导零、畸形行、< /8 超大网段、全部 15 组私网/保留/CGNAT/文档/IANA特殊段跨界覆盖及全部 8 组境外公共 DNS 投毒段
 _is_valid_ip_list_file() {
     local f="${1:-}"
     local check_canary="${2:-1}"
     [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] || return 1
-    local max_bytes="${SETIP_MAX_IPLIST_BYTES:-4194304}"
-    local max_lines="${SETIP_MAX_IPLIST_LINES:-100000}"
+    local max_bytes="${SETIP_MAX_IPLIST_BYTES:-1048576}"
+    [[ "$max_bytes" =~ ^[1-9][0-9]*$ ]] || max_bytes="1048576"
+    local max_lines="${SETIP_MAX_IPLIST_LINES:-25000}"
+    [[ "$max_lines" =~ ^[1-9][0-9]*$ ]] || max_lines="25000"
     local fsize=""
     fsize="$(stat -c '%s' "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null || printf '0')"
     fsize="${fsize//[[:space:]]/}"
@@ -2145,7 +2187,9 @@ _is_valid_ip_list_file() {
     awk -v bom=$'\xef\xbb\xbf' -v chk_canary="$check_canary" -v max_ln="$max_lines" '
     BEGIN {
         valid = 0; bad = 0
-        # 12 组私网/回环/CGNAT/链路本地/文档测试/基准测试网段闭区间 [start, end]
+        max_ln = max_ln + 0
+        if (max_ln <= 0) max_ln = 25000
+        # 15 组私网/回环/CGNAT/链路本地/文档测试/基准测试/IANA 特殊段闭区间 [start, end]
         bs[1]  = 167772160;  be[1]  = 184549375   # 10.0.0.0/8
         bs[2]  = 1681915904; be[2]  = 1686110207  # 100.64.0.0/10
         bs[3]  = 2130706432; be[3]  = 2147483647  # 127.0.0.0/8
@@ -2153,11 +2197,14 @@ _is_valid_ip_list_file() {
         bs[5]  = 2886729728; be[5]  = 2887778303  # 172.16.0.0/12
         bs[6]  = 3221225472; be[6]  = 3221225727  # 192.0.0.0/24
         bs[7]  = 3221225984; be[7]  = 3221226239  # 192.0.2.0/24
-        bs[8]  = 3227017984; be[8]  = 3227018239  # 192.88.99.0/24
-        bs[9]  = 3232235520; be[9]  = 3232301055  # 192.168.0.0/16
-        bs[10] = 3323068416; be[10] = 3323199487  # 198.18.0.0/15
-        bs[11] = 3325256704; be[11] = 3325256959  # 198.51.100.0/24
-        bs[12] = 3405803776; be[12] = 3405804031  # 203.0.113.0/24
+        bs[8]  = 3223307264; be[8]  = 3223307519  # 192.31.196.0/24 (AS112-v4)
+        bs[9]  = 3224682752; be[9]  = 3224683007  # 192.52.193.0/24 (AMT)
+        bs[10] = 3227017984; be[10] = 3227018239  # 192.88.99.0/24
+        bs[11] = 3232235520; be[11] = 3232301055  # 192.168.0.0/16
+        bs[12] = 3232706560; be[12] = 3232706815  # 192.175.48.0/24 (Direct Delegation AS112)
+        bs[13] = 3323068416; be[13] = 3323199487  # 198.18.0.0/15
+        bs[14] = 3325256704; be[14] = 3325256959  # 198.51.100.0/24
+        bs[15] = 3405803776; be[15] = 3405804031  # 203.0.113.0/24
         # 8 组境外公共 DNS 金丝雀 /24 根段
         cs[1] = 16777216;   # 1.0.0.0/24
         cs[2] = 16843008;   # 1.1.1.0/24
@@ -2207,7 +2254,7 @@ _is_valid_ip_list_file() {
         net_end = net_start + span - 1
         # 排除 0.0.0.0/8 (< 1.0.0.0) 与 224.0.0.0/3 多播/保留段 (>= 224.0.0.0)
         if (net_start < 16777216 || net_end >= 3758096384) { bad = 1; exit 1 }
-        for (bi = 1; bi <= 12; bi++) {
+        for (bi = 1; bi <= 15; bi++) {
             if (net_start <= be[bi] && net_end >= bs[bi]) {
                 bad = 1
                 exit 1
@@ -2231,10 +2278,24 @@ _validate_ip_dataset_dir() {
     local d="${1:-}"
     shift || true
     [ -n "$d" ] && [ -d "$d" ] || return 1
+    local max_bytes="${SETIP_MAX_IPLIST_BYTES:-1048576}"
+    [[ "$max_bytes" =~ ^[1-9][0-9]*$ ]] || max_bytes="1048576"
+    local max_lines="${SETIP_MAX_IPLIST_LINES:-25000}"
+    [[ "$max_lines" =~ ^[1-9][0-9]*$ ]] || max_lines="25000"
+    local mf_path="" mf_sig_path=""
+    [ -f "${d}/manifest.json" ] && mf_path="${d}/manifest.json"
+    [ -f "${d}/manifest.json.sig" ] && mf_sig_path="${d}/manifest.json.sig"
     SRC_DIR="$d" \
     REQ_FILES="$*" \
-    SETIP_MAX_IPLIST_BYTES="${SETIP_MAX_IPLIST_BYTES:-4194304}" \
-    SETIP_MAX_IPLIST_LINES="${SETIP_MAX_IPLIST_LINES:-100000}" \
+    MANIFEST_FILE="$mf_path" \
+    MANIFEST_SIG_FILE="$mf_sig_path" \
+    DATA_PUBKEY="${SETIP_DATA_PUBKEY:-}" \
+    REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-0}" \
+    REQUIRE_DISJOINT_PROVINCES="${SETIP_REQUIRE_DISJOINT_PROVINCES:-0}" \
+    PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
+    ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
+    SETIP_MAX_IPLIST_BYTES="$max_bytes" \
+    SETIP_MAX_IPLIST_LINES="$max_lines" \
     run_engine_mode "validate_dataset" >/dev/null 2>&1
 }
 
@@ -2441,10 +2502,26 @@ sync_ip_lists() {
     fi
 
     local dl_ok=1
-    local max_dl_bytes="${SETIP_MAX_IPLIST_BYTES:-4194304}"
+    local max_dl_bytes="${SETIP_MAX_IPLIST_BYTES:-1048576}"
+    [[ "$max_dl_bytes" =~ ^[1-9][0-9]*$ ]] || max_dl_bytes="1048576"
     # shellcheck disable=SC2034
     SETIP_USED_STALE_CACHE_FALLBACK=0
     local -a seq_curl_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize "$max_dl_bytes" --retry 2 --connect-timeout 10 --max-time 60)
+
+    _download_ip_manifest_meta() {
+        rm -f -- "${dl_dir}/manifest.json" "${dl_dir}/manifest.json.sig" 2>/dev/null || true
+        if _run_curl_no_lock -fsSL --proto '=https' --tlsv1.2 --max-filesize 524288 --retry 1 --connect-timeout 8 --max-time 20 \
+            "${eff_base_url%/}/manifest.json" -o "${dl_dir}/manifest.json" 2>/dev/null; then
+            if [ -s "${dl_dir}/manifest.json" ]; then
+                _run_curl_no_lock -fsSL --proto '=https' --tlsv1.2 --max-filesize 4096 --retry 1 --connect-timeout 8 --max-time 15 \
+                    "${eff_base_url%/}/manifest.json.sig" -o "${dl_dir}/manifest.json.sig" 2>/dev/null || rm -f -- "${dl_dir}/manifest.json.sig" 2>/dev/null || true
+            else
+                rm -f -- "${dl_dir}/manifest.json" 2>/dev/null || true
+            fi
+        else
+            rm -f -- "${dl_dir}/manifest.json" 2>/dev/null || true
+        fi
+    }
 
     _download_ip_file_batch() {
         local _batch_ok=1 _rf="" _u=""
@@ -2491,9 +2568,11 @@ sync_ip_lists() {
 
     if ! _download_ip_file_batch "${download_files[@]}"; then
         dl_ok=0
+    else
+        _download_ip_manifest_meta
     fi
 
-    # 整集一致性预检：先将完整候选集放入独立验证目录交由 engine.py 做全量不变量与 CIDR 校验，防止单文件或跨版本混合污染缓存
+    # 整集一致性预检：先将完整候选集放入独立验证目录交由 engine.py 做清单验签、SHA-256、全量不变量与防暴增校验
     local cand_set_dir="${src_dir}/.cand_set"
     if [ "$dl_ok" -eq 1 ]; then
         rm -rf -- "$cand_set_dir" 2>/dev/null || true
@@ -2509,18 +2588,23 @@ sync_ip_lists() {
                     break
                 fi
             done
+            [ -f "${dl_dir}/manifest.json" ] && cp -a "${dl_dir}/manifest.json" "${cand_set_dir}/manifest.json" 2>/dev/null || true
+            [ -f "${dl_dir}/manifest.json.sig" ] && cp -a "${dl_dir}/manifest.json.sig" "${cand_set_dir}/manifest.json.sig" 2>/dev/null || true
         fi
-        if [ "$dl_ok" -eq 1 ] && ! _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+        if [ "$dl_ok" -eq 1 ] && ! _VALIDATE_PREV_CACHE_DIR="$CACHE_DIR" _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
             if [ "${#download_files[@]}" -lt "${#req_files[@]}" ]; then
                 log_warn "增量补拉名单与旧缓存存在版本跨度，正在全量同步整套名单..."
                 rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
                 mkdir -p "$dl_dir" "$cand_set_dir" || dl_ok=0
                 download_files=("${req_files[@]}")
                 if [ "$dl_ok" -eq 1 ] && _download_ip_file_batch "${download_files[@]}"; then
+                    _download_ip_manifest_meta
                     for rf in "${req_files[@]}"; do
                         cp -a "${dl_dir}/${rf}" "${cand_set_dir}/${rf}" || { dl_ok=0; break; }
                     done
-                    if [ "$dl_ok" -eq 1 ] && ! _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
+                    [ -f "${dl_dir}/manifest.json" ] && cp -a "${dl_dir}/manifest.json" "${cand_set_dir}/manifest.json" 2>/dev/null || true
+                    [ -f "${dl_dir}/manifest.json.sig" ] && cp -a "${dl_dir}/manifest.json.sig" "${cand_set_dir}/manifest.json.sig" 2>/dev/null || true
+                    if [ "$dl_ok" -eq 1 ] && ! _VALIDATE_PREV_CACHE_DIR="$CACHE_DIR" _validate_ip_dataset_dir "$cand_set_dir" "${req_files[@]}"; then
                         dl_ok=0
                     fi
                 else
@@ -2533,35 +2617,77 @@ sync_ip_lists() {
     fi
 
     if [ "$dl_ok" -eq 1 ]; then
-        mkdir -p "$CACHE_DIR" || {
+        local cache_parent=""
+        cache_parent="$(dirname "$CACHE_DIR")"
+        mkdir -p "$cache_parent" || {
             rm -rf -- "$dl_dir" "$cand_set_dir"
             return 1
         }
-        # 先把所有新文件全部暂存到同一文件系统临时文件，全部就绪后再集中原子替换
-        local -a staged_tmps=() staged_dsts=()
-        local tmp_cache="" stage_ok=1
-        for rf in "${download_files[@]}"; do
-            tmp_cache="$(mktemp "${CACHE_DIR}/.${rf}.tmp.XXXXXX")" || { stage_ok=0; break; }
-            staged_tmps+=("$tmp_cache")
-            staged_dsts+=("${CACHE_DIR}/${rf}")
-            if ! cp -a "${cand_set_dir}/${rf}" "$tmp_cache"; then
-                stage_ok=0
-                break
-            fi
-        done
+        # 整集目录级原子切换：构造完整新快照目录后以单次符号链接 rename(2) 替换 CACHE_DIR，彻底避免新旧混合半套缓存
+        local new_gen_dir="" tmp_link="" old_target="" old_real_dir="" stage_ok=1
+        new_gen_dir="$(mktemp -d "${cache_parent}/.cache_gen.XXXXXX")" || stage_ok=0
         if [ "$stage_ok" -eq 1 ]; then
-            local s_idx
-            for ((s_idx = 0; s_idx < ${#staged_tmps[@]}; s_idx++)); do
-                if ! mv -f -- "${staged_tmps[$s_idx]}" "${staged_dsts[$s_idx]}"; then
-                    stage_ok=0
-                    break
-                fi
+            chmod 0755 "$new_gen_dir" 2>/dev/null || true
+            if [ -d "$CACHE_DIR" ]; then
+                local existing_f="" existing_base=""
+                local ng_was_cache=0
+                shopt -q nullglob && ng_was_cache=1
+                shopt -s nullglob
+                for existing_f in "${CACHE_DIR%/}"/*.txt; do
+                    if [ -f "$existing_f" ] && [ ! -L "$existing_f" ]; then
+                        existing_base="$(basename "$existing_f")"
+                        if [ ! -f "${cand_set_dir}/${existing_base}" ]; then
+                            cp -a "$existing_f" "${new_gen_dir}/${existing_base}" || { stage_ok=0; break; }
+                        fi
+                    fi
+                done
+                [ "$ng_was_cache" -eq 0 ] && shopt -u nullglob
+            fi
+        fi
+        if [ "$stage_ok" -eq 1 ]; then
+            for rf in "${req_files[@]}"; do
+                cp -a "${cand_set_dir}/${rf}" "${new_gen_dir}/${rf}" || { stage_ok=0; break; }
             done
+            [ -f "${cand_set_dir}/manifest.json" ] && cp -a "${cand_set_dir}/manifest.json" "${new_gen_dir}/manifest.json" 2>/dev/null || true
+            [ -f "${cand_set_dir}/manifest.json.sig" ] && cp -a "${cand_set_dir}/manifest.json.sig" "${new_gen_dir}/manifest.json.sig" 2>/dev/null || true
+        fi
+        if [ "$stage_ok" -eq 1 ]; then
+            tmp_link="${cache_parent}/.cache_link.$$.${RANDOM}"
+            rm -f -- "$tmp_link" 2>/dev/null || true
+            if ln -s "$(basename "$new_gen_dir")" "$tmp_link"; then
+                if [ -L "$CACHE_DIR" ]; then
+                    old_target="$(readlink "$CACHE_DIR" 2>/dev/null || true)"
+                    if mv -Tf -- "$tmp_link" "$CACHE_DIR"; then
+                        if [ -n "$old_target" ] && [[ "$old_target" == .cache_gen.* ]] && [ -d "${cache_parent}/${old_target}" ]; then
+                            rm -rf -- "${cache_parent}/${old_target}" 2>/dev/null || true
+                        fi
+                    else
+                        stage_ok=0
+                    fi
+                elif [ -d "$CACHE_DIR" ]; then
+                    old_real_dir="${cache_parent}/.cache_old.$$.${RANDOM}"
+                    if mv -- "$CACHE_DIR" "$old_real_dir"; then
+                        if mv -Tf -- "$tmp_link" "$CACHE_DIR"; then
+                            rm -rf -- "$old_real_dir" 2>/dev/null || true
+                        else
+                            mv -- "$old_real_dir" "$CACHE_DIR" 2>/dev/null || true
+                            stage_ok=0
+                        fi
+                    else
+                        stage_ok=0
+                    fi
+                else
+                    mv -Tf -- "$tmp_link" "$CACHE_DIR" || stage_ok=0
+                fi
+            else
+                stage_ok=0
+            fi
         fi
         if [ "$stage_ok" -ne 1 ]; then
-            rm -f -- "${staged_tmps[@]}" 2>/dev/null || true
+            rm -f -- "${tmp_link:-}" 2>/dev/null || true
+            [ -n "$new_gen_dir" ] && rm -rf -- "$new_gen_dir" 2>/dev/null || true
             rm -rf -- "$dl_dir" "$cand_set_dir" 2>/dev/null || true
-            log_err "原子更新 IP 缓存文件失败"
+            log_err "原子更新 IP 缓存目录失败"
             return 1
         fi
         for rf in "${req_files[@]}"; do
