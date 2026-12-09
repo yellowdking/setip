@@ -112,13 +112,15 @@ jobs:
 
   release:
     needs: test-and-build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
 
       - name: Download dist artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -126,12 +128,25 @@ jobs:
           name: setip-dist
           path: dist/
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2
-        with:
-          files: |
-            dist/setip-linux-amd64
-            dist/setip-linux-arm64
-            dist/checksums.txt
-            dist/install.sh
-          generate_release_notes: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="$(sed -nE 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' internal/cli/cli.go | head -n1)"
+          if [[ -z "$VER" ]]; then
+            echo "无法从 internal/cli/cli.go 提取 Version" >&2
+            exit 1
+          fi
+          TAG="v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，跳过发布"
+            exit 0
+          fi
+          gh release create "$TAG" \
+            dist/setip-linux-amd64 \
+            dist/setip-linux-arm64 \
+            dist/checksums.txt \
+            dist/install.sh \
+            --target "${GITHUB_SHA}" \
+            --title "setip ${TAG}" \
+            --generate-notes
