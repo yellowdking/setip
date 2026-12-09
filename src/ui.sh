@@ -1963,9 +1963,10 @@ menu_manage_npm() {
         printf '  7) 切换全 34 省生成 (当前: %s)\n' "$NPM_ALL_PROVINCES"
         printf '  8) 启停自定义组\n'
         printf '  9) Cloudflare 真实 IP: %s\n' "${NPM_CF_REALIP:-no}"
+        printf '  10) 清理站点 include\n'
         printf '  0) 返回\n'
         local act="" rc=0
-        prompt_read act "请选择 [0-9]: " "" 0 || rc=$?
+        prompt_read act "请选择 [0-10]: " "" 0 || rc=$?
         if [ "$rc" -eq 2 ]; then
             return 0
         fi
@@ -2380,15 +2381,16 @@ menu_manage_npm() {
                     continue
                 fi
 
-                local ref_map_out="" ref_base ref_file
+                local ref_map_out="" ref_base ref_file has_del_refs=0
                 ref_map_out="$(collect_proxy_host_ref_map 2>/dev/null || true)"
-                local -a sel_nums=() real_del_indices=()
+                local -a sel_nums=() real_del_indices=() del_conf_names=()
                 local s_num real_idx
                 read -ra sel_nums <<< "$sel_str"
                 for s_num in "${sel_nums[@]}"; do
                     real_idx="${npm_indices[$((10#$s_num - 1))]}"
                     real_del_indices+=("$real_idx")
                     _parse_fw_rule "${RULES[$real_idx]}" codes target state
+                    del_conf_names+=("${target}.conf")
                     printf '  将删除 [%s]: %s.conf -> %s\n' "$s_num" "$target" "$(format_regions_display "$codes")"
                     if [ -n "$ref_map_out" ]; then
                         local -a matched_refs=()
@@ -2398,13 +2400,19 @@ menu_manage_npm() {
                             fi
                         done <<< "$ref_map_out"
                         if [ "${#matched_refs[@]}" -gt 0 ]; then
-                            log_warn "${target}.conf 仍被引用 (${matched_refs[*]})，将保留磁盘文件但停止更新"
+                            has_del_refs=1
+                            log_warn "${target}.conf 仍被站点引用 (${matched_refs[*]})"
                         fi
                     fi
                 done
                 if ! prompt_confirm "确认删除以上 ${#real_del_indices[@]} 个自定义组？ [y/N]: " n; then
                     set_last_notice info "已取消"
                     continue
+                fi
+                if [ "$has_del_refs" -eq 1 ]; then
+                    if prompt_confirm "同步移除站点 include 引用？ [Y/n]: " y; then
+                        clean_npm_geoip_includes "${del_conf_names[@]}" || true
+                    fi
                 fi
 
                 if setip_npm_del_indices_locked "${real_del_indices[*]}" 0; then
@@ -2503,11 +2511,34 @@ menu_manage_npm() {
                     continue
                 fi
                 log_ok "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
+                if [ "$NPM_CF_REALIP" = "no" ] && find_proxy_host_refs "cloudflare-realip.conf" >/dev/null 2>&1; then
+                    if prompt_confirm "同步移除站点 cloudflare-realip.conf 引用？ [Y/n]: " y; then
+                        clean_npm_geoip_includes "cloudflare-realip.conf" || true
+                    fi
+                fi
                 if [ "$ENABLE_NPM" = "yes" ]; then
                     CONFIG_DIRTY=1
                     prompt_apply_modules npm || true
                 else
                     set_last_notice ok "Cloudflare 真实 IP: ${NPM_CF_REALIP}（NPM 未开启）"
+                fi
+                ;;
+            10)
+                local inc_target=""
+                rc=0
+                prompt_read inc_target "目标规则名或 all（如 gx_gd / china.conf / all，q 取消）: " "" 1 || rc=$?
+                if [ "$rc" -eq 2 ]; then
+                    return 0
+                elif [ "$rc" -eq 1 ] || [ -z "$inc_target" ]; then
+                    set_last_notice info "已取消"
+                    continue
+                fi
+                local clean_arg="$inc_target"
+                [ "${clean_arg,,}" = "all" ] && clean_arg="--all"
+                if clean_npm_geoip_includes --reload "$clean_arg"; then
+                    set_last_notice ok "已移除 ${NPM_LAST_CLEANED_INCLUDES_COUNT:-0} 处 include 引用"
+                else
+                    set_last_notice err "清理 include 引用失败"
                 fi
                 ;;
             0|q|Q)
