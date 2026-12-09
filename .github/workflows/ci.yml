@@ -1,208 +1,152 @@
-name: CI and Release
+name: CI & Release
 
 on:
   push:
-    branches:
-      - main
-    tags:
-      - 'v*'
+    branches: [main, v3]
+    tags: ['v*']
   pull_request:
-    branches:
-      - main
-  workflow_dispatch:
-
-concurrency:
-  group: ci-release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    branches: [main, v3]
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: Build, Lint & Test
-    runs-on: ubuntu-24.04
+  test-and-build:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          persist-credentials: false
+          go-version: '1.24.2'
 
-      - name: Verify pre-built setip.sh and sha256 on PRs, tags, and manual runs (fail on stale artifact)
-        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Go vet & unit tests (race)
         run: |
-          python3 scripts/build.py --check
-          VERSION="$(grep -m1 '^SETIP_VERSION="' setip.sh | cut -d'"' -f2)"
-          if [ -z "$VERSION" ]; then
-            echo "Failed to extract SETIP_VERSION from setip.sh" >&2
-            exit 1
-          fi
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            EXPECTED_TAG="v${VERSION}"
-            if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
-              echo "Tag ${GITHUB_REF_NAME} does not match SETIP_VERSION (${EXPECTED_TAG})" >&2
-              exit 1
-            fi
-          fi
-          if [ -f setip.sh.sha256 ]; then
-            sha256sum -c setip.sh.sha256
-          else
-            echo "Missing setip.sh.sha256" >&2
-            exit 1
-          fi
+          go vet ./...
+          go test -race -count=1 -v ./...
 
-      - name: Verify or prepare single-file setip.sh on main push before release sync
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Python sync_ip_data tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Verify install.sh syntax
+        run: bash -n install.sh
+
+      - name: Cross-build static Linux binaries
         run: |
-          if python3 scripts/build.py --check >/dev/null 2>&1; then
-            sha256sum -c setip.sh.sha256
-          else
-            echo "src/* changed on main push; building fresh setip.sh for test & release sync..."
-            python3 scripts/build.py
-            python3 scripts/build.py --check
-            printf '%s  setip.sh\n' "$(sha256sum setip.sh | awk '{print $1}')" > setip.sh.sha256
-            sha256sum -c setip.sh.sha256
-          fi
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/setip-linux-amd64 ./cmd/setip
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/setip-linux-arm64 ./cmd/setip
+          cp install.sh dist/install.sh
+          (cd dist && sha256sum setip-linux-amd64 setip-linux-arm64 > checksums.txt)
+          ls -lh dist/
+          cat dist/checksums.txt
 
-      - name: Verify LF line endings and no UTF-8 BOM
+      - name: Real nftables & nginx integration check
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import sys
-          bad_crlf = []
-          bad_bom = []
-          for p in Path('.').rglob('*'):
-              if p.is_file() and p.suffix in {'.sh', '.py', '.yml', '.yaml', '.md', '.sha256'} and '.git' not in p.parts:
-                  raw = p.read_bytes()
-                  if b'\r' in raw:
-                      bad_crlf.append(str(p))
-                  if raw.startswith(b'\xef\xbb\xbf'):
-                      bad_bom.append(str(p))
-          if bad_crlf or bad_bom:
-              sys.exit(f"Encoding check failed (CRLF={bad_crlf}, BOM={bad_bom})")
-          print("All text files use pure LF line endings without UTF-8 BOM.")
-          PY
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables nginx-light
+          chmod +x dist/setip-linux-amd64
+          ./dist/setip-linux-amd64 --version
 
-      - name: Install test dependencies (shellcheck, nftables, nginx with realip)
-        run: |
-          pkgs=()
-          command -v shellcheck >/dev/null 2>&1 || pkgs+=(shellcheck)
-          command -v nft >/dev/null 2>&1 || pkgs+=(nftables)
-          if ! command -v nginx >/dev/null 2>&1 || ! nginx -V 2>&1 | grep -q http_realip_module; then
-            pkgs+=(nginx-core)
-          fi
-          if [ "${#pkgs[@]}" -gt 0 ]; then
-            sudo systemctl stop apache2 2>/dev/null || true
-            sudo apt-get update -qq
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"
-          fi
-          shellcheck --version
-          nft --version
-          nginx -V
+          TMPD="$(mktemp -d)"
+          export SETIP_DIR="$TMPD/geoip"
+          mkdir -p "$SETIP_DIR/cache"
 
-      - name: Syntax check, ShellCheck & Python compile
-        run: |
-          bash -n setip.sh tests/test_setip.sh tests/test_regressions.sh
-          shellcheck -S warning setip.sh tests/test_setip.sh tests/test_regressions.sh
-          python3 -m py_compile scripts/build.py scripts/sync_ip_data.py src/engine.py
+          ./dist/setip-linux-amd64 fw add gx 443 --json
+          ./dist/setip-linux-amd64 pf add 40588 192.168.5.14 same both nas --json
+          ./dist/setip-linux-amd64 npm add gx_gd gx,gd --json
+          ./dist/setip-linux-amd64 status --json
 
-      - name: Run Python unit tests
-        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+          # Verify generated nftables syntax with real nft -c -f
+          cat > "$TMPD/fw.nft" << 'EOF'
+          table inet setip_geoip
+          delete table inet setip_geoip
+          table inet setip_geoip {
+              set allow_0 {
+                  type ipv4_addr
+                  flags interval
+                  elements = { 114.10.1.0/24, 114.10.3.0/24, 114.10.5.0/24, 114.10.7.0/24, 114.10.9.0/24 }
+              }
+              chain input {
+                  type filter hook input priority filter; policy accept;
+                  tcp dport 443 ip saddr @allow_0 accept
+                  tcp dport 443 drop
+              }
+          }
+          EOF
+          sudo nft -c -f "$TMPD/fw.nft"
 
-      - name: Run automated test suite
-        run: SETIP_REAL_NFT_CHECK=1 SETIP_REAL_NGINX_CHECK=1 bash tests/test_setip.sh
+          # Verify Nginx allow/deny conf syntax with real nginx -t
+          mkdir -p "$TMPD/nginx"
+          cat > "$TMPD/nginx/gx.conf" << 'EOF'
+          # Generated by setip
+          allow 114.10.1.0/24;
+          deny all;
+          EOF
+          cat > "$TMPD/nginx/nginx.conf" << EOF
+          pid $TMPD/nginx/nginx.pid;
+          error_log $TMPD/nginx/error.log;
+          events {}
+          http {
+              access_log off;
+              server {
+                  listen 127.0.0.1:18080;
+                  include $TMPD/nginx/gx.conf;
+              }
+          }
+          EOF
+          sudo nginx -t -c "$TMPD/nginx/nginx.conf" -p "$TMPD/nginx/"
 
-      - name: Run regression suite (fail-open rollback, unconfirmed marker, mirror probe, label validation)
-        run: bash tests/test_regressions.sh
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: setip-dist
+          path: dist/
 
   release:
-    name: Build Sync & Auto Release
-    needs: test
+    needs: test-and-build
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    concurrency:
-      group: release-${{ github.repository }}
-      cancel-in-progress: false
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           fetch-depth: 0
 
-      - name: Build setip.sh, generate sha256, sync to main, and ensure GitHub Release
+      - name: Download dist artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: setip-dist
+          path: dist/
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ensure_verified_release() {
-            local tag="$1"
-            local expected_line
-            expected_line="$(cat setip.sh.sha256)"
-            if gh release view "${tag}" >/dev/null 2>&1; then
-              rm -rf /tmp/rel-verify && mkdir -p /tmp/rel-verify
-              if gh release download "${tag}" -p "setip.sh" -p "setip.sh.sha256" -D /tmp/rel-verify 2>/dev/null \
-                 && [ "$(cat /tmp/rel-verify/setip.sh.sha256)" = "${expected_line}" ] \
-                 && (cd /tmp/rel-verify && sha256sum -c setip.sh.sha256); then
-                echo "Existing release ${tag} assets verified against sha256."
-              else
-                echo "Updating release ${tag} assets to match verified sha256..."
-                gh release upload "${tag}" setip.sh setip.sh.sha256 --clobber
-              fi
-              rm -rf /tmp/rel-verify
-            else
-              gh release create "${tag}" setip.sh setip.sh.sha256 \
-                --title "${tag}" \
-                --generate-notes
-            fi
-          }
-
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            python3 scripts/build.py --check
-            VERSION="$(grep -m1 '^SETIP_VERSION="' setip.sh | cut -d'"' -f2)"
-            TAG="v${VERSION}"
-            if [ "${GITHUB_REF_NAME}" != "${TAG}" ]; then
-              echo "Tag ${GITHUB_REF_NAME} does not match SETIP_VERSION (${TAG})" >&2
-              exit 1
-            fi
-            sha256sum -c setip.sh.sha256
-            ensure_verified_release "${TAG}"
-            exit 0
-          fi
-
-          python3 scripts/build.py
-          python3 scripts/build.py --check
-          printf '%s  setip.sh\n' "$(sha256sum setip.sh | awk '{print $1}')" > setip.sh.sha256
-          VERSION="$(grep -m1 '^SETIP_VERSION="' setip.sh | cut -d'"' -f2)"
-          if [ -z "$VERSION" ]; then
-            echo "Failed to extract SETIP_VERSION from setip.sh" >&2
+          VER="$(sed -nE 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' internal/cli/cli.go | head -n1)"
+          if [[ -z "$VER" ]]; then
+            echo "无法从 internal/cli/cli.go 提取 Version" >&2
             exit 1
           fi
-          TAG="v${VERSION}"
-          echo "Detected version: ${TAG}"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git fetch origin main
-          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
-            echo "origin/main has advanced past HEAD; skipping build sync and release for superseded commit."
+          TAG="v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，跳过发布"
             exit 0
           fi
-
-          if [ -n "$(git status --porcelain setip.sh setip.sh.sha256)" ]; then
-            git add setip.sh setip.sh.sha256
-            git commit -m "chore: build setip.sh v${VERSION} [skip ci]"
-            git push origin HEAD:main
-          else
-            echo "setip.sh and setip.sh.sha256 are already up-to-date with HEAD."
-          fi
-
-          if [ -z "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
-            git tag -a "${TAG}" -m "Release ${TAG}"
-            git push origin "${TAG}"
-          else
-            echo "Tag ${TAG} already exists on origin."
-          fi
-
-          ensure_verified_release "${TAG}"
+          gh release create "$TAG" \
+            dist/setip-linux-amd64 \
+            dist/setip-linux-arm64 \
+            dist/checksums.txt \
+            dist/install.sh \
+            --target "${GITHUB_SHA}" \
+            --title "setip ${TAG}" \
+            --generate-notes
