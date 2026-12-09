@@ -125,23 +125,38 @@ _release_setip_lock() {
     return 0
 }
 
-# 只读共享锁（供 setip test 等只读查询避免与缓存整集切换竞争）
+# 只读共享锁（供 setip test / lookup_ip_province 等只读查询避免与缓存整集切换竞争；超时时 fail-closed 返回非零）
 _acquire_setip_shared_lock() {
     if [ "${_SETIP_LOCK_DEPTH:-0}" -gt 0 ] || [ -n "${_SETIP_SHARED_LOCK_FD:-}" ]; then
         return 0
     fi
     command -v flock >/dev/null 2>&1 || return 0
     local lock_file="${LOCK_FILE:-${SETIP_DIR}/.setip.lock}"
-    [ -r "$lock_file" ] && [ ! -L "$lock_file" ] || return 0
+    local lock_dir=""
+    lock_dir="$(dirname "$lock_file")"
+    if [ -L "$lock_dir" ] || [ -L "$lock_file" ]; then
+        log_err "安全校验失败：并发锁路径不能为符号链接: ${lock_file}"
+        return 1
+    fi
+    [ -d "$lock_dir" ] || return 0
+    if [ ! -e "$lock_file" ]; then
+        if [ -w "$lock_dir" ]; then
+            : >> "$lock_file" 2>/dev/null || true
+        fi
+    fi
+    [ -r "$lock_file" ] || return 0
     local new_fd=""
     if exec {new_fd}<"$lock_file" 2>/dev/null; then
         if flock -s -w 10 "$new_fd" 2>/dev/null; then
             _SETIP_SHARED_LOCK_FD="$new_fd"
+            return 0
         else
             exec {new_fd}<&- 2>/dev/null || true
+            log_err "等待只读共享锁超时 (10s): ${lock_file}"
+            return 1
         fi
     fi
-    return 0
+    return 1
 }
 
 _release_setip_shared_lock() {
@@ -2290,10 +2305,11 @@ _validate_ip_dataset_dir() {
     MANIFEST_FILE="$mf_path" \
     MANIFEST_SIG_FILE="$mf_sig_path" \
     DATA_PUBKEY="${SETIP_DATA_PUBKEY:-}" \
-    REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-0}" \
+    REQUIRE_DATA_SIG="${SETIP_REQUIRE_DATA_SIG:-1}" \
     REQUIRE_DISJOINT_PROVINCES="${SETIP_REQUIRE_DISJOINT_PROVINCES:-0}" \
     PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
     ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
+    ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-0}" \
     SETIP_MAX_IPLIST_BYTES="$max_bytes" \
     SETIP_MAX_IPLIST_LINES="$max_lines" \
     run_engine_mode "validate_dataset" >/dev/null 2>&1
@@ -2329,6 +2345,13 @@ _probe_base_url_mirror() {
     if [ -n "${SETIP_BASE_URL_MIRRORS:-}" ]; then
         m_raw="$(normalize_list_input "$SETIP_BASE_URL_MIRRORS")"
         IFS=' ' read -ra raw_list <<< "$m_raw" || true
+    elif [ "${SETIP_REQUIRE_DATA_SIG:-1}" = "1" ] && [ "${SETIP_ALLOW_UNSIGNED_DATA:-0}" != "1" ]; then
+        # 默认严格验签模式：仅在已签名的自托管 ip-data 镜像间切换，绝不静默降级至无签名的上游源
+        raw_list=(
+            "${DEFAULT_IP_BASE_URL%/}"
+            "https://cdn.jsdelivr.net/gh/${SETIP_REPO}@ip-data"
+            "https://fastly.jsdelivr.net/gh/${SETIP_REPO}@ip-data"
+        )
     else
         raw_list=(
             "${DEFAULT_IP_BASE_URL%/}"
@@ -2461,7 +2484,7 @@ sync_ip_lists() {
         fi
     done
 
-    # 缓存优先模式：全部所需文件均合法命中本地缓存且通过引擎跨文件一致性校验时，零网络等待直接复用
+    # 缓存优先模式：全部所需文件均合法命中本地缓存且通过引擎签名/哈希与跨文件一致性校验时，零网络等待直接复用
     if [ "$mode" != "force_refresh" ] && [ "${#missing_in_cache[@]}" -eq 0 ]; then
         local cache_cp_ok=1
         for rf in "${req_files[@]}"; do
@@ -2470,13 +2493,15 @@ sync_ip_lists() {
                 break
             fi
         done
-        if [ "$cache_cp_ok" -eq 1 ] && _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+        [ -f "${CACHE_DIR}/manifest.json" ] && cp -a "${CACHE_DIR}/manifest.json" "${src_dir}/manifest.json" 2>/dev/null || true
+        [ -f "${CACHE_DIR}/manifest.json.sig" ] && cp -a "${CACHE_DIR}/manifest.json.sig" "${src_dir}/manifest.json.sig" 2>/dev/null || true
+        if [ "$cache_cp_ok" -eq 1 ] && _VALIDATE_ALLOW_STALE_MANIFEST=1 _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
             _warn_if_cache_stale "${req_files[@]}"
             log_info "已复用本地 IP 缓存（${#req_files[@]} 个名单文件，零网络等待）"
             return 0
         fi
-        rm -f -- "${src_dir}"/*.txt 2>/dev/null || true
-        log_warn "本地 IP 缓存未通过跨文件一致性校验，正在全量重新下载..."
+        rm -f -- "${src_dir}"/*.txt "${src_dir}/manifest.json" "${src_dir}/manifest.json.sig" 2>/dev/null || true
+        log_warn "本地 IP 缓存未通过签名或跨文件一致性校验，正在全量重新下载..."
         missing_in_cache=("${req_files[@]}")
     fi
 
@@ -2729,9 +2754,11 @@ sync_ip_lists() {
             return 1
         }
     done
-    if ! _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
-        rm -f -- "${src_dir}"/*.txt 2>/dev/null || true
-        log_err "本地缓存未通过跨文件一致性校验，无法降级回退"
+    [ -f "${CACHE_DIR}/manifest.json" ] && cp -a "${CACHE_DIR}/manifest.json" "${src_dir}/manifest.json" 2>/dev/null || true
+    [ -f "${CACHE_DIR}/manifest.json.sig" ] && cp -a "${CACHE_DIR}/manifest.json.sig" "${src_dir}/manifest.json.sig" 2>/dev/null || true
+    if ! _VALIDATE_ALLOW_STALE_MANIFEST=1 _validate_ip_dataset_dir "$src_dir" "${req_files[@]}"; then
+        rm -f -- "${src_dir}"/*.txt "${src_dir}/manifest.json" "${src_dir}/manifest.json.sig" 2>/dev/null || true
+        log_err "本地缓存未通过签名或跨文件一致性校验，无法降级回退"
         return 1
     fi
     # shellcheck disable=SC2034
@@ -2773,9 +2800,11 @@ lookup_ip_province() {
     [ -n "$ip" ] || return 0
     [ -d "${CACHE_DIR:-}" ] || return 0
     command -v python3 >/dev/null 2>&1 || return 0
+    _acquire_setip_shared_lock || return 0
     TEST_IP="$ip" \
     SRC_DIR="$CACHE_DIR" \
     run_engine_mode "lookup_ip_province" 2>/dev/null || true
+    _release_setip_shared_lock
 }
 
 run_python_generator() {
