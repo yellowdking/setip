@@ -126,6 +126,7 @@ export SETIP_SYSTEMD_DIR="$MOCK_SYSTEMD_DIR"
 export SETIP_SYSCTL_DIR="$MOCK_SYSCTL_DIR"
 export SETIP_LEGACY_ROOT_DIR="$MOCK_LEGACY_ROOT"
 export SETIP_NO_ROOT_CHECK=1
+export SETIP_ALLOW_UNSIGNED_DATA=1
 export SETIP_SKIP_DEPS=1
 export SETIP_SKIP_SYSCTL=1
 export SETIP_BASE_URL="https://mock.local/iplist/data"
@@ -1108,6 +1109,7 @@ export SETIP_SYSTEMD_DIR="$MOCK_SYSTEMD_DIR"
 export SETIP_SYSCTL_DIR="$MOCK_SYSCTL_DIR"
 export SETIP_LEGACY_ROOT_DIR="$MOCK_LEGACY_ROOT"
 export SETIP_NO_ROOT_CHECK=1
+export SETIP_ALLOW_UNSIGNED_DATA=1
 export SETIP_SKIP_DEPS=1
 export SETIP_SKIP_SYSCTL=1
 export SETIP_BASE_URL="https://mock.local/iplist/data"
@@ -3646,6 +3648,22 @@ else
     fail "非法地区 fw add 应返回非零"
 fi
 assert_contains "$err_json_out" '"changed": false' "错误 JSON 包含 changed: false"
+
+# 5) 默认严格验签模式 (SETIP_ALLOW_UNSIGNED_DATA=0) 拒绝无签名镜像，--allow-unsigned 显式放行
+set +e
+SETIP_ALLOW_UNSIGNED_DATA=0 SETIP_REQUIRE_DATA_SIG=1 "$SETIP_SH" apply --refresh </dev/null >/dev/null 2>&1
+unsigned_rc=$?
+set -e
+if [ "$unsigned_rc" -ne 0 ]; then
+    pass "默认严格验签模式拒绝无 manifest.json.sig 的未签名镜像"
+else
+    fail "默认严格验签模式不应放行无签名的镜像"
+fi
+if SETIP_ALLOW_UNSIGNED_DATA=0 "$SETIP_SH" apply --refresh --allow-unsigned </dev/null >/dev/null 2>&1; then
+    pass "显式传递 --allow-unsigned 时允许从无签名镜像更新"
+else
+    fail "显式传递 --allow-unsigned 应允许更新"
+fi
 
 # -------------------- 11. 完全卸载与非交互保护测试 --------------------
 printf '\n=== 11. 非交互卸载保护与完全卸载（含双引号路径 crontab 清理）测试 ===\n'
