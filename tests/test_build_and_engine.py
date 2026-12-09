@@ -1194,6 +1194,27 @@ class TestEngineV140(unittest.TestCase):
                     }
                 )
 
+            # 12) Client-side anti-shrink guard rejects >50% province IP drop vs prev cache
+            shrink_prev = root / "shrink_prev"
+            shrink_new = root / "shrink_new"
+            shrink_prev.mkdir()
+            shrink_new.mkdir()
+            (shrink_prev / "450000.txt").write_text(
+                "\n".join(f"116.10.{i}.0/24" for i in range(40)) + "\n", encoding="utf-8"
+            )
+            (shrink_new / "450000.txt").write_text(
+                "\n".join(f"116.10.{i}.0/24" for i in range(6)) + "\n", encoding="utf-8"
+            )
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(shrink_new),
+                        "REQ_FILES": "450000.txt",
+                        "PREV_CACHE_DIR": str(shrink_prev),
+                    }
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

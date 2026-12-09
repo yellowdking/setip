@@ -2,6 +2,19 @@
 
 本项目遵循语义化版本。日期为 UTC。
 
+## v2.5.7 — 2026-12-09
+
+封堵防火墙全路径回滚 fail-open、补齐客户端防骤降护栏与生产/客户端阈值对齐。
+
+### 修复
+
+- **防火墙全路径回滚不再 fail-open**：`apply_nft_with_rollback` 在表原本存在时优先通过 `nft list table inet setip_geoip` 导出实时内核快照；所有回滚分支（持久化失败、信号中断、看门狗超时、未确认回滚）在 `table_existed_before=1` 且无有效快照时绝不调用 `clear_firewall_table` 清空防护表。
+- **客户端补齐 anti-shrink 防骤降护栏**：`engine.py` 在 `validate_dataset` 中新增相对本地缓存的 IP 总量骤降拦截（全国 -30%、单省 -50%，支持 `SETIP_ALLOW_SHRINK=1` 显式放行），防止截断重签导致端口大面积拒连或 SSH 锁死。
+- **生产端 `sync_ip_data.py` 与客户端阈值完全对齐 + 密钥轮换检测**：`validate_dataset` 强制校验客户端体积（1 MiB）、行数（全国 25k / 单省 20k / 全集 160k）与最小前缀 `/8` 上限；密钥轮换时自动验签旧 `.sig`，验签不通过即标记 `changed=true` 发布新签名。
+- **`compat` 前置探测补全 `firewalld`**：`_apply_pf_nft_payload` 前置检查同步查询 `firewall-cmd --direct --query-rule`（含 `--permanent`），避免纯 firewalld 环境下回滚误删既有的 `setip-forward` direct 规则。
+- **`load_config_readonly` 保留出错键名定位**：不再用通用文案覆盖 `_source_conf_file_safe` 写入的具体出错配置项名称。
+- **`nft` 缺失时 `clear_*_table` 诚实报错并保留离线文件**、**`apply_fw_only` 空规则不推进 `APPLIED_DATA_TS`**、**`deploy_npm_confs` 拒绝非预期空目录清空规则**、**`_find_native_nginx_bin` 按面板目录优先匹配对应实例**。
+
 ## v2.5.6 — 2026-12-09
 
 修复 v2.5.5 的 6 项回归与细节问题。

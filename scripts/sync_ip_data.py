@@ -155,6 +155,11 @@ MAX_NATIONAL_SHRINK_RATIO = 0.30
 MAX_PROVINCE_SHRINK_RATIO = 0.50
 MAX_NATIONAL_EXPAND_RATIO = 0.45
 MAX_PROVINCE_EXPAND_RATIO = 0.60
+# 与客户端 engine.py 保持一致的文件体积/行数/前缀上限，防止签发出客户端必拒的数据集
+CLIENT_MAX_FILE_BYTES = 1 * 1024 * 1024
+CLIENT_MAX_NATIONAL_LINES = 25_000
+CLIENT_MAX_PROVINCE_LINES = 20_000
+CLIENT_MAX_DATASET_TOTAL_LINES = 160_000
 
 USER_AGENT = "setip-ipdata-sync/2.5"
 
@@ -357,7 +362,7 @@ def sanitize_public_v4_spans(spans: list[Span]) -> list[Span]:
 
 
 def spans_to_cidrs(spans: list[Span]) -> list[str]:
-    """Convert sanitized merged IPv4 spans into canonical minimal CIDR strings."""
+    """Convert sanitized merged IPv4 spans into canonical minimal CIDR strings (prefix >= /8)."""
     clean = sanitize_public_v4_spans(spans)
     cidrs: list[str] = []
     for s, e in clean:
@@ -365,7 +370,11 @@ def spans_to_cidrs(spans: list[Span]) -> list[str]:
             ipaddress.IPv4Address(s),
             ipaddress.IPv4Address(e),
         ):
-            cidrs.append(str(net))
+            if net.prefixlen < 8:
+                for sub in net.subnets(new_prefix=8):
+                    cidrs.append(str(sub))
+            else:
+                cidrs.append(str(net))
     return cidrs
 
 
@@ -851,8 +860,21 @@ def validate_dataset(
         cidrs = spans_to_cidrs(spans)
         ips = count_span_ips(spans)
         stats[rel_path] = {"cidrs": len(cidrs), "ips": ips}
+        serialized_len = sum(len(c) + 1 for c in cidrs)
+        if serialized_len > CLIENT_MAX_FILE_BYTES:
+            raise ValueError(
+                f"{rel_path} exceeds client byte ceiling: {serialized_len} > {CLIENT_MAX_FILE_BYTES}"
+            )
+        for c_str in cidrs:
+            pfx = int(c_str.split("/", 1)[1]) if "/" in c_str else 32
+            if pfx < 8:
+                raise ValueError(f"{rel_path} contains supernet < /8 rejected by client: {c_str}")
 
         if rel_path in ("special/china.txt", "country/CN.txt"):
+            if len(cidrs) > CLIENT_MAX_NATIONAL_LINES:
+                raise ValueError(
+                    f"{rel_path} exceeds client national line ceiling: {len(cidrs)} > {CLIENT_MAX_NATIONAL_LINES}"
+                )
             if len(cidrs) < MIN_CHINA_CIDRS or ips < MIN_CHINA_IPS:
                 raise ValueError(
                     f"{rel_path} below national threshold: cidrs={len(cidrs)} (min {MIN_CHINA_CIDRS}), "
@@ -863,6 +885,10 @@ def validate_dataset(
                     f"{rel_path} exceeds national ceiling: ips={ips} (max {MAX_CHINA_IPS})"
                 )
         else:
+            if len(cidrs) > CLIENT_MAX_PROVINCE_LINES:
+                raise ValueError(
+                    f"{rel_path} exceeds client province line ceiling: {len(cidrs)} > {CLIENT_MAX_PROVINCE_LINES}"
+                )
             if len(cidrs) < MIN_PROVINCE_CIDRS or ips < MIN_PROVINCE_IPS:
                 raise ValueError(
                     f"{rel_path} below province threshold: cidrs={len(cidrs)} (min {MIN_PROVINCE_CIDRS}), "
@@ -872,6 +898,12 @@ def validate_dataset(
                 raise ValueError(
                     f"{rel_path} exceeds province ceiling: ips={ips} (max {MAX_PROVINCE_IPS})"
                 )
+
+    total_cidrs = sum(s["cidrs"] for s in stats.values())
+    if total_cidrs > CLIENT_MAX_DATASET_TOTAL_LINES:
+        raise ValueError(
+            f"Dataset total CIDRs exceeds client ceiling: {total_cidrs} > {CLIENT_MAX_DATASET_TOTAL_LINES}"
+        )
 
     china_spans = sanitized_map["special/china.txt"]
     cn_spans = sanitized_map["country/CN.txt"]
@@ -1113,8 +1145,22 @@ def sync_ip_data(
                     changed = True
             except Exception:  # noqa: BLE001
                 changed = True
-        if signing_seed is not None and not (prev_dir / "manifest.json.sig").is_file():
-            changed = True
+        if signing_seed is not None:
+            prev_sig_path = prev_dir / "manifest.json.sig"
+            if not prev_sig_path.is_file() or not prev_mf_path.is_file():
+                changed = True
+            else:
+                # 密钥轮换检测：若旧签名无法用当前私钥对应的公钥验签，必须标记 changed=True 以发布新签名
+                try:
+                    cur_pub = ed25519_public_from_seed(signing_seed)
+                    prev_sig_bytes = parse_ed25519_key_bytes(
+                        prev_sig_path.read_text(encoding="ascii", errors="strict"),
+                        expected_len=64,
+                    )
+                    if not ed25519_verify(cur_pub, prev_mf_path.read_bytes(), prev_sig_bytes):
+                        changed = True
+                except Exception:  # noqa: BLE001
+                    changed = True
     return info, stats, changed
 
 

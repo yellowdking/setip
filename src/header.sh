@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.6"
+SETIP_VERSION="2.5.7"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -1126,7 +1126,7 @@ load_config_readonly() {
         fi
         if ! _source_conf_file_safe "$CONF_FILE"; then
             _reset_config_defaults
-            CONFIG_LOAD_ERR="配置文件 ${CONF_FILE} 存在未知配置项、语法错误或权限异常"
+            [ -n "${CONFIG_LOAD_ERR:-}" ] || CONFIG_LOAD_ERR="配置文件 ${CONF_FILE} 存在未知配置项、语法错误或权限异常"
             RUNTIME_BASE_URL="${SETIP_BASE_URL:-}"
             return 1
         fi

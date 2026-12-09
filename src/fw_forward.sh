@@ -312,8 +312,12 @@ clear_firewall_table() {
             log_err "清空 nftables 表失败: table inet ${NFT_TABLE}"
             rc=1
         fi
-    elif [ "$q_rc" -eq 2 ] && command -v nft >/dev/null 2>&1; then
-        log_err "查询 nftables 表状态失败（权限不足或内核不支持），无法确认清空 table inet ${NFT_TABLE}"
+    elif [ "$q_rc" -eq 2 ]; then
+        if command -v nft >/dev/null 2>&1; then
+            log_err "查询 nftables 表状态失败（权限不足或内核不支持），无法确认清空 table inet ${NFT_TABLE}"
+        else
+            log_err "未找到 nft 命令，无法确认清空 table inet ${NFT_TABLE}（已保留离线规则文件）"
+        fi
         rc=1
     fi
     # 仅在确认内核表已不存在（或删除成功）时才移除离线文件：删除失败仍删文件会制造
@@ -632,6 +636,12 @@ _apply_pf_nft_payload() {
             prev_compat_existed=1
         fi
     fi
+    if [ "$prev_compat_existed" -eq 0 ] && command -v firewall-cmd >/dev/null 2>&1 && _run_no_lock_fd firewall-cmd --state >/dev/null 2>&1; then
+        if _run_no_lock_fd firewall-cmd --direct --query-rule ipv4 filter FORWARD 0 -m connmark --mark "${PF_CONNMARK}/${PF_CONNMARK_MASK}" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1 \
+            || _run_no_lock_fd firewall-cmd --permanent --direct --query-rule ipv4 filter FORWARD 0 -m connmark --mark "${PF_CONNMARK}/${PF_CONNMARK_MASK}" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1; then
+            prev_compat_existed=1
+        fi
+    fi
     local sysctl_applied=0 compat_applied=0
     _run_no_lock_fd nft -f "$final_pf_nft" || {
         log_err "加载端口转发 nftables 规则失败"
@@ -722,18 +732,22 @@ clear_forward_table() {
             log_err "清空 nftables 端口转发表失败: table ip ${PF_NFT_TABLE}"
             rc=1
         fi
-    elif [ "$q_rc" -eq 2 ] && command -v nft >/dev/null 2>&1; then
-        log_err "查询 nftables 表状态失败（权限不足或内核不支持），无法确认清空 table ip ${PF_NFT_TABLE}"
+    elif [ "$q_rc" -eq 2 ]; then
+        if command -v nft >/dev/null 2>&1; then
+            log_err "查询 nftables 表状态失败（权限不足或内核不支持），无法确认清空 table ip ${PF_NFT_TABLE}"
+        else
+            log_err "未找到 nft 命令，无法确认清空 table ip ${PF_NFT_TABLE}（已保留离线规则文件）"
+        fi
         rc=1
     fi
-    if [ -f "$PF_NFT" ]; then
+    if [ "$rc" -eq 0 ] && [ -f "$PF_NFT" ]; then
         if rm -f -- "$PF_NFT"; then
             log_info "已移除离线端口转发规则文件: ${PF_NFT}"
         else
             rc=1
         fi
     fi
-    if [ -f "$PF_DNS_STATE" ]; then
+    if [ "$rc" -eq 0 ] && [ -f "$PF_DNS_STATE" ]; then
         rm -f -- "$PF_DNS_STATE" || rc=1
     fi
     if ! sync_pf_forward_compat 0; then
@@ -2469,6 +2483,7 @@ _validate_ip_dataset_dir() {
     PREV_CACHE_DIR="${_VALIDATE_PREV_CACHE_DIR:-}" \
     PREV_MANIFEST_TS="${_VALIDATE_PREV_MANIFEST_TS:-}" \
     ALLOW_EXPANSION="${SETIP_ALLOW_EXPANSION:-0}" \
+    ALLOW_SHRINK="${SETIP_ALLOW_SHRINK:-0}" \
     ALLOW_STALE_MANIFEST="${_VALIDATE_ALLOW_STALE_MANIFEST:-${SETIP_ALLOW_STALE_MANIFEST:-0}}" \
     SETIP_MAX_IPLIST_BYTES="$max_bytes" \
     SETIP_MAX_IPLIST_LINES="$max_lines" \
@@ -3570,17 +3585,28 @@ apply_nft_with_rollback() {
         return 1
     }
     local prev_backup="${rb_dir}/prev.nft"
+    local prev_live_raw="${rb_dir}/prev_live.nft"
     local rb_lock="${rb_dir}/lock"
     local wd_pid_file="${rb_dir}/wd.pid"
     local wd_script="${rb_dir}/watchdog.sh"
     local has_prev=0
-    if [ "$table_existed_before" -eq 1 ] && [ -f "$RULES_NFT" ]; then
-        if ! cp -a "$RULES_NFT" "$prev_backup"; then
-            log_err "备份当前防火墙规则失败"
-            rm -rf -- "$rb_dir"
-            return 1
+    if [ "$table_existed_before" -eq 1 ]; then
+        # 优先从内核实时导出正在生效的防火墙表，避免磁盘 $RULES_NFT 缺失时回滚 fail-open 清空防护表
+        if _run_no_lock_fd nft list table inet "$NFT_TABLE" > "$prev_live_raw" 2>/dev/null && [ -s "$prev_live_raw" ]; then
+            if ! _wrap_nft_atomic_table inet "$NFT_TABLE" "$prev_live_raw" "$prev_backup"; then
+                log_err "封装当前防火墙内核表快照失败"
+                rm -rf -- "$rb_dir"
+                return 1
+            fi
+            has_prev=1
+        elif [ -s "$RULES_NFT" ]; then
+            if ! cp -a "$RULES_NFT" "$prev_backup"; then
+                log_err "备份当前防火墙规则失败"
+                rm -rf -- "$rb_dir"
+                return 1
+            fi
+            has_prev=1
         fi
-        has_prev=1
     fi
 
     local old_hup_trap="" old_int_trap="" old_term_trap=""
@@ -3631,8 +3657,10 @@ apply_nft_with_rollback() {
             fi
             if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
                 _run_no_lock_fd nft -f "$prev_backup" >/dev/null 2>&1 || true
-            else
+            elif [ "$table_existed_before" -eq 0 ]; then
                 clear_firewall_table >/dev/null 2>&1 || true
+            else
+                log_err "缺少有效旧防火墙表快照，已保留当前 table inet ${NFT_TABLE} 不予 fail-open 清空"
             fi
             _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
             rm -rf -- "$rb_dir"
@@ -3659,9 +3687,11 @@ apply_nft_with_rollback() {
         if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
             install -m 0644 "$prev_backup" "$RULES_NFT" || true
             _run_no_lock_fd nft -f "$RULES_NFT" >/dev/null 2>&1 || true
-        else
+        elif [ "$table_existed_before" -eq 0 ]; then
             clear_firewall_table >/dev/null 2>&1 || true
             write_applied_state_field "APPLIED_FW_HASH" "" "APPLIED_SSH_POLICY_HASH" "" || true
+        else
+            log_err "缺少有效旧防火墙表快照，已保留当前 table inet ${NFT_TABLE} 不予 fail-open 清空"
         fi
         log_warn "收到中断/断线信号，已立即回滚防火墙规则！"
         _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
@@ -3693,6 +3723,7 @@ rb_dir="$7"
 unconfirmed_file="$8"
 cur_fw_hash="$9"
 wd_pid_file="${10}"
+existed_before="${11:-0}"
 
 ( trap - HUP INT TERM; exec sleep "$bg_wait" ) </dev/null >/dev/null 2>&1 3>&- &
 spid=$!
@@ -3708,7 +3739,7 @@ if mkdir "$rb_lock" 2>/dev/null; then
     if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
         install -m 0644 "$prev_backup" "$rules_nft" >/dev/null 2>&1 || true
         nft -f "$rules_nft" >/dev/null 2>&1 || true
-    else
+    elif [ "$existed_before" -eq 0 ]; then
         if command -v nft >/dev/null 2>&1; then
             tbls="$(nft list tables 2>/dev/null || true)"
             if [ -n "$tbls" ] && printf '%s\n' "$tbls" | grep -qxF -- "table inet ${nft_table}"; then
@@ -3735,9 +3766,11 @@ EOF
         if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
             install -m 0644 "$prev_backup" "$RULES_NFT" || true
             _run_no_lock_fd nft -f "$RULES_NFT" >/dev/null 2>&1 || true
-        else
+        elif [ "$table_existed_before" -eq 0 ]; then
             clear_firewall_table >/dev/null 2>&1 || true
             write_applied_state_field "APPLIED_FW_HASH" "" "APPLIED_SSH_POLICY_HASH" "" || true
+        else
+            log_err "缺少有效旧防火墙表快照，已保留当前 table inet ${NFT_TABLE} 不予 fail-open 清空"
         fi
         _restore_rb_traps "$old_hup_trap" "$old_int_trap" "$old_term_trap"
         rm -rf -- "$rb_dir"
@@ -3755,12 +3788,12 @@ EOF
         if command -v setsid >/dev/null 2>&1; then
             setsid bash "$wd_script" \
                 "$bg_wait" "$rb_lock" "$has_prev" "$prev_backup" "$RULES_NFT" \
-                "$NFT_TABLE" "$rb_dir" "$unconfirmed_file" "$cur_fw_hash" "$wd_pid_file" \
+                "$NFT_TABLE" "$rb_dir" "$unconfirmed_file" "$cur_fw_hash" "$wd_pid_file" "$table_existed_before" \
                 </dev/null 3>&1 >/dev/null 2>&1 &
         else
             bash "$wd_script" \
                 "$bg_wait" "$rb_lock" "$has_prev" "$prev_backup" "$RULES_NFT" \
-                "$NFT_TABLE" "$rb_dir" "$unconfirmed_file" "$cur_fw_hash" "$wd_pid_file" \
+                "$NFT_TABLE" "$rb_dir" "$unconfirmed_file" "$cur_fw_hash" "$wd_pid_file" "$table_existed_before" \
                 </dev/null 3>&1 >/dev/null 2>&1 &
         fi
     ) || true
@@ -3825,9 +3858,11 @@ EOF
                 log_err "写入离线防火墙规则文件失败: ${RULES_NFT}，正在回滚..."
                 if [ "$has_prev" -eq 1 ] && [ -f "$prev_backup" ]; then
                     _run_no_lock_fd nft -f "$prev_backup" >/dev/null 2>&1 || true
-                else
+                elif [ "$table_existed_before" -eq 0 ]; then
                     clear_firewall_table >/dev/null 2>&1 || true
                     write_applied_state_field "APPLIED_FW_HASH" "" "APPLIED_SSH_POLICY_HASH" "" || true
+                else
+                    log_err "缺少有效旧防火墙表快照，已保留当前 table inet ${NFT_TABLE} 不予 fail-open 清空"
                 fi
                 rm -rf -- "$rb_dir" 2>/dev/null || true
                 return 1
@@ -3860,7 +3895,7 @@ EOF
             else
                 log_warn "未确认 SSH 连通性，已自动回滚至修改前的防火墙规则！" || true
             fi
-        else
+        elif [ "$table_existed_before" -eq 0 ]; then
             clear_firewall_table >/dev/null 2>&1 || true
             write_applied_state_field "APPLIED_FW_HASH" "" "APPLIED_SSH_POLICY_HASH" "" || true
             if [ "$rb_interrupted" -ne 0 ]; then
@@ -3868,6 +3903,8 @@ EOF
             else
                 log_warn "未确认 SSH 连通性，已自动清空 table inet ${NFT_TABLE} 防止锁死！" || true
             fi
+        else
+            log_err "缺少有效旧防火墙表快照，已保留当前 table inet ${NFT_TABLE} 不予 fail-open 清空"
         fi
         _write_fw_unconfirmed "$cur_fw_hash" || true
         log_warn "已写入未确认回滚标记（${unconfirmed_file}），geoip.conf 保持原样未改动；非交互定时更新将跳过重载防火墙表，可在主菜单按 r 还原上次确认配置。" || true
@@ -4067,6 +4104,7 @@ _apply_fw_only_locked() {
 
     _handle_ssh_lockout_preflight "_run_fw_only_generator" "$src_dir" "$gen_npm" "$out_nft" "$out_pf_nft" "$out_meta" "$out_pf_dns_state" "$out_meta_tsv" || return 1
 
+    local fw_only_applied=0
     if [ "$META_FW_RULE_COUNT" -gt 0 ] && [ -s "$out_nft" ]; then
         local final_nft="${work}/final.nft"
         _wrap_nft_atomic_table inet "$NFT_TABLE" "$out_nft" "$final_nft" || return 1
@@ -4074,6 +4112,7 @@ _apply_fw_only_locked() {
         apply_nft_with_rollback "$final_nft" "$META_SSH_PORT_COVERED" "$META_SSH_POLICY_HASH" || return 1
         rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
         applied_ssh_hash="${META_SSH_POLICY_HASH:-}"
+        fw_only_applied=1
     else
         clear_firewall_table || return 1
         rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
@@ -4087,7 +4126,9 @@ _apply_fw_only_locked() {
     fw_hash="$(compute_module_hash fw)" || return 1
     fw_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
     local -a fw_state_kv=("APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp")
-    [ -n "${PENDING_DATA_TS:-}" ] && fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+    if [ "$fw_only_applied" -eq 1 ] && [ -n "${PENDING_DATA_TS:-}" ]; then
+        fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+    fi
     write_applied_state_field "${fw_state_kv[@]}" || return 1
     PENDING_DATA_TS=""
     save_fw_last_good || return 1

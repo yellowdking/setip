@@ -533,6 +533,16 @@ NPM_LAST_CLEANED_DB_INCLUDES_COUNT=0
 NPM_LAST_DEPLOY_RELOADED=0
 
 _find_native_nginx_bin() {
+    local hint_dir="${1:-${NPM_OUT_DIR:-}}"
+    # 按输出目录归属优先匹配对应面板的 nginx/openresty 二进制，避免多实例并存时重载错实例
+    if [[ "$hint_dir" == /www/server/* ]] && [ -x "/www/server/nginx/sbin/nginx" ]; then
+        printf '%s' "/www/server/nginx/sbin/nginx"
+        return 0
+    fi
+    if [[ "$hint_dir" == /opt/1panel/* ]] && [ -x "/usr/local/openresty/nginx/sbin/nginx" ]; then
+        printf '%s' "/usr/local/openresty/nginx/sbin/nginx"
+        return 0
+    fi
     if command -v nginx >/dev/null 2>&1; then
         command -v nginx
         return 0
@@ -712,6 +722,10 @@ deploy_npm_confs() {
     local -a new_files=("$gen_npm"/*.conf)
     if [ "$ng_was_set" -eq 0 ]; then
         shopt -u nullglob
+    fi
+    if [ "${#new_files[@]}" -eq 0 ] && [ "${_ALLOW_EMPTY_NPM_GEN:-0}" != "1" ]; then
+        log_err "待部署的 NPM 规则目录为空 (${gen_npm})，拒绝清空现有规则"
+        return 1
     fi
 
     # 预检：拒绝覆盖目标目录中已有的非 setip 管理的同名站点配置文件
@@ -950,7 +964,7 @@ cleanup_unreferenced_npm_confs() {
         return 1
     }
     local rc=0
-    deploy_npm_confs "$empty_gen" "${work_bak}/bak" || rc=$?
+    _ALLOW_EMPTY_NPM_GEN=1 deploy_npm_confs "$empty_gen" "${work_bak}/bak" || rc=$?
     rm -rf -- "$work_bak" 2>/dev/null || true
     return "$rc"
 }

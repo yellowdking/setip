@@ -166,6 +166,8 @@ MAX_PROVINCE_IPLIST_LINES = 20_000
 MAX_DATASET_TOTAL_LINES = 160_000
 MAX_NATIONAL_EXPAND_RATIO = 0.45
 MAX_PROVINCE_EXPAND_RATIO = 0.60
+MAX_NATIONAL_SHRINK_RATIO = 0.30
+MAX_PROVINCE_SHRINK_RATIO = 0.50
 MAX_MANIFEST_AGE_DAYS = 90
 
 _GEOIP_BOGON_SPANS = tuple(
@@ -2684,6 +2686,7 @@ def run_validate_dataset_mode():
     require_disjoint = os.environ.get("REQUIRE_DISJOINT_PROVINCES", "0").strip() == "1"
     prev_cache_str = os.environ.get("PREV_CACHE_DIR", "").strip()
     allow_expansion = os.environ.get("ALLOW_EXPANSION", "0").strip() == "1"
+    allow_shrink = os.environ.get("ALLOW_SHRINK", "0").strip() == "1"
     allow_stale_manifest = os.environ.get("ALLOW_STALE_MANIFEST", "0").strip() == "1"
 
     manifest_files_meta = None
@@ -2876,7 +2879,7 @@ def run_validate_dataset_mode():
 
     _validate_src_geoip_invariants(src, require_disjoint=require_disjoint)
 
-    if prev_cache_str and not allow_expansion:
+    if prev_cache_str and (not allow_expansion or not allow_shrink):
         prev_dir = Path(prev_cache_str)
         if prev_dir.is_dir():
             for fname, new_iv in loaded_ivs.items():
@@ -2891,16 +2894,25 @@ def run_validate_dataset_mode():
                 if prev_ips < 4096:
                     continue
                 new_ips = _intervals_ip_count(new_iv)
-                max_expand = (
-                    MAX_NATIONAL_EXPAND_RATIO
-                    if fname in ("china.txt", "cn.txt", "CN.txt")
-                    else MAX_PROVINCE_EXPAND_RATIO
-                )
-                if new_ips > prev_ips * (1.0 + max_expand):
-                    grow_pct = ((new_ips / prev_ips) - 1.0) * 100.0
-                    raise SystemExit(
-                        f"名单文件 {fname} IP 总量异常暴增 (+{grow_pct:.1f}% > {max_expand * 100:.0f}%)，已中止更新"
+                is_national = fname in ("china.txt", "cn.txt", "CN.txt")
+                if not allow_expansion:
+                    max_expand = (
+                        MAX_NATIONAL_EXPAND_RATIO if is_national else MAX_PROVINCE_EXPAND_RATIO
                     )
+                    if new_ips > prev_ips * (1.0 + max_expand):
+                        grow_pct = ((new_ips / prev_ips) - 1.0) * 100.0
+                        raise SystemExit(
+                            f"名单文件 {fname} IP 总量异常暴增 (+{grow_pct:.1f}% > {max_expand * 100:.0f}%)，已中止更新"
+                        )
+                if not allow_shrink:
+                    max_drop = (
+                        MAX_NATIONAL_SHRINK_RATIO if is_national else MAX_PROVINCE_SHRINK_RATIO
+                    )
+                    if new_ips < prev_ips * (1.0 - max_drop):
+                        drop_pct = (1.0 - (new_ips / prev_ips)) * 100.0
+                        raise SystemExit(
+                            f"名单文件 {fname} IP 总量异常骤降 (-{drop_pct:.1f}% > {max_drop * 100:.0f}%)，已中止更新"
+                        )
 
 
 def main():
