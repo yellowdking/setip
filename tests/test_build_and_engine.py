@@ -968,21 +968,25 @@ class TestEngineV140(unittest.TestCase):
             seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
             pub = sync_ip_data.ed25519_public_from_seed(seed)
             files_meta = {}
-            for local_name, rel_key in (
-                ("china.txt", "special/china.txt"),
-                ("cn.txt", "country/CN.txt"),
-                ("450000.txt", "cncity/450000.txt"),
-                ("440000.txt", "cncity/440000.txt"),
-            ):
-                b = (cache / local_name).read_bytes()
+            for p_txt in sorted(cache.glob("*.txt")):
+                rel_key = engine._local_name_to_manifest_rel(p_txt.name)
+                if not rel_key:
+                    continue
+                b = p_txt.read_bytes()
                 files_meta[rel_key] = {
                     "bytes": len(b),
                     "sha256": hashlib.sha256(b).hexdigest(),
                 }
+            import datetime as _dt
+            now_dt = _dt.datetime.now(_dt.timezone.utc)
+            now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            older_iso = (now_dt - _dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            newer_iso = (now_dt + _dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
             mf_bytes = (
                 json.dumps(
                     {
                         "schema_version": 2,
+                        "generated_at": now_iso,
                         "disjoint_provinces": True,
                         "files": files_meta,
                     },
@@ -1102,6 +1106,61 @@ class TestEngineV140(unittest.TestCase):
             # 8) SETIP_MOCK_DNS_MAP ignored when SETIP_NO_ROOT_CHECK != 1
             with mock.patch.dict(os.environ, {"SETIP_MOCK_DNS_MAP": '{"a.example":"203.0.113.1"}'}, clear=True):
                 self.assertEqual(engine.load_mock_dns_map(), {})
+
+            # 9) Manifest missing entry, type confusion, and generated_at rollback all fail cleanly with SystemExit
+            _write_sample_ip_cache(cache)
+            missing_mf = cache / "missing.json"
+            missing_mf.write_text(
+                json.dumps({"schema_version": 2, "generated_at": now_iso, "files": {"special/china.txt": files_meta["special/china.txt"]}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt cn.txt 450000.txt",
+                        "MANIFEST_FILE": str(missing_mf),
+                    }
+                )
+
+            badtype_mf = cache / "badtype.json"
+            badtype_mf.write_text(
+                json.dumps({"schema_version": 2, "generated_at": now_iso, "files": {"special/china.txt": ["not-a-dict"]}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt",
+                        "MANIFEST_FILE": str(badtype_mf),
+                    }
+                )
+
+            # Rollback protection: new generated_at earlier than prev_cache manifest.json is rejected
+            prev_mf_dir = root / "prev_mf_cache"
+            prev_mf_dir.mkdir()
+            (prev_mf_dir / "manifest.json").write_text(
+                json.dumps({"schema_version": 2, "generated_at": newer_iso, "files": {}}),
+                encoding="utf-8",
+            )
+            older_mf = cache / "older.json"
+            older_mf.write_text(
+                json.dumps({"schema_version": 2, "generated_at": older_iso, "files": files_meta}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                _run_engine_with_env(
+                    {
+                        "SETIP_ENGINE_MODE": "validate_dataset",
+                        "SRC_DIR": str(cache),
+                        "REQ_FILES": "china.txt cn.txt 450000.txt 440000.txt",
+                        "MANIFEST_FILE": str(older_mf),
+                        "PREV_CACHE_DIR": str(prev_mf_dir),
+                    }
+                )
 
 
 if __name__ == "__main__":

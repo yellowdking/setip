@@ -1160,6 +1160,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Environment variable carrying the 32-byte Ed25519 seed (hex or base64) to sign manifest.json.",
     )
     parser.add_argument(
+        "--require-signing-key",
+        action="store_true",
+        help="Fail with non-zero exit code if the signing key environment variable is unset or empty.",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=45.0,
@@ -1188,6 +1193,12 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"ERROR: invalid {args.signing_key_env}: {exc}", file=sys.stderr)
             return 1
+    elif args.require_signing_key:
+        print(
+            f"ERROR: required signing key env {args.signing_key_env} is missing or empty",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         info, stats, changed = sync_ip_data(
