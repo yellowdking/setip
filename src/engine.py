@@ -1,3 +1,4 @@
+import base64
 import bisect
 import errno
 import hashlib
@@ -115,7 +116,10 @@ LOCAL_V4_NETS = [
 DOC_AND_BENCH_V4_NETS = [
     ipaddress.ip_network("192.0.0.0/24"),
     ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("192.31.196.0/24"),
+    ipaddress.ip_network("192.52.193.0/24"),
     ipaddress.ip_network("192.88.99.0/24"),
+    ipaddress.ip_network("192.175.48.0/24"),
     ipaddress.ip_network("198.18.0.0/15"),
     ipaddress.ip_network("198.51.100.0/24"),
     ipaddress.ip_network("203.0.113.0/24"),
@@ -155,13 +159,245 @@ META_TSV_FIELDS = (
     "pf_stale_udp",
 )
 
-MAX_IPLIST_FILE_BYTES = 4 * 1024 * 1024
-MAX_IPLIST_LINES = 100_000
+MAX_IPLIST_FILE_BYTES = 1 * 1024 * 1024
+MAX_IPLIST_LINES = 25_000
+MAX_PROVINCE_IPLIST_LINES = 10_000
+MAX_DATASET_TOTAL_LINES = 120_000
+MAX_NATIONAL_EXPAND_RATIO = 0.45
+MAX_PROVINCE_EXPAND_RATIO = 0.60
+
+_GEOIP_BOGON_SPANS = tuple(
+    sorted((int(n.network_address), int(n.broadcast_address)) for n in GEOIP_BOGON_V4_NETS)
+)
+_FOREIGN_CANARY_SPANS = tuple(
+    sorted((int(n.network_address), int(n.broadcast_address)) for n in FOREIGN_CANARY_V4_NETS)
+)
 
 _FILE_NETS_CACHE = {}
 _FILE_INTERVALS_CACHE = {}
+_FILE_META_CACHE = {}
 _FILE_WARNED_KEYS = set()
 _COLLAPSED_CACHE = {}
+
+
+def _merge_raw_intervals(spans):
+    if not spans:
+        return (), ()
+    spans.sort()
+    merged_starts = [spans[0][0]]
+    merged_ends = [spans[0][1]]
+    for s, e in spans[1:]:
+        if s <= merged_ends[-1] + 1:
+            if e > merged_ends[-1]:
+                merged_ends[-1] = e
+        else:
+            merged_starts.append(s)
+            merged_ends.append(e)
+    return tuple(merged_starts), tuple(merged_ends)
+
+
+def _intervals_to_v4_networks(starts, ends):
+    nets = []
+    for s, e in zip(starts, ends):
+        nets.extend(
+            ipaddress.summarize_address_range(
+                ipaddress.IPv4Address(s), ipaddress.IPv4Address(e)
+            )
+        )
+    return tuple(nets)
+
+
+def _intervals_ip_count(iv) -> int:
+    starts, ends = iv
+    return sum(e - s + 1 for s, e in zip(starts, ends))
+
+
+def _intervals_overlap(iv_a, iv_b) -> bool:
+    sa, ea = iv_a
+    sb, eb = iv_b
+    i = j = 0
+    na, nb = len(sa), len(sb)
+    while i < na and j < nb:
+        if ea[i] < sb[j]:
+            i += 1
+        elif eb[j] < sa[i]:
+            j += 1
+        else:
+            return True
+    return False
+
+
+def _span_overlaps_sorted(s: int, e: int, sorted_spans) -> bool:
+    for bs, be in sorted_spans:
+        if be < s:
+            continue
+        if bs > e:
+            return False
+        return True
+    return False
+
+
+def _parse_v4_cidr_fast(v: str):
+    """Fast strict IPv4 CIDR parser returning (start_int, end_int, prefixlen)."""
+    if "/" in v:
+        ip_s, pfx_s = v.split("/", 1)
+        if not pfx_s or not pfx_s.isascii() or not pfx_s.isdigit():
+            raise ValueError(f"invalid prefix: {v}")
+        if len(pfx_s) > 1 and pfx_s[0] == "0":
+            raise ValueError(f"leading zero prefix: {v}")
+        pfx = int(pfx_s)
+        if pfx < 0 or pfx > 32:
+            raise ValueError(f"prefix out of range: {v}")
+    else:
+        ip_s = v
+        pfx = 32
+    parts = ip_s.split(".")
+    if len(parts) != 4:
+        raise ValueError(f"invalid ipv4: {v}")
+    ip_int = 0
+    for oct_s in parts:
+        if (
+            not oct_s
+            or not oct_s.isascii()
+            or not oct_s.isdigit()
+            or (len(oct_s) > 1 and oct_s[0] == "0")
+        ):
+            raise ValueError(f"invalid octet: {v}")
+        val = int(oct_s)
+        if val > 255:
+            raise ValueError(f"octet out of range: {v}")
+        ip_int = (ip_int << 8) | val
+    if pfx == 0:
+        return 0, 0xFFFFFFFF, 0
+    host_mask = (1 << (32 - pfx)) - 1
+    net_int = ip_int & ~host_mask
+    return net_int, net_int | host_mask, pfx
+
+
+def _is_prohibited_geoip_v4_span(
+    start_int: int, end_int: int, prefixlen: int, check_foreign_canary: bool = True
+) -> str:
+    if prefixlen == 0:
+        return "禁止使用 /0 全网放行网段"
+    if prefixlen < 8:
+        return "禁止使用掩码小于 /8 的超大网段"
+    if start_int < V4_MIN_VALID_NET_INT:
+        return "不允许使用未指定/本网络保留段 0.0.0.0/8"
+    if end_int >= V4_MULTICAST_START_INT:
+        return "不允许使用多播/广播/保留地址段 (224.0.0.0/4, 240.0.0.0/4)"
+    if _span_overlaps_sorted(start_int, end_int, _GEOIP_BOGON_SPANS):
+        return "GeoIP 名单禁止包含私网/回环/CGNAT/文档保留网段"
+    if check_foreign_canary and _span_overlaps_sorted(
+        start_int, end_int, _FOREIGN_CANARY_SPANS
+    ):
+        return "检测到境外公共 DNS 保留网段投毒"
+    return ""
+
+
+# Pure-Python RFC 8032 Ed25519 verifier (zero external dependencies)
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_recover_x(y: int, sign: int):
+    if y >= _ED_P:
+        return None
+    x2 = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - x2) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if (x * x - x2) % _ED_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_BX = _ed_recover_x(_ED_BY, 0)
+_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
+
+
+def _ed_point_add(p1, p2):
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * _ED_D * t1 * t2) % _ED_P
+    d = (2 * z1 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed_point_mul(s: int, p):
+    q = (0, 1, 1, 0)
+    r = p
+    while s > 0:
+        if s & 1:
+            q = _ed_point_add(q, r)
+        r = _ed_point_add(r, r)
+        s >>= 1
+    return q
+
+
+def _ed_point_compress(p) -> bytes:
+    x, y, z, _ = p
+    zinv = pow(z, _ED_P - 2, _ED_P)
+    x = (x * zinv) % _ED_P
+    y = (y * zinv) % _ED_P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_point_decompress(b: bytes):
+    if len(b) != 32:
+        return None
+    y = int.from_bytes(b, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+def _parse_ed25519_bytes(raw: str, expected_len: int) -> bytes:
+    s = raw.strip()
+    if not s:
+        raise ValueError("empty key/signature")
+    if len(s) == expected_len * 2:
+        try:
+            data = bytes.fromhex(s)
+            if len(data) == expected_len:
+                return data
+        except ValueError:
+            pass
+    data = base64.b64decode(s, validate=True)
+    if len(data) != expected_len:
+        raise ValueError(f"expected {expected_len} bytes, got {len(data)}")
+    return data
+
+
+def ed25519_verify(pub: bytes, message: bytes, sig: bytes) -> bool:
+    if len(pub) != 32 or len(sig) != 64:
+        return False
+    a_pt = _ed_point_decompress(pub)
+    r_pt = _ed_point_decompress(sig[:32])
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(sig[32:], "little")
+    if s >= _ED_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pub + message).digest(), "little") % _ED_L
+    lhs = _ed_point_mul(s, _ED_B)
+    rhs = _ed_point_add(r_pt, _ed_point_mul(k, a_pt))
+    return _ed_point_compress(lhs) == _ed_point_compress(rhs)
 
 
 def _build_ip_intervals(nets, version: int):
@@ -394,7 +630,7 @@ def _intervals_is_subset(sub_iv, sup_iv) -> bool:
     return True
 
 
-def _validate_src_geoip_invariants(src: Path) -> None:
+def _validate_src_geoip_invariants(src: Path, require_disjoint: bool = False) -> None:
     if not src.is_dir():
         return
     p_china = src / "china.txt"
@@ -402,19 +638,21 @@ def _validate_src_geoip_invariants(src: Path) -> None:
     china_iv = None
     cn_iv = None
     if p_china.is_file():
-        _, china_iv = _load_file_cached(p_china, warn_invalid=False)
+        china_iv, _ = _load_file_intervals_cached(p_china)
     if p_cn.is_file():
-        _, cn_iv = _load_file_cached(p_cn, warn_invalid=False)
+        cn_iv, _ = _load_file_intervals_cached(p_cn)
     if china_iv is not None and cn_iv is not None:
         if not _intervals_is_subset(china_iv, cn_iv):
             raise SystemExit(
                 "GeoIP 名单不变量校验失败：china.txt 存在超出 cn.txt 的异常网段（疑似名单损坏或投毒）"
             )
+    seen_prov_spans = []
+    seen_prov_iv = ((), ())
     for code, name, short in PROVINCES:
         p_prov = src / f"{code}.txt"
         if not p_prov.is_file():
             continue
-        _, prov_iv = _load_file_cached(p_prov, warn_invalid=False)
+        prov_iv, _ = _load_file_intervals_cached(p_prov)
         if cn_iv is not None and not _intervals_is_subset(prov_iv, cn_iv):
             raise SystemExit(
                 f"GeoIP 名单不变量校验失败：{code}.txt ({name}/{short}) 存在超出 cn.txt 的异常网段（疑似名单投毒）"
@@ -424,15 +662,23 @@ def _validate_src_geoip_invariants(src: Path) -> None:
                 raise SystemExit(
                     f"GeoIP 名单不变量校验失败：{code}.txt ({name}/{short}) 存在超出 china.txt 的异常网段（疑似名单投毒）"
                 )
+        if require_disjoint:
+            if seen_prov_iv[0] and _intervals_overlap(prov_iv, seen_prov_iv):
+                raise SystemExit(
+                    f"GeoIP 名单不变量校验失败：{code}.txt ({name}/{short}) 与其他省份存在网段重叠"
+                )
+            seen_prov_spans.extend(zip(prov_iv[0], prov_iv[1]))
+            seen_prov_iv = _merge_raw_intervals(seen_prov_spans)
 
 
-def _load_file_cached(p: Path, warn_invalid: bool = True):
+def _load_file_intervals_cached(p: Path):
     stat_res = p.stat()
     max_bytes = MAX_IPLIST_FILE_BYTES
     env_mb = os.environ.get("SETIP_MAX_IPLIST_BYTES", "").strip()
     if env_mb.isdigit() and int(env_mb) > 0:
         max_bytes = int(env_mb)
-    max_lines = MAX_IPLIST_LINES
+    is_prov_file = len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt")
+    max_lines = MAX_PROVINCE_IPLIST_LINES if is_prov_file else MAX_IPLIST_LINES
     env_ml = os.environ.get("SETIP_MAX_IPLIST_LINES", "").strip()
     if env_ml.isdigit() and int(env_ml) > 0:
         max_lines = int(env_ml)
@@ -441,21 +687,12 @@ def _load_file_cached(p: Path, warn_invalid: bool = True):
             f"名单文件 {p.name} 体积超出安全上限 ({stat_res.st_size} > {max_bytes} bytes)"
         )
     cache_key = (str(p.resolve()), stat_res.st_mtime_ns, stat_res.st_size, max_lines)
-    cached = _FILE_NETS_CACHE.get(cache_key)
-    if cached is not None:
-        nets, warnings = cached
-        if warn_invalid and warnings and cache_key not in _FILE_WARNED_KEYS:
-            _FILE_WARNED_KEYS.add(cache_key)
-            for w in warnings:
-                print(w, file=sys.stderr)
-        return nets, _FILE_INTERVALS_CACHE[cache_key]
+    cached_iv = _FILE_INTERVALS_CACHE.get(cache_key)
+    if cached_iv is not None:
+        return cached_iv, _FILE_META_CACHE[cache_key]
 
-    region_nets = []
-    warnings = []
-    is_cn_geoip = (
-        p.name in ("china.txt", "cn.txt", "CN.txt")
-        or (len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt"))
-    )
+    raw_spans = []
+    is_cn_geoip = p.name in ("china.txt", "cn.txt", "CN.txt") or is_prov_file
     with open(p, encoding="utf-8-sig", errors="replace") as f:
         for lineno, line in enumerate(f, start=1):
             if lineno > max_lines:
@@ -468,34 +705,50 @@ def _load_file_cached(p: Path, warn_invalid: bool = True):
             v = cleaned_line.split("#", 1)[0].strip()
             if not v:
                 continue
+            if ":" in v:
+                raise SystemExit(
+                    f"名单文件 {p.name} 第 {lineno} 行仅允许公网 IPv4 网段: {v}"
+                )
             try:
-                n = ipaddress.ip_network(v, strict=False)
+                s_int, e_int, pfx = _parse_v4_cidr_fast(v)
             except ValueError:
                 raise SystemExit(
                     f"名单文件 {p.name} 第 {lineno} 行存在无效 CIDR 网段: {v}"
                 )
-            if n.version != 4:
-                raise SystemExit(
-                    f"名单文件 {p.name} 第 {lineno} 行仅允许公网 IPv4 网段: {v}"
-                )
-            bad_reason = _is_prohibited_geoip_v4_net(
-                n, check_foreign_canary=is_cn_geoip
+            bad_reason = _is_prohibited_geoip_v4_span(
+                s_int, e_int, pfx, check_foreign_canary=is_cn_geoip
             )
             if bad_reason:
                 raise SystemExit(
                     f"名单文件 {p.name} 第 {lineno} 行包含非法网段（{bad_reason}）: {v}"
                 )
-            region_nets.append(n)
+            raw_spans.append((s_int, e_int))
 
-    if len(region_nets) < 5:
+    valid_count = len(raw_spans)
+    if valid_count < 5:
         raise SystemExit(
-            f"名单文件 {p.name} 有效公网 IPv4 网段数异常（仅 {len(region_nets)} 条，小于安全阈值 5）"
+            f"名单文件 {p.name} 有效公网 IPv4 网段数异常（仅 {valid_count} 条，小于安全阈值 5）"
         )
-    nets_tuple = tuple(region_nets)
-    warnings_tuple = tuple(warnings)
-    intervals = _build_v4_intervals(nets_tuple)
-    _FILE_NETS_CACHE[cache_key] = (nets_tuple, warnings_tuple)
+    intervals = _merge_raw_intervals(raw_spans)
     _FILE_INTERVALS_CACHE[cache_key] = intervals
+    _FILE_META_CACHE[cache_key] = valid_count
+    return intervals, valid_count
+
+
+def _load_file_cached(p: Path, warn_invalid: bool = True):
+    intervals, _ = _load_file_intervals_cached(p)
+    stat_res = p.stat()
+    is_prov_file = len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt")
+    max_lines = MAX_PROVINCE_IPLIST_LINES if is_prov_file else MAX_IPLIST_LINES
+    env_ml = os.environ.get("SETIP_MAX_IPLIST_LINES", "").strip()
+    if env_ml.isdigit() and int(env_ml) > 0:
+        max_lines = int(env_ml)
+    cache_key = (str(p.resolve()), stat_res.st_mtime_ns, stat_res.st_size, max_lines)
+    cached = _FILE_NETS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached[0], intervals
+    nets_tuple = _intervals_to_v4_networks(intervals[0], intervals[1])
+    _FILE_NETS_CACHE[cache_key] = (nets_tuple, ())
     return nets_tuple, intervals
 
 
@@ -507,7 +760,7 @@ def load_file_nets(p: Path, warn_invalid: bool = True):
 def ip_in_file_nets(addr, p: Path, warn_invalid: bool = False) -> bool:
     if addr.version != 4:
         return False
-    _, (starts, ends) = _load_file_cached(p, warn_invalid=warn_invalid)
+    (starts, ends), _ = _load_file_intervals_cached(p)
     return _ip_in_intervals(addr, starts, ends)
 
 
@@ -529,17 +782,18 @@ def load_and_collapse(src: Path, shorts):
     if cached_collapsed is not None:
         return list(cached_collapsed)
 
-    nets = []
+    combined_spans = []
     for s in shorts:
         file_key = SHORT_TO_CODE[s]
         p = src / f"{file_key}.txt"
-        region_nets = load_file_nets(p, warn_invalid=True)
-        if len(region_nets) < 5:
+        (starts, ends), valid_count = _load_file_intervals_cached(p)
+        if valid_count < 5:
             raise SystemExit(
-                f"地区 {s} ({p.name}) 有效 IPv4 网段数异常（仅 {len(region_nets)} 条，小于安全阈值 5），中止更新"
+                f"地区 {s} ({p.name}) 有效 IPv4 网段数异常（仅 {valid_count} 条，小于安全阈值 5），中止更新"
             )
-        nets.extend(region_nets)
-    collapsed = list(ipaddress.collapse_addresses(nets))
+        combined_spans.extend(zip(starts, ends))
+    m_starts, m_ends = _merge_raw_intervals(combined_spans)
+    collapsed = list(_intervals_to_v4_networks(m_starts, m_ends))
     if len(collapsed) < 5:
         raise SystemExit(
             f"地区 {shorts} 网段数异常（仅 {len(collapsed)} 条，小于安全阈值 5），中止更新"
@@ -867,6 +1121,8 @@ def load_json_dict(path_str: str):
 
 
 def load_mock_dns_map():
+    if os.environ.get("SETIP_NO_ROOT_CHECK", "0") != "1":
+        return {}
     raw = os.environ.get("SETIP_MOCK_DNS_MAP", "").strip()
     if not raw:
         return {}
@@ -882,7 +1138,9 @@ def load_mock_dns_map():
             nk = normalize_domain(str(k), strict=True)
         except ValueError as exc:
             raise SystemExit(f"SETIP_MOCK_DNS_MAP 包含无效域名键 {k!r}: {exc}")
-        if isinstance(v, list):
+        if v is None:
+            items = []
+        elif isinstance(v, list):
             items = [str(item).strip() for item in v if str(item).strip()]
         else:
             sv = str(v).strip()
@@ -948,6 +1206,9 @@ def _filter_valid_pf_ipv4s(raw_ips, context: str):
 
 
 def _getaddrinfo_ipv4_timeout(norm: str, timeout: float):
+    # RFC 6761 Section 6.4: .invalid MUST never resolve (prevents Fake-IP proxy hijacking)
+    if norm == "invalid" or norm.endswith(".invalid"):
+        raise OSError("RFC 6761 保留域名 .invalid 不可解析 (NXDOMAIN)")
     result_box = {"ips": None, "err": None}
 
     def _resolve():
@@ -1967,6 +2228,8 @@ def run_probe_dns_mode():
 
 
 def _load_mock_tcp_probe_map():
+    if os.environ.get("SETIP_NO_ROOT_CHECK", "0") != "1":
+        return {}
     raw = os.environ.get("SETIP_MOCK_TCP_PROBE", "").strip()
     result = {}
     if not raw:
@@ -2370,25 +2633,142 @@ def run_generate_mode():
         )
 
 
+def _local_name_to_manifest_rel(fname: str) -> str:
+    if fname == "china.txt":
+        return "special/china.txt"
+    if fname in ("cn.txt", "CN.txt"):
+        return "country/CN.txt"
+    if len(fname) == 10 and fname[:6].isdigit() and fname.endswith(".txt"):
+        return f"cncity/{fname}"
+    return ""
+
+
 def run_validate_dataset_mode():
     src = Path(os.environ.get("SRC_DIR", "").strip())
     if not src.is_dir():
         raise SystemExit(f"名单目录不存在: {src}")
     req_raw = os.environ.get("REQ_FILES", "").strip()
     req_files = [x for x in LIST_SPLIT_RE.split(req_raw) if x] if req_raw else []
+    manifest_file = os.environ.get("MANIFEST_FILE", "").strip()
+    manifest_sig_file = os.environ.get("MANIFEST_SIG_FILE", "").strip()
+    data_pubkey = os.environ.get("DATA_PUBKEY", "").strip()
+    require_sig = os.environ.get("REQUIRE_DATA_SIG", "0").strip() == "1"
+    require_disjoint = os.environ.get("REQUIRE_DISJOINT_PROVINCES", "0").strip() == "1"
+    prev_cache_str = os.environ.get("PREV_CACHE_DIR", "").strip()
+    allow_expansion = os.environ.get("ALLOW_EXPANSION", "0").strip() == "1"
+
+    manifest_files_meta = None
+    if manifest_file and Path(manifest_file).is_file():
+        mf_bytes = Path(manifest_file).read_bytes()
+        if len(mf_bytes) > 512 * 1024:
+            raise SystemExit("manifest.json 体积超出安全上限")
+        has_sig = bool(manifest_sig_file and Path(manifest_sig_file).is_file())
+        if has_sig or require_sig:
+            if not has_sig:
+                raise SystemExit("缺少 manifest.json.sig 签名文件")
+            if not data_pubkey:
+                raise SystemExit("未配置数据验签公钥 (DATA_PUBKEY)")
+            try:
+                pub_bytes = _parse_ed25519_bytes(data_pubkey, 32)
+                sig_bytes = _parse_ed25519_bytes(
+                    Path(manifest_sig_file).read_text(encoding="ascii", errors="strict"),
+                    64,
+                )
+            except Exception as exc:
+                raise SystemExit(f"GeoIP 清单签名格式无效: {exc}")
+            if not ed25519_verify(pub_bytes, mf_bytes, sig_bytes):
+                raise SystemExit("GeoIP 清单签名校验失败（疑似数据源被篡改）")
+        try:
+            mf_obj = json.loads(mf_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise SystemExit(f"manifest.json 解析失败: {exc}")
+        if not isinstance(mf_obj, dict) or not isinstance(mf_obj.get("files"), dict):
+            raise SystemExit("manifest.json 结构无效")
+        manifest_files_meta = mf_obj["files"]
+        if mf_obj.get("disjoint_provinces") is True:
+            require_disjoint = True
+    elif require_sig:
+        raise SystemExit("严格验签模式要求提供 manifest.json 与 manifest.json.sig")
+
+    loaded_names = set()
+    total_lines = 0
+    target_files = []
     for rf in req_files:
         p = src / rf
         if not p.is_file():
             raise SystemExit(f"缺少必需名单文件: {rf}")
-        _load_file_cached(p, warn_invalid=False)
+        if rf not in loaded_names:
+            loaded_names.add(rf)
+            target_files.append(p)
     for p in sorted(src.glob("*.txt")):
-        if not p.is_file():
+        if not p.is_file() or p.name in loaded_names:
             continue
         if p.name in ("china.txt", "cn.txt", "CN.txt") or (
             len(p.name) == 10 and p.name[:6].isdigit() and p.name.endswith(".txt")
         ):
-            _load_file_cached(p, warn_invalid=False)
-    _validate_src_geoip_invariants(src)
+            loaded_names.add(p.name)
+            target_files.append(p)
+
+    custom_ml = os.environ.get("SETIP_MAX_IPLIST_LINES", "").strip()
+    total_ceiling = (
+        max(MAX_DATASET_TOTAL_LINES, int(custom_ml) * 4)
+        if (custom_ml.isdigit() and int(custom_ml) > 0)
+        else MAX_DATASET_TOTAL_LINES
+    )
+
+    loaded_ivs = {}
+    for p in target_files:
+        if manifest_files_meta is not None:
+            rel_key = _local_name_to_manifest_rel(p.name)
+            if rel_key and rel_key in manifest_files_meta:
+                meta = manifest_files_meta[rel_key]
+                expected_sha = str(meta.get("sha256", "")).strip().lower()
+                if expected_sha:
+                    raw_b = p.read_bytes()
+                    actual_sha = hashlib.sha256(raw_b).hexdigest()
+                    if actual_sha != expected_sha:
+                        raise SystemExit(
+                            f"名单文件 {p.name} SHA-256 与 manifest.json 不一致（疑似传输损坏或投毒）"
+                        )
+                    if "bytes" in meta and int(meta["bytes"]) != len(raw_b):
+                        raise SystemExit(
+                            f"名单文件 {p.name} 字节数与 manifest.json 不一致"
+                        )
+        iv, cnt = _load_file_intervals_cached(p)
+        loaded_ivs[p.name] = iv
+        total_lines += cnt
+        if total_lines > total_ceiling:
+            raise SystemExit(
+                f"GeoIP 名单总行数超出安全上限 ({total_lines} > {total_ceiling})"
+            )
+
+    _validate_src_geoip_invariants(src, require_disjoint=require_disjoint)
+
+    if prev_cache_str and not allow_expansion:
+        prev_dir = Path(prev_cache_str)
+        if prev_dir.is_dir():
+            for fname, new_iv in loaded_ivs.items():
+                prev_p = prev_dir / fname
+                if not prev_p.is_file():
+                    continue
+                try:
+                    prev_iv, _ = _load_file_intervals_cached(prev_p)
+                except SystemExit:
+                    continue
+                prev_ips = _intervals_ip_count(prev_iv)
+                if prev_ips < 4096:
+                    continue
+                new_ips = _intervals_ip_count(new_iv)
+                max_expand = (
+                    MAX_NATIONAL_EXPAND_RATIO
+                    if fname in ("china.txt", "cn.txt", "CN.txt")
+                    else MAX_PROVINCE_EXPAND_RATIO
+                )
+                if new_ips > prev_ips * (1.0 + max_expand):
+                    grow_pct = ((new_ips / prev_ips) - 1.0) * 100.0
+                    raise SystemExit(
+                        f"名单文件 {fname} IP 总量异常暴增 (+{grow_pct:.1f}% > {max_expand * 100:.0f}%)，已中止更新"
+                    )
 
 
 def main():
