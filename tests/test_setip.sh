@@ -3126,12 +3126,13 @@ write_conf "yes" "yes" "yes" "" '    "gx|55822"' '    "8096|198.51.100.10|8096|t
 "$SETIP_SH" apply </dev/null >/dev/null
 doc_res_json="$("$SETIP_SH" doctor --json </dev/null 2>/dev/null || true)"
 st_json="$("$SETIP_SH" status --json </dev/null 2>/dev/null)"
-if python3 - "$doc_res_json" "$st_json" <<'PY'; then
+if python3 - "$doc_res_json" "$st_json" "$expected_ver" <<'PY'; then
 import json, sys
 doc = json.loads(sys.argv[1])
 st = json.loads(sys.argv[2])
+expected_ver = sys.argv[3]
 assert any(p["resolved_ip"] == "198.51.100.10" and p["status"] == "reserved" and p["latency_ms"] is None for p in doc["probes"])
-assert st["ok"] is True and st["version"] == "2.4.0" and st["modules"]["fw"]["state"] == "active" and "cf_realip" not in st["modules"]["npm"]
+assert st["ok"] is True and st["version"] == expected_ver and st["modules"]["fw"]["state"] == "active" and "cf_realip" not in st["modules"]["npm"]
 PY
     pass "doctor 识别 RFC 5737 保留地址 (status=reserved) 且 setip status --json 结构完整"
 else
@@ -3597,6 +3598,54 @@ EOF
         "${real_prefix[@]+"${real_prefix[@]}"}" rm -rf -- "$REAL_NGX_DIR"
     fi
 fi
+
+# -------------------- 10f. v2.5.0 上限变量防崩、BOM 首行清理、原子缓存切换与 JSON 契约测试 --------------------
+printf '\n=== 10f. v2.5.0 安全加固与原子缓存回归测试 ===\n'
+
+# 1) 非法数字上限环境变量（abc）不得引发算术报错崩溃
+write_conf "no" "yes" "no" "" '    "gx|55822"' ''
+set +e
+bad_env_out="$(SETIP_MAX_IPLIST_BYTES="abc" SETIP_MAX_IPLIST_LINES="xyz" "$SETIP_SH" apply --refresh </dev/null 2>&1)"
+bad_env_rc=$?
+set -e
+assert_eq "0" "$bad_env_rc" "SETIP_MAX_IPLIST_BYTES/LINES 非数字时自动回退默认安全上限不崩溃"
+
+# 2) 缓存目录已整集原子切换为符号链接快照
+if [ -L "${MOCK_SETIP_DIR}/cache" ] && [ -d "${MOCK_SETIP_DIR}/cache" ]; then
+    pass "IP 缓存目录采用整集原子符号链接切换"
+else
+    fail "IP 缓存目录应为指向版本快照目录的符号链接"
+fi
+
+# 3) UTF-8 BOM 开头首行 include 清理 + total_include_edits 字段校验
+write_conf "yes" "no" "no" "" '    "gx|gx_bom"' ''
+"$SETIP_SH" apply --npm </dev/null >/dev/null
+mkdir -p "${MOCK_NPM_DATA}/nginx/proxy_host"
+python3 - "${MOCK_NPM_DATA}/nginx/proxy_host/88.conf" <<'PY'
+import sys
+from pathlib import Path
+Path(sys.argv[1]).write_bytes(b"\xef\xbb\xbfinclude /data/geoip/gx_bom.conf;\nserver {\n    listen 80;\n}\n")
+PY
+bom_json="$(SETIP_NPM_PROXY_HOST_DIR="${MOCK_NPM_DATA}/nginx/proxy_host" "$SETIP_SH" npm del gx_bom --clean-includes --apply --json </dev/null 2>/dev/null)"
+assert_contains "$bom_json" '"ok": true' "删除 gx_bom 并清理 BOM 首行 include 返回 ok: true"
+assert_contains "$bom_json" '"includes_cleaned": 1' "BOM 首行 include 已被准确计入清理计数"
+assert_contains "$bom_json" '"total_include_edits": 1' "NPM JSON 输出包含 total_include_edits 明确编辑总数"
+bom_after="$(< "${MOCK_NPM_DATA}/nginx/proxy_host/88.conf")"
+assert_not_contains "$bom_after" "gx_bom.conf" "BOM 开头首行 include /data/geoip/gx_bom.conf; 已被彻底移除"
+assert_contains "$bom_after" "listen 80;" "BOM 文件清理后保留正常站点配置"
+rm -f "${MOCK_NPM_DATA}/nginx/proxy_host/88.conf"
+
+# 4) 错误 JSON 包含 changed: false
+set +e
+err_json_out="$("$SETIP_SH" fw add bad_region 55822 --json </dev/null 2>/dev/null)"
+err_json_rc=$?
+set -e
+if [ "$err_json_rc" -ne 0 ]; then
+    pass "非法地区 fw add 返回非零"
+else
+    fail "非法地区 fw add 应返回非零"
+fi
+assert_contains "$err_json_out" '"changed": false' "错误 JSON 包含 changed: false"
 
 # -------------------- 11. 完全卸载与非交互保护测试 --------------------
 printf '\n=== 11. 非交互卸载保护与完全卸载（含双引号路径 crontab 清理）测试 ===\n'
