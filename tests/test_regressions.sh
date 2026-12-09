@@ -5,6 +5,7 @@
 # 说明: 本套件不联网、不需要 nft/nginx，只加载函数并用 stub 替换外部依赖
 
 set -uo pipefail
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SETIP_SH="${REPO_ROOT}/setip.sh"
@@ -498,7 +499,7 @@ _pf_bak_fail_test() {
     printf '{"a":"5.6.7.8"}\n' > "$new_dns"
     _wrap_nft_atomic_table() { cp "$3" "$4"; }
     _nft_table_exists() { return 1; }
-    _run_no_lock_fd() { return 0; }
+    _run_no_lock_fd() { [ "${1:-}" = "iptables" ] && [ "${2:-}" = "-C" ] && return 1; return 0; }
     _CP_FAIL=1
     _apply_pf_nft_payload "$d" "$new_nft" "$new_dns" 0 >/dev/null 2>&1
     local rc=$?
@@ -592,7 +593,7 @@ _pf_side_effect_rb_test() {
     local se_log="${d}/se.log"
     _wrap_nft_atomic_table() { cp "$3" "$4"; }
     _nft_table_exists() { return 1; }
-    _run_no_lock_fd() { return 0; }
+    _run_no_lock_fd() { [ "${1:-}" = "iptables" ] && [ "${2:-}" = "-C" ] && return 1; return 0; }
     sync_forward_sysctl() { printf 'sysctl:%s\n' "$1" >> "$se_log"; return 0; }
     sync_pf_forward_compat() { printf 'compat:%s\n' "$1" >> "$se_log"; return 0; }
     sync_systemd() { return 1; }
@@ -616,6 +617,48 @@ if (_rb_guard_test); then
     fail "self-update --rollback 应拒绝覆写 /etc/nginx/nginx.conf"
 else
     pass "self-update --rollback 拒绝受保护目标路径"
+fi
+
+# ==================== 28. v2.5.6: EXTRA_ALLOW/CRON_SCHEDULE 语义校验 + 报错定位 + pf add 幂等保备注 ====================
+_bad_extra_conf="${WORK}/bad_extra.conf"
+printf 'EXTRA_ALLOW="not-an-ip"\n' > "$_bad_extra_conf"
+CONFIG_LOAD_ERR=""
+if _source_conf_file_safe "$_bad_extra_conf" >/dev/null 2>&1; then
+    fail 'EXTRA_ALLOW="not-an-ip" 应在加载期被语义校验拒绝'
+else
+    pass 'EXTRA_ALLOW="not-an-ip" 在加载期被语义校验拒绝'
+fi
+[[ "$CONFIG_LOAD_ERR" == *EXTRA_ALLOW* ]] && pass "配置校验失败在 CONFIG_LOAD_ERR 中明确指出出错键名 EXTRA_ALLOW" || fail "CONFIG_LOAD_ERR 未指出出错键名: ${CONFIG_LOAD_ERR}"
+
+_bad_cron_conf="${WORK}/bad_cron.conf"
+printf 'ENABLE_CRON="yes"\nCRON_SCHEDULE="99 99 99 99 99"\n' > "$_bad_cron_conf"
+CONFIG_LOAD_ERR=""
+if _source_conf_file_safe "$_bad_cron_conf" >/dev/null 2>&1; then
+    fail '非法 CRON_SCHEDULE 应在加载期被拒绝'
+else
+    pass '非法 CRON_SCHEDULE 在加载期被拒绝'
+fi
+
+_pf_idemp_dir="${WORK}/pf_idemp"
+mkdir -p "$_pf_idemp_dir"
+_pf_idemp_test() {
+    export SETIP_DIR="$_pf_idemp_dir"
+    export SETIP_NO_ROOT_CHECK=1
+    export SETIP_SKIP_DEPS=1
+    "$SETIP_SH" pf add 19291 198.51.100.10 80 --label my_custom --geoip gx --no-probe </dev/null >/dev/null || return 1
+    # 同地区重复执行且不传 --label：必须成功，且保留原备注 my_custom
+    local out_json=""
+    out_json="$("$SETIP_SH" pf add 19291 198.51.100.10 80 --geoip gx --no-probe --json </dev/null 2>/dev/null)" || return 2
+    [[ "$out_json" == *'"ok": true'* ]] || return 3
+    [[ "$out_json" == *'"label": "my_custom"'* ]] || return 4
+    [[ "$out_json" == *'"changed": false'* ]] || return 5
+    grep -q 'my_custom' "${_pf_idemp_dir}/geoip.conf" || return 6
+    return 0
+}
+if (_pf_idemp_test); then
+    pass "pf add --geoip 同地区幂等成功，且未传 --label 时完整保留原有自定义备注"
+else
+    fail "pf add --geoip 同地区幂等失败或误覆盖了原备注"
 fi
 
 echo

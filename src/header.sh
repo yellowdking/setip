@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.5"
+SETIP_VERSION="2.5.6"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -549,6 +549,11 @@ escape_conf_val() {
     local bt='`'
     v="${v//$'\r'/}"
     v="${v//$'\n'/}"
+    # 清理除制表符外的非打印控制字符，避免 save_config 写出加载器拒载的值
+    local _ec_no_tab="${v//$'\t'/}"
+    if [[ "$_ec_no_tab" == *[[:cntrl:]]* ]]; then
+        v="$(printf '%s' "$v" | tr -d '\000-\010\013-\037\177')"
+    fi
     if [[ "$v" != *\\* && "$v" != *\"* && "$v" != *\$* && "$v" != *"$bt"* && "$v" != *$'\t'* ]]; then
         printf '%s' "$v"
         return 0
@@ -951,12 +956,14 @@ _source_conf_file_safe() {
     PF_DNS_CRON="${PF_DNS_CRON-yes}"
     ENABLE_CRON="${ENABLE_CRON-yes}"
 
-    # 标量值域语义校验：拒绝拼写错误（如 ENABLE_FW="maybe"）静默退化为关闭防火墙
-    local _chk_bool=""
-    for _chk_bool in "$ENABLE_NPM" "$NPM_ALL_PROVINCES" "$ENABLE_FW" "$LOCAL_ALLOW" "$ENABLE_SSH_ROLLBACK" "$ENABLE_PF" "$PF_DNS_CRON" "$ENABLE_CRON"; do
-        case "$_chk_bool" in
+    # 标量值域语义校验：拒绝拼写错误（如 ENABLE_FW="maybe"）静默退化为关闭防火墙，并输出明确出错键名
+    local _chk_k="" _chk_v=""
+    for _chk_k in ENABLE_NPM NPM_ALL_PROVINCES ENABLE_FW LOCAL_ALLOW ENABLE_SSH_ROLLBACK ENABLE_PF PF_DNS_CRON ENABLE_CRON; do
+        _chk_v="${!_chk_k:-}"
+        case "$_chk_v" in
             yes|no) ;;
             *)
+                CONFIG_LOAD_ERR="配置项 ${_chk_k} 值无效（仅允许 yes/no）: '${_chk_v}'"
                 _reset_config_defaults
                 return 1
                 ;;
@@ -965,6 +972,7 @@ _source_conf_file_safe() {
     case "$NPM_RUNTIME" in
         auto|docker|podman|native) ;;
         *)
+            CONFIG_LOAD_ERR="配置项 NPM_RUNTIME 值无效（仅允许 auto/docker/podman/native）: '${NPM_RUNTIME}'"
             _reset_config_defaults
             return 1
             ;;
@@ -972,13 +980,29 @@ _source_conf_file_safe() {
     case "$IPV6_MODE" in
         drop|ignore|allow) ;;
         *)
+            CONFIG_LOAD_ERR="配置项 IPV6_MODE 值无效（仅允许 drop/ignore/allow）: '${IPV6_MODE}'"
             _reset_config_defaults
             return 1
             ;;
     esac
     if ! [[ "$SSH_ROLLBACK_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+        CONFIG_LOAD_ERR="配置项 SSH_ROLLBACK_TIMEOUT 值无效（必须为正整数）: '${SSH_ROLLBACK_TIMEOUT}'"
         _reset_config_defaults
         return 1
+    fi
+    if [ -n "${EXTRA_ALLOW:-}" ] && declare -F validate_extra_allow >/dev/null 2>&1; then
+        if ! validate_extra_allow "$EXTRA_ALLOW"; then
+            CONFIG_LOAD_ERR="配置项 EXTRA_ALLOW 包含无效 IP/CIDR: '${EXTRA_ALLOW}'"
+            _reset_config_defaults
+            return 1
+        fi
+    fi
+    if [ "${ENABLE_CRON:-no}" = "yes" ] && declare -F validate_cron_schedule >/dev/null 2>&1; then
+        if ! validate_cron_schedule "${CRON_SCHEDULE:-}"; then
+            CONFIG_LOAD_ERR="配置项 CRON_SCHEDULE 表达式无效: '${CRON_SCHEDULE:-}'"
+            _reset_config_defaults
+            return 1
+        fi
     fi
     CRON_SCHEDULE="${CRON_SCHEDULE-30 4 * * 2}"
     return 0

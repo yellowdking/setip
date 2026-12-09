@@ -1791,6 +1791,8 @@ PY
                 return 1
             fi
             [ "${in_tport,,}" = "same" ] && in_tport="same"
+            local label_explicit=0
+            [ -n "$label" ] && label_explicit=1
             [ -n "$label" ] || label="pf_${in_lport}"
             if ! _is_valid_pf_label "$label"; then
                 _cli_fail "$json_out" "备注名无效: ${label}"
@@ -1871,7 +1873,7 @@ PY
                     for _fr in ${RULES[@]+"${RULES[@]}"}; do
                         [ -z "${_fr//[[:space:]]/}" ] && continue
                         _parse_fw_rule "$_fr" _fc _ft _fs || continue
-                        if [ "$_fs" = "on" ] && [ "$_ft" = "$in_lport" ] && _regions_equal "$_fc" "$parsed_geo"; then
+                        if [ "$_fs" = "on" ] && [ "$_ft" = "$in_lport" ] && _codes_equal "$_fc" "$parsed_geo"; then
                             _fw_match_same=1
                             break
                         fi
@@ -1889,7 +1891,7 @@ PY
                 ENABLE_PF="yes"
                 pf_changed=1
             else
-                if [ -n "$label" ] && [ "$label" != "$existing_label" ]; then
+                if [ "$label_explicit" -eq 1 ] && [ "$label" != "$existing_label" ]; then
                     PF_RULES[$exact_idx]="$(_format_pf_rule "$in_lport" "$in_host" "$in_tport" "$proto" "$label" "on")"
                     pf_changed=1
                     effective_label="$label"

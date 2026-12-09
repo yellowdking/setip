@@ -2,6 +2,19 @@
 
 本项目遵循语义化版本。日期为 UTC。
 
+## v2.5.6 — 2026-12-09
+
+修复 v2.5.5 的 6 项回归与细节问题。
+
+### 修复
+
+- **`pf add --geoip` 同地区幂等修复**：修正误写函数名 `_regions_equal` → `_codes_equal`，同地区重复执行 `pf add --geoip` 不再必失败。
+- **`pf add` 未传 `--label` 不覆盖已有自定义备注**：记录 `label_explicit` 区分显式传入与自动默认备注，幂等命中且未传 `--label` 时保留原备注并如实返回 JSON。
+- **配置加载补齐 `EXTRA_ALLOW`/`CRON_SCHEDULE` 语义校验与出错键名定位**：`_source_conf_file_safe` 在加载期即校验 `EXTRA_ALLOW` 与 `CRON_SCHEDULE`，并在 `CONFIG_LOAD_ERR` 中明确指出非法键名与值；`escape_conf_val` 自动清理非制表符控制字符消除 `save_config` 自锁尾巴。
+- **PF 回滚精准按前置状态还原 `sysctl`/`compat`**：改为分别记录前置 `SYSCTL_PF_FILE`、`ip_forward` 与 `iptables` 兼容规则存在状态，即便内核转发表原本已存在但本次新开了 `ip_forward`/compat，失败回滚同样精确还原。
+- **`APPLIED_DATA_TS` 仅在实际加载规则后推进**：`apply_all` 中当 `ENABLE_FW="no"` 仅清空防火墙表时不再提前推进 `APPLIED_DATA_TS`，留待 NPM 实际重载成功后才落盘。
+- **回归测试稳定化**：`tests/test_regressions.sh` 显式设置 `umask 022` 消除宿主 umask 干扰。
+
 ## v2.5.5 — 2026-12-09
 
 一次性修复 v2.5.4 审计发现的 8 项边界与一致性问题。

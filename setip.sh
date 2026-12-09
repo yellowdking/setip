@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.5.5"
+SETIP_VERSION="2.5.6"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -549,6 +549,11 @@ escape_conf_val() {
     local bt='`'
     v="${v//$'\r'/}"
     v="${v//$'\n'/}"
+    # 清理除制表符外的非打印控制字符，避免 save_config 写出加载器拒载的值
+    local _ec_no_tab="${v//$'\t'/}"
+    if [[ "$_ec_no_tab" == *[[:cntrl:]]* ]]; then
+        v="$(printf '%s' "$v" | tr -d '\000-\010\013-\037\177')"
+    fi
     if [[ "$v" != *\\* && "$v" != *\"* && "$v" != *\$* && "$v" != *"$bt"* && "$v" != *$'\t'* ]]; then
         printf '%s' "$v"
         return 0
@@ -951,12 +956,14 @@ _source_conf_file_safe() {
     PF_DNS_CRON="${PF_DNS_CRON-yes}"
     ENABLE_CRON="${ENABLE_CRON-yes}"
 
-    # 标量值域语义校验：拒绝拼写错误（如 ENABLE_FW="maybe"）静默退化为关闭防火墙
-    local _chk_bool=""
-    for _chk_bool in "$ENABLE_NPM" "$NPM_ALL_PROVINCES" "$ENABLE_FW" "$LOCAL_ALLOW" "$ENABLE_SSH_ROLLBACK" "$ENABLE_PF" "$PF_DNS_CRON" "$ENABLE_CRON"; do
-        case "$_chk_bool" in
+    # 标量值域语义校验：拒绝拼写错误（如 ENABLE_FW="maybe"）静默退化为关闭防火墙，并输出明确出错键名
+    local _chk_k="" _chk_v=""
+    for _chk_k in ENABLE_NPM NPM_ALL_PROVINCES ENABLE_FW LOCAL_ALLOW ENABLE_SSH_ROLLBACK ENABLE_PF PF_DNS_CRON ENABLE_CRON; do
+        _chk_v="${!_chk_k:-}"
+        case "$_chk_v" in
             yes|no) ;;
             *)
+                CONFIG_LOAD_ERR="配置项 ${_chk_k} 值无效（仅允许 yes/no）: '${_chk_v}'"
                 _reset_config_defaults
                 return 1
                 ;;
@@ -965,6 +972,7 @@ _source_conf_file_safe() {
     case "$NPM_RUNTIME" in
         auto|docker|podman|native) ;;
         *)
+            CONFIG_LOAD_ERR="配置项 NPM_RUNTIME 值无效（仅允许 auto/docker/podman/native）: '${NPM_RUNTIME}'"
             _reset_config_defaults
             return 1
             ;;
@@ -972,13 +980,29 @@ _source_conf_file_safe() {
     case "$IPV6_MODE" in
         drop|ignore|allow) ;;
         *)
+            CONFIG_LOAD_ERR="配置项 IPV6_MODE 值无效（仅允许 drop/ignore/allow）: '${IPV6_MODE}'"
             _reset_config_defaults
             return 1
             ;;
     esac
     if ! [[ "$SSH_ROLLBACK_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+        CONFIG_LOAD_ERR="配置项 SSH_ROLLBACK_TIMEOUT 值无效（必须为正整数）: '${SSH_ROLLBACK_TIMEOUT}'"
         _reset_config_defaults
         return 1
+    fi
+    if [ -n "${EXTRA_ALLOW:-}" ] && declare -F validate_extra_allow >/dev/null 2>&1; then
+        if ! validate_extra_allow "$EXTRA_ALLOW"; then
+            CONFIG_LOAD_ERR="配置项 EXTRA_ALLOW 包含无效 IP/CIDR: '${EXTRA_ALLOW}'"
+            _reset_config_defaults
+            return 1
+        fi
+    fi
+    if [ "${ENABLE_CRON:-no}" = "yes" ] && declare -F validate_cron_schedule >/dev/null 2>&1; then
+        if ! validate_cron_schedule "${CRON_SCHEDULE:-}"; then
+            CONFIG_LOAD_ERR="配置项 CRON_SCHEDULE 表达式无效: '${CRON_SCHEDULE:-}'"
+            _reset_config_defaults
+            return 1
+        fi
     fi
     CRON_SCHEDULE="${CRON_SCHEDULE-30 4 * * 2}"
     return 0
@@ -3880,9 +3904,17 @@ _apply_pf_nft_payload() {
         fi
         had_pf_state=1
     fi
-    local prev_ip_fwd=""
+    local prev_ip_fwd="" prev_sysctl_file_existed=0 prev_compat_existed=0
     if [ -r /proc/sys/net/ipv4/ip_forward ]; then
         prev_ip_fwd="$(tr -d '[:space:]' < /proc/sys/net/ipv4/ip_forward 2>/dev/null || true)"
+    fi
+    [ -f "$SYSCTL_PF_FILE" ] && prev_sysctl_file_existed=1
+    if [ "${SETIP_SKIP_IPTABLES:-0}" != "1" ] && command -v iptables >/dev/null 2>&1; then
+        if _run_no_lock_fd iptables -C DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1 \
+            || _run_no_lock_fd iptables -C DOCKER-USER -m connmark --mark "${PF_CONNMARK}/${PF_CONNMARK_MASK}" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1 \
+            || _run_no_lock_fd iptables -C FORWARD -m connmark --mark "${PF_CONNMARK}/${PF_CONNMARK_MASK}" -m comment --comment "setip-forward" -j ACCEPT >/dev/null 2>&1; then
+            prev_compat_existed=1
+        fi
     fi
     local sysctl_applied=0 compat_applied=0
     _run_no_lock_fd nft -f "$final_pf_nft" || {
@@ -3926,14 +3958,16 @@ _apply_pf_nft_payload() {
                 log_err "回滚清理内核端口转发表失败 (table ip ${PF_NFT_TABLE})"
             fi
         fi
-        if [ "$compat_applied" -eq 1 ] && [ "$prev_pf_existed" -eq 0 ]; then
+        if [ "$compat_applied" -eq 1 ] && [ "$prev_compat_existed" -eq 0 ]; then
             if ! sync_pf_forward_compat 0; then
                 log_err "回滚清理转发兼容规则 (DOCKER-USER/firewalld) 失败"
             fi
         fi
-        if [ "$sysctl_applied" -eq 1 ] && [ "$prev_pf_existed" -eq 0 ]; then
-            if ! sync_forward_sysctl 0; then
-                log_err "回滚清理转发 sysctl 配置失败"
+        if [ "$sysctl_applied" -eq 1 ] && { [ "$prev_sysctl_file_existed" -eq 0 ] || [ "$prev_ip_fwd" = "0" ]; }; then
+            if [ "$prev_sysctl_file_existed" -eq 0 ]; then
+                if ! sync_forward_sysctl 0; then
+                    log_err "回滚清理转发 sysctl 配置失败"
+                fi
             fi
             if [ "$prev_ip_fwd" = "0" ] && [ "${SETIP_SKIP_SYSCTL:-0}" != "1" ] && [ -w /proc/sys/net/ipv4/ip_forward ]; then
                 printf '0\n' > /proc/sys/net/ipv4/ip_forward 2>/dev/null || log_err "回滚恢复 ip_forward=0 失败"
@@ -10472,7 +10506,7 @@ _apply_all_locked_impl() {
     fi
 
     # 1) 应用或清空 GeoIP 防火墙表 (table inet setip_geoip)
-    local applied_ssh_hash=""
+    local applied_ssh_hash="" fw_applied_lists=0
     if [ "$fw_skip_paused" -eq 0 ] && [ "$fw_skip_unconfirmed" -eq 0 ]; then
         if [ "$ENABLE_FW" = "yes" ] && [ "$META_FW_RULE_COUNT" -gt 0 ] && [ -s "$out_nft" ]; then
             local final_nft="${work}/final.nft"
@@ -10481,6 +10515,7 @@ _apply_all_locked_impl() {
             apply_nft_with_rollback "$final_nft" "$META_SSH_PORT_COVERED" "$META_SSH_POLICY_HASH" || return 1
             rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
             applied_ssh_hash="${META_SSH_POLICY_HASH:-}"
+            fw_applied_lists=1
         else
             clear_firewall_table || return 1
             rm -f -- "${PAUSE_FW_FILE:-${SETIP_DIR}/.pause_fw}" 2>/dev/null || true
@@ -10496,9 +10531,11 @@ _apply_all_locked_impl() {
         fw_hash="$(compute_module_hash fw)" || return 1
         fw_cache_fp="$(compute_cache_fingerprint 2>/dev/null || true)"
         local -a fw_state_kv=("APPLIED_FW_HASH" "$fw_hash" "APPLIED_SSH_POLICY_HASH" "$applied_ssh_hash" "APPLIED_FW_CACHE_HASH" "$fw_cache_fp")
-    [ -n "${PENDING_DATA_TS:-}" ] && fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
-    write_applied_state_field "${fw_state_kv[@]}" || return 1
-    PENDING_DATA_TS=""
+        if [ "$fw_applied_lists" -eq 1 ] && [ -n "${PENDING_DATA_TS:-}" ]; then
+            fw_state_kv+=("APPLIED_DATA_TS" "$PENDING_DATA_TS")
+        fi
+        write_applied_state_field "${fw_state_kv[@]}" || return 1
+        [ "$fw_applied_lists" -eq 1 ] && PENDING_DATA_TS=""
         save_fw_last_good || return 1
     fi
 
@@ -17981,6 +18018,8 @@ PY
                 return 1
             fi
             [ "${in_tport,,}" = "same" ] && in_tport="same"
+            local label_explicit=0
+            [ -n "$label" ] && label_explicit=1
             [ -n "$label" ] || label="pf_${in_lport}"
             if ! _is_valid_pf_label "$label"; then
                 _cli_fail "$json_out" "备注名无效: ${label}"
@@ -18061,7 +18100,7 @@ PY
                     for _fr in ${RULES[@]+"${RULES[@]}"}; do
                         [ -z "${_fr//[[:space:]]/}" ] && continue
                         _parse_fw_rule "$_fr" _fc _ft _fs || continue
-                        if [ "$_fs" = "on" ] && [ "$_ft" = "$in_lport" ] && _regions_equal "$_fc" "$parsed_geo"; then
+                        if [ "$_fs" = "on" ] && [ "$_ft" = "$in_lport" ] && _codes_equal "$_fc" "$parsed_geo"; then
                             _fw_match_same=1
                             break
                         fi
@@ -18079,7 +18118,7 @@ PY
                 ENABLE_PF="yes"
                 pf_changed=1
             else
-                if [ -n "$label" ] && [ "$label" != "$existing_label" ]; then
+                if [ "$label_explicit" -eq 1 ] && [ "$label" != "$existing_label" ]; then
                     PF_RULES[$exact_idx]="$(_format_pf_rule "$in_lport" "$in_host" "$in_tport" "$proto" "$label" "on")"
                     pf_changed=1
                     effective_label="$label"
