@@ -2111,12 +2111,13 @@ _warn_if_cache_stale() {
     fi
 }
 
-# 轻量化校验 IP 名单文件至少包含 5 条合法单播 IPv4/CIDR（兼容 UTF-8 BOM 与行内 # 注释，满 5 条立即短路退出，防 HTTP 200 错误页污染缓存）
+# 严格校验 IP 名单文件：全量扫描拒绝任何畸形行、小于 /8 的超大网段、私网/保留/回环/CGNAT/文档测试网段及境外公共 DNS 投毒网段，且至少包含 5 条合法公网 IPv4 CIDR
 _is_valid_ip_list_file() {
     local f="${1:-}"
+    local check_canary="${2:-1}"
     [ -s "$f" ] || return 1
-    awk -v bom=$'\xef\xbb\xbf' '
-    BEGIN { valid = 0; found = 0 }
+    awk -v bom=$'\xef\xbb\xbf' -v chk_canary="$check_canary" '
+    BEGIN { valid = 0; bad = 0 }
     NR == 1 {
         if (index($0, bom) == 1) {
             $0 = substr($0, length(bom) + 1)
@@ -2125,35 +2126,61 @@ _is_valid_ip_list_file() {
     {
         line = $0
         sub(/\r$/, "", line)
+        sub(/^[ \t]+/, "", line)
+        if (line == "" || substr(line, 1, 1) == "#") next
+        if (line ~ /<|>/) { bad = 1; exit 1 }
         sub(/#.*/, "", line)
         sub(/^[ \t]+/, "", line)
         sub(/[ \t]+$/, "", line)
         if (line == "") next
         n = split(line, slash_parts, "/")
-        if (n > 2) next
+        if (n > 2) { bad = 1; exit 1 }
         ip = slash_parts[1]
+        pfx = 32
         if (n == 2) {
-            pfx = slash_parts[2]
-            if (pfx !~ /^[0-9]+$/) next
-            if (pfx + 0 < 1 || pfx + 0 > 32) next
+            if (slash_parts[2] !~ /^[0-9]+$/) { bad = 1; exit 1 }
+            pfx = slash_parts[2] + 0
+            if (pfx < 8 || pfx > 32) { bad = 1; exit 1 }
         }
-        if (split(ip, octs, ".") != 4) next
-        ok = 1
+        if (split(ip, octs, ".") != 4) { bad = 1; exit 1 }
         for (i = 1; i <= 4; i++) {
             if (octs[i] !~ /^[0-9]+$/ || octs[i] + 0 < 0 || octs[i] + 0 > 255) {
-                ok = 0
-                break
+                bad = 1
+                exit 1
             }
         }
-        if (ok && octs[1] + 0 >= 1 && octs[1] + 0 < 224) {
-            valid++
-            if (valid >= 5) {
-                found = 1
-                exit 0
+        o1 = octs[1] + 0; o2 = octs[2] + 0; o3 = octs[3] + 0; o4 = octs[4] + 0
+        # 拒绝未指定、回环、私网、CGNAT、链路本地、IETF/TEST-NET/基准测试、多播及保留段
+        if (o1 < 1 || o1 >= 224 || o1 == 10 || o1 == 127) { bad = 1; exit 1 }
+        if (o1 == 100 && o2 >= 64 && o2 <= 127) { bad = 1; exit 1 }
+        if (o1 == 169 && o2 == 254) { bad = 1; exit 1 }
+        if (o1 == 172 && o2 >= 16 && o2 <= 31) { bad = 1; exit 1 }
+        if (o1 == 192 && o2 == 168) { bad = 1; exit 1 }
+        if (o1 == 192 && o2 == 0 && (o3 == 0 || o3 == 2)) { bad = 1; exit 1 }
+        if (o1 == 192 && o2 == 88 && o3 == 99) { bad = 1; exit 1 }
+        if (o1 == 198 && (o2 == 18 || o2 == 19)) { bad = 1; exit 1 }
+        if (o1 == 198 && o2 == 51 && o3 == 100) { bad = 1; exit 1 }
+        if (o1 == 203 && o2 == 0 && o3 == 113) { bad = 1; exit 1 }
+        # 检查网段掩码覆盖是否横跨上述保留段边界（如 9.0.0.0/7 已被 pfx>=8 拦截；再防 /8../15 覆盖 CGNAT/172.16/192.168 等）
+        ip_num = ((o1 * 256 + o2) * 256 + o3) * 256 + o4
+        span = 2 ^ (32 - pfx)
+        net_start = int(ip_num / span) * span
+        net_end = net_start + span - 1
+        if (chk_canary == 1) {
+            # 拦截境外公共 DNS 根段投毒 (1.0.0.0/24, 1.1.1.0/24, 8.8.4.0/24, 8.8.8.0/24, 9.9.9.0/24, 149.112.112.0/24, 208.67.220.0/24, 208.67.222.0/24)
+            c1 = 16777216; c2 = 16843008; c3 = 134743040; c4 = 134744064; c5 = 151587072
+            if ((net_start <= c1 + 255 && net_end >= c1) ||
+                (net_start <= c2 + 255 && net_end >= c2) ||
+                (net_start <= c3 + 255 && net_end >= c3) ||
+                (net_start <= c4 + 255 && net_end >= c4) ||
+                (net_start <= c5 + 255 && net_end >= c5)) {
+                bad = 1
+                exit 1
             }
         }
+        valid++
     }
-    END { exit(found ? 0 : 1) }
+    END { exit((!bad && valid >= 5) ? 0 : 1) }
     ' "$f" 2>/dev/null
 }
 
@@ -2239,6 +2266,7 @@ _probe_base_url_mirror() {
     for cand in ${raw_list[@]+"${raw_list[@]}"}; do
         cand="${cand%/}"
         [ -n "$cand" ] || continue
+        validate_https_url "$cand" || continue
         if [ -z "${seen_urls[$cand]:-}" ]; then
             seen_urls[$cand]=1
             candidates+=("$cand")
@@ -2282,11 +2310,15 @@ _sync_cf_ip_lists() {
     local mode="${2:-prefer_cache}"
     local v4_url="${SETIP_CF_V4_URL:-https://www.cloudflare.com/ips-v4}"
     local v6_url="${SETIP_CF_V6_URL:-https://www.cloudflare.com/ips-v6}"
+    if ! validate_https_url "$v4_url" || ! validate_https_url "$v6_url"; then
+        log_err "安全校验失败：Cloudflare IP 数据源必须使用 https:// 地址"
+        return 1
+    fi
     local v4_cache="${CACHE_DIR}/cf-ips-v4.txt"
     local v6_cache="${CACHE_DIR}/cf-ips-v6.txt"
 
     local need_v4=0 need_v6=0
-    if [ "$mode" = "force_refresh" ] || ! _is_valid_ip_list_file "$v4_cache"; then
+    if [ "$mode" = "force_refresh" ] || ! _is_valid_ip_list_file "$v4_cache" 0; then
         need_v4=1
     fi
     if [ "$mode" = "force_refresh" ] || ! _is_valid_cf_v6_file "$v6_cache"; then
@@ -2306,9 +2338,8 @@ _sync_cf_ip_lists() {
     local tmp_v4="" tmp_v6=""
     if [ "$need_v4" -eq 1 ]; then
         tmp_v4="$(mktemp "${CACHE_DIR}/cf-ips-v4.txt.tmp.XXXXXX")" || return 1
-        local -a c4_args=(-fsSL --retry 2 --connect-timeout 10 --max-time 30)
-        [[ "$v4_url" == https://* ]] && c4_args+=(--proto '=https' --tlsv1.2)
-        if _run_curl_no_lock "${c4_args[@]}" "$v4_url" -o "$tmp_v4" && _is_valid_ip_list_file "$tmp_v4"; then
+        local -a c4_args=(-fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 30)
+        if _run_curl_no_lock "${c4_args[@]}" "$v4_url" -o "$tmp_v4" && _is_valid_ip_list_file "$tmp_v4" 0; then
             mv -f -- "$tmp_v4" "$v4_cache" || { rm -f -- "$tmp_v4"; dl_ok=0; }
         else
             rm -f -- "$tmp_v4" 2>/dev/null || true
@@ -2318,8 +2349,7 @@ _sync_cf_ip_lists() {
 
     if [ "$dl_ok" -eq 1 ] && [ "$need_v6" -eq 1 ]; then
         tmp_v6="$(mktemp "${CACHE_DIR}/cf-ips-v6.txt.tmp.XXXXXX")" || return 1
-        local -a c6_args=(-fsSL --retry 2 --connect-timeout 10 --max-time 30)
-        [[ "$v6_url" == https://* ]] && c6_args+=(--proto '=https' --tlsv1.2)
+        local -a c6_args=(-fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 30)
         if _run_curl_no_lock "${c6_args[@]}" "$v6_url" -o "$tmp_v6" && _is_valid_cf_v6_file "$tmp_v6"; then
             mv -f -- "$tmp_v6" "$v6_cache" || { rm -f -- "$tmp_v6"; dl_ok=0; }
         else
@@ -2329,7 +2359,11 @@ _sync_cf_ip_lists() {
     fi
 
     if [ "$dl_ok" -eq 0 ]; then
-        if _is_valid_ip_list_file "$v4_cache" && _is_valid_cf_v6_file "$v6_cache"; then
+        if [ "$mode" = "force_refresh" ] && [ "${SETIP_STRICT_REFRESH:-0}" = "1" ]; then
+            log_err "严格刷新模式下 Cloudflare IP 段更新失败，已中止"
+            return 1
+        fi
+        if _is_valid_ip_list_file "$v4_cache" 0 && _is_valid_cf_v6_file "$v6_cache"; then
             log_warn "Cloudflare IP 段更新失败，已回退复用本地缓存"
         else
             log_err "下载 Cloudflare IP 段失败且本地缓存不可用"
@@ -2350,6 +2384,14 @@ sync_ip_lists() {
     local mode="${2:-prefer_cache}"
     local eff_base_url="${RUNTIME_BASE_URL:-$BASE_URL}"
     eff_base_url="${eff_base_url%/}"
+    if ! validate_https_url "$eff_base_url"; then
+        log_err "安全校验失败：IP 数据源必须使用 https:// 加密地址: ${eff_base_url}"
+        return 1
+    fi
+    if [ -n "${SETIP_GH_MIRROR:-}" ] && ! validate_https_url "${SETIP_GH_MIRROR%/}"; then
+        log_err "安全校验失败：SETIP_GH_MIRROR 必须使用 https:// 加密地址: ${SETIP_GH_MIRROR}"
+        return 1
+    fi
 
     local -A need_codes=()
     local item="" code=""
@@ -2446,16 +2488,10 @@ sync_ip_lists() {
     local dl_ok=1 url=""
     # shellcheck disable=SC2034
     SETIP_USED_STALE_CACHE_FALLBACK=0
-    local -a seq_curl_args=(-fsSL --retry 2 --connect-timeout 10 --max-time 60)
-    if [[ "$eff_base_url" == https://* ]]; then
-        seq_curl_args+=(--proto '=https' --tlsv1.2)
-    fi
+    local -a seq_curl_args=(-fsSL --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 60)
 
     if [ "${#download_files[@]}" -gt 1 ] && _curl_supports_parallel; then
-        local -a par_curl_args=(-fsSL -Z --parallel-max 8 --retry 2 --connect-timeout 10 --max-time 180)
-        if [[ "$eff_base_url" == https://* ]]; then
-            par_curl_args+=(--proto '=https' --tlsv1.2)
-        fi
+        local -a par_curl_args=(-fsSL -Z --parallel-max 8 --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 10 --max-time 180)
         local -a dl_args=()
         for rf in "${download_files[@]}"; do
             url="$(_ip_list_url_for_file "$eff_base_url" "$rf")"
