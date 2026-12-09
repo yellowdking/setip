@@ -3224,10 +3224,9 @@ self_update() {
             sha_urls+=(
                 "https://github.com/${SETIP_REPO}/releases/latest/download/setip.sh.sha256"
                 "https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh.sha256"
-                "https://cdn.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh"
+                "https://cdn.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh.sha256"
                 "https://fastly.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh.sha256"
             )
-            sha_urls[4]="https://cdn.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh.sha256"
         else
             sha_urls=("${SETIP_UPDATE_URL}.sha256")
             sha_mandatory=0
