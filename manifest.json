@@ -1,0 +1,231 @@
+{
+  "disjoint_provinces": true,
+  "files": {
+    "cncity/110000.txt": {
+      "bytes": 103410,
+      "cidrs": 6347,
+      "ips": 59880992,
+      "sha256": "81e4483993a36d4935bc32365151b472afeedb47c61fe9425d74b3da9d877bcb"
+    },
+    "cncity/120000.txt": {
+      "bytes": 9708,
+      "cidrs": 599,
+      "ips": 4830527,
+      "sha256": "7b686488595eb879219306770b7e1f0328904dd1a6338c956cdc036c3837ebd6"
+    },
+    "cncity/130000.txt": {
+      "bytes": 9387,
+      "cidrs": 582,
+      "ips": 11805681,
+      "sha256": "4f789f216123794550516da92b5cc033f9b106f1d52d03975130317617670908"
+    },
+    "cncity/140000.txt": {
+      "bytes": 5292,
+      "cidrs": 322,
+      "ips": 5891933,
+      "sha256": "ea6b39f859429c1280b29e8168d166c7b2395ebb8315b47c885460703b172b40"
+    },
+    "cncity/150000.txt": {
+      "bytes": 6713,
+      "cidrs": 419,
+      "ips": 4222582,
+      "sha256": "279f61e9b9073b30c6c66326866bf21690583337655e74f668371e96ba2fdf88"
+    },
+    "cncity/210000.txt": {
+      "bytes": 12072,
+      "cidrs": 741,
+      "ips": 14557661,
+      "sha256": "f4d9a0815bb8da95a4c1aef92d4d5b23afa74fa5c0545b24b2d22031ff9543e3"
+    },
+    "cncity/220000.txt": {
+      "bytes": 5386,
+      "cidrs": 334,
+      "ips": 5726549,
+      "sha256": "5b54d3034661deb71f0a17dbe2af0b922a5ce133dbaa6695bac3c9b3145187fe"
+    },
+    "cncity/230000.txt": {
+      "bytes": 5155,
+      "cidrs": 319,
+      "ips": 6371816,
+      "sha256": "a70a1945ca297bbcc47a42d4a8624c7713fa6a6014fa07adc8069eb1cea83c35"
+    },
+    "cncity/310000.txt": {
+      "bytes": 39388,
+      "cidrs": 2413,
+      "ips": 19764717,
+      "sha256": "bd64719af84760318d14591d758f1cb78aa5c96d659ff72f45a5dfe8f54ca8d2"
+    },
+    "cncity/320000.txt": {
+      "bytes": 23037,
+      "cidrs": 1424,
+      "ips": 21251635,
+      "sha256": "af2e27f93a11eb85e8c37636e176148474627fce1c6414e7066a85d6ae6a05a7"
+    },
+    "cncity/330000.txt": {
+      "bytes": 19453,
+      "cidrs": 1205,
+      "ips": 23036436,
+      "sha256": "1731faf2c0e09eb670bc2565cd9e6279323725c5f44fbbf7435aaf8427ca771c"
+    },
+    "cncity/340000.txt": {
+      "bytes": 7725,
+      "cidrs": 479,
+      "ips": 7893966,
+      "sha256": "ea46a729f76d69dd370f50e398f87979d3b9ea0d579f30ec2e71dcf7579acad0"
+    },
+    "cncity/350000.txt": {
+      "bytes": 25237,
+      "cidrs": 1612,
+      "ips": 9197739,
+      "sha256": "de072b4f878848218e7d402e43610c0a23dba11b3a2e3857b87be0c31e1bef8e"
+    },
+    "cncity/360000.txt": {
+      "bytes": 7057,
+      "cidrs": 431,
+      "ips": 8351059,
+      "sha256": "017c904d2eb6a5287dc8e871d7385bc009cdbe56d78a4ebfad4166814aae4b54"
+    },
+    "cncity/370000.txt": {
+      "bytes": 13920,
+      "cidrs": 855,
+      "ips": 19559118,
+      "sha256": "81397cb24efe59e734b2a724909c7217579b17362ce3812126c7d9c435e0964d"
+    },
+    "cncity/410000.txt": {
+      "bytes": 11699,
+      "cidrs": 711,
+      "ips": 12284312,
+      "sha256": "d505d3035d702725eb5bbf4ac59e14569d7809edc0da6d4254de59ff0c351a3e"
+    },
+    "cncity/420000.txt": {
+      "bytes": 13330,
+      "cidrs": 813,
+      "ips": 10154153,
+      "sha256": "cd894573766c733563ce53d577c049e123a771a6cf9047ca4203fe807bdbfc96"
+    },
+    "cncity/430000.txt": {
+      "bytes": 8539,
+      "cidrs": 526,
+      "ips": 9104102,
+      "sha256": "5dfa1c684aeba32ffeb488c5654160cfd56bcba9475495b5ea62445cb04172ba"
+    },
+    "cncity/440000.txt": {
+      "bytes": 50597,
+      "cidrs": 3108,
+      "ips": 40956336,
+      "sha256": "75d35d7ba1e3d7008e62b2eb3fc6c22b7d167295eed7cde8eca86c4869c9c23c"
+    },
+    "cncity/450000.txt": {
+      "bytes": 6468,
+      "cidrs": 397,
+      "ips": 4995219,
+      "sha256": "2aafc236d113e8cdd7eaccbdcf7b80b17b1cb708b8a3d0633a955a4e5e66c115"
+    },
+    "cncity/460000.txt": {
+      "bytes": 2847,
+      "cidrs": 177,
+      "ips": 1916439,
+      "sha256": "805ae014b8c9b644f9c6b5785a7aee7b5d8a903517f8f026a78a2dd6722d17ec"
+    },
+    "cncity/500000.txt": {
+      "bytes": 7030,
+      "cidrs": 432,
+      "ips": 7317444,
+      "sha256": "0937344edeaaae5e6413e99b2f5fff0d937edde0451aa58d03299500b5307992"
+    },
+    "cncity/510000.txt": {
+      "bytes": 14724,
+      "cidrs": 902,
+      "ips": 11801158,
+      "sha256": "121221974bdd7cd09f2beb55cc7a5524c365406dd8429076941902f46c55f6c4"
+    },
+    "cncity/520000.txt": {
+      "bytes": 5464,
+      "cidrs": 339,
+      "ips": 3207956,
+      "sha256": "8630ed067816238701e532dc8f218475fd2a3e3e60e766d5ae0c8c9d5690c68b"
+    },
+    "cncity/530000.txt": {
+      "bytes": 5515,
+      "cidrs": 338,
+      "ips": 4194464,
+      "sha256": "ee34ab3e6b5589e8e65684a2d98a869963b58122d01cd1cc0e00f967f913d138"
+    },
+    "cncity/540000.txt": {
+      "bytes": 2054,
+      "cidrs": 124,
+      "ips": 610368,
+      "sha256": "80e90fcc8873fbc43194a595582c4a7c5a2728f26caa193dd0d6bce2badd73b1"
+    },
+    "cncity/610000.txt": {
+      "bytes": 13051,
+      "cidrs": 789,
+      "ips": 5998727,
+      "sha256": "049d45b06d5f2f5bb8f2e0b72d33bf80e109ad43a52a6432fd672b46b5a37187"
+    },
+    "cncity/620000.txt": {
+      "bytes": 4871,
+      "cidrs": 302,
+      "ips": 2397758,
+      "sha256": "42dea77434474dfbb372d55bd3c1b1104a3b3672dcc6744521cb0bd760db0582"
+    },
+    "cncity/630000.txt": {
+      "bytes": 2029,
+      "cidrs": 123,
+      "ips": 977446,
+      "sha256": "30e445cc620e66f868ca56bc3fe18e7cb241a523705901be41a2631922e87413"
+    },
+    "cncity/640000.txt": {
+      "bytes": 2842,
+      "cidrs": 175,
+      "ips": 1741784,
+      "sha256": "7b19fd02a2566e6b37a2ca2fcd20730118a1518374902a5f53d1212c476ed455"
+    },
+    "cncity/650000.txt": {
+      "bytes": 5074,
+      "cidrs": 312,
+      "ips": 4267394,
+      "sha256": "29c9646af8196e9f22ee2064663d89f73a99fc92063548c88dac942872cb40f3"
+    },
+    "cncity/710000.txt": {
+      "bytes": 46841,
+      "cidrs": 2913,
+      "ips": 38694681,
+      "sha256": "fd4574f0038c05d3a5b3c22edfd2f972a65c2cbd593eeefd9278d8fb20899f88"
+    },
+    "cncity/810000.txt": {
+      "bytes": 141564,
+      "cidrs": 8847,
+      "ips": 34720242,
+      "sha256": "0d908c036885c2ae89057a9465cd16842a1c577ca4120fef49e44d9ea0462764"
+    },
+    "cncity/820000.txt": {
+      "bytes": 1221,
+      "cidrs": 77,
+      "ips": 381987,
+      "sha256": "1aecda5eab11902c7abee23cdc29d088e0880fa2e4ac97f5ca307974fbea53e5"
+    },
+    "country/CN.txt": {
+      "bytes": 249544,
+      "cidrs": 15743,
+      "ips": 427509374,
+      "sha256": "b13d7791fb8a6cc03eedb29591e4992952c450dfde0614a0c3624ad4777623ec"
+    },
+    "special/china.txt": {
+      "bytes": 114613,
+      "cidrs": 7285,
+      "ips": 353712464,
+      "sha256": "69402341c8c5a4f62a427afe1bdc8e1d0f1a907718c40053c9f5b6fc978f1c7a"
+    }
+  },
+  "generated_at": "2026-12-09T06:53:59Z",
+  "schema_version": 2,
+  "total_files": 36,
+  "upstream": {
+    "apnic_enrichment": "https://raw.githubusercontent.com/mayaxcn/china-ip-list/master/chnroute.txt",
+    "freshness": "fresh (1.8 days old; last commit 2026-12-07T10:48:46Z)",
+    "ip2region_url": "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ipv4_source.txt",
+    "primary_url": "https://metowolf.github.io/iplist/data",
+    "source": "metowolf+ip2region+mayaxcn"
+  }
+}
