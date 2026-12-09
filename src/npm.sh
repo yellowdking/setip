@@ -505,6 +505,90 @@ _collect_proxy_host_refs_to_file() {
     NPM_INCLUDE_PREFIX="$saved_npm_include_prefix"
 }
 
+declare -ga NPM_LAST_REMOVED_CONFS=()
+declare -ga NPM_LAST_RETAINED_CONFS=()
+declare -ga NPM_LAST_CLEANED_HOST_FILES=()
+NPM_LAST_CLEANED_INCLUDES_COUNT=0
+NPM_LAST_DEPLOY_RELOADED=0
+
+_find_native_nginx_bin() {
+    if command -v nginx >/dev/null 2>&1; then
+        command -v nginx
+        return 0
+    fi
+    local cand_ngx=""
+    for cand_ngx in /www/server/nginx/sbin/nginx /usr/local/openresty/nginx/sbin/nginx; do
+        if [ -x "$cand_ngx" ]; then
+            printf '%s' "$cand_ngx"
+            return 0
+        fi
+    done
+    return 1
+}
+
+_has_live_npm_or_nginx_runtime() {
+    _resolve_npm_effective_vars
+    local rt="$_EFF_NPM_RUNTIME"
+    local ct="$_EFF_NPM_CONTAINER"
+    if [ "$rt" = "docker" ] || [ "$rt" = "podman" ]; then
+        [ -n "$ct" ] \
+            && validate_npm_container "$ct" "$rt" \
+            && command -v "$rt" >/dev/null 2>&1 \
+            && _run_no_lock_fd "$rt" inspect -f '{{.State.Running}}' "$ct" 2>/dev/null | grep -qx true
+        return $?
+    elif [ "$rt" = "native" ]; then
+        _find_native_nginx_bin >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+_reload_effective_npm_nginx() {
+    local rt="$1"
+    local ct="$2"
+    local out_dir="$3"
+    local inc_prefix="$4"
+    local check_probe="${5:-0}"
+
+    if [ "$rt" = "docker" ] || [ "$rt" = "podman" ]; then
+        if [ -n "$ct" ] && validate_npm_container "$ct" "$rt" && command -v "$rt" >/dev/null 2>&1 && _run_no_lock_fd "$rt" inspect -f '{{.State.Running}}' "$ct" 2>/dev/null | grep -qx true; then
+            if ! _run_no_lock_fd "$rt" exec "$ct" nginx -t; then
+                return 2
+            fi
+            if ! _run_no_lock_fd "$rt" exec "$ct" nginx -s reload; then
+                return 3
+            fi
+            log_ok "NPM (${rt}:${ct}) 配置校验通过并已重载"
+            if [ "$check_probe" -eq 1 ]; then
+                local probe_prefix="${inc_prefix:-/data/geoip}"
+                local probe_file="${probe_prefix%/}/china.conf"
+                if [ -f "${out_dir%/}/china.conf" ] && ! _run_no_lock_fd "$rt" exec "$ct" test -f "$probe_file" >/dev/null 2>&1; then
+                    log_warn "容器 '${ct}' 内未找到 ${probe_file}，请核对目录映射 (${out_dir} -> ${probe_prefix})"
+                fi
+            fi
+            return 0
+        fi
+        log_err "未检测到运行中的 ${rt} 容器 '${ct}'，NPM 规则尚未重载生效"
+        return 4
+    elif [ "$rt" = "native" ]; then
+        local nginx_bin=""
+        if nginx_bin="$(_find_native_nginx_bin)"; then
+            if ! _run_no_lock_fd "$nginx_bin" -t; then
+                return 2
+            fi
+            if ! _run_no_lock_fd "$nginx_bin" -s reload 2>/dev/null; then
+                return 3
+            fi
+            log_ok "原生 Nginx 配置校验通过并已重载"
+            return 0
+        fi
+        log_err "未检测到本机 nginx 可执行程序，NPM 规则无法生效"
+        return 4
+    fi
+    log_err "未检测到运行中的 NPM 容器或本机 Nginx 环境，NPM 规则无法生效"
+    return 4
+}
+
 deploy_npm_confs() {
     local gen_npm="$1"
     local backup_dir="$2"
@@ -536,7 +620,9 @@ deploy_npm_confs() {
         chmod 0755 "$target_out_dir" 2>/dev/null || true
     fi
     # shellcheck disable=SC2034
-    NPM_LAST_DEPLOY_RELOADED=1
+    NPM_LAST_DEPLOY_RELOADED=0
+    NPM_LAST_REMOVED_CONFS=()
+    NPM_LAST_RETAINED_CONFS=()
 
     # 收集当前已有文件与待部署文件（调用其他函数前先恢复 nullglob 状态）
     local ng_was_set=0
@@ -588,10 +674,20 @@ deploy_npm_confs() {
         if [ "$all_unchanged" -eq 1 ]; then
             if [ "$runtime" = "docker" ] || [ "$runtime" = "podman" ]; then
                 if ! { [ -n "$container" ] && validate_npm_container "$container" "$runtime" && command -v "$runtime" >/dev/null 2>&1 && _run_no_lock_fd "$runtime" inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -qx true; }; then
-                    # shellcheck disable=SC2034
-                    NPM_LAST_DEPLOY_RELOADED=0
+                    log_err "未检测到运行中的 ${runtime} 容器 '${container}'，NPM 规则尚未生效"
+                    return 1
                 fi
+            elif [ "$runtime" = "native" ]; then
+                if ! _find_native_nginx_bin >/dev/null 2>&1; then
+                    log_err "未检测到本机 nginx 可执行程序，NPM 规则无法生效"
+                    return 1
+                fi
+            else
+                log_err "未检测到运行中的 NPM 容器或本机 Nginx 环境，NPM 规则无法生效"
+                return 1
             fi
+            # shellcheck disable=SC2034
+            NPM_LAST_DEPLOY_RELOADED=1
             if [ "$auto_detected_cfg_changed" -eq 1 ]; then
                 [ -n "$detected_new_out_dir" ] && NPM_OUT_DIR="$detected_new_out_dir"
                 [ -n "$detected_new_include_prefix" ] && NPM_INCLUDE_PREFIX="$detected_new_include_prefix"
@@ -636,8 +732,11 @@ deploy_npm_confs() {
 
         if [ "${PROXY_HOST_DIR_FOUND:-1}" -eq 0 ] && [ -z "${SETIP_NPM_PROXY_HOST_DIR:-}" ]; then
             local -a kept_stale_names=()
+            local _kb=""
             for f in "${stale_files[@]}"; do
-                kept_stale_names+=("$(basename "$f")")
+                _kb="$(basename "$f")"
+                kept_stale_names+=("$_kb")
+                NPM_LAST_RETAINED_CONFS+=("$_kb")
             done
             log_warn "未检测到站点配置目录，保留旧规则文件: ${kept_stale_names[*]}"
         else
@@ -647,6 +746,7 @@ deploy_npm_confs() {
                 [[ "$base" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] || continue
                 refs="${ref_map[$base]:-}"
                 if [ -n "$refs" ]; then
+                    NPM_LAST_RETAINED_CONFS+=("$base")
                     stem="${base%.conf}"
                     if [ "$NPM_ALL_PROVINCES" != "yes" ] && [[ "${stem,,}" =~ ^[a-z]{2}$ ]] && [ -n "${PROV_SHORT_TO_CODE[${stem,,}]:-}" ]; then
                         log_warn "保留 ${base}（站点引用中: ${refs}，已关闭全 34 省将停止更新）"
@@ -660,6 +760,7 @@ deploy_npm_confs() {
                             "已回滚到之前的 NPM 规则文件，请检查目录权限"
                         return 1
                     fi
+                    NPM_LAST_REMOVED_CONFS+=("$base")
                     log_info "已清理未被引用的旧 NPM 文件: ${base}"
                 fi
             done
@@ -698,72 +799,25 @@ deploy_npm_confs() {
         fi
     fi
 
-    local reload_needed=0
-    local check_ok=1
-    if [ "$runtime" = "docker" ] || [ "$runtime" = "podman" ]; then
-        if [ -n "$container" ] && validate_npm_container "$container" "$runtime" && command -v "$runtime" >/dev/null 2>&1 && _run_no_lock_fd "$runtime" inspect -f '{{.State.Running}}' "$container" 2>/dev/null | grep -qx true; then
-            reload_needed=1
-            if _run_no_lock_fd "$runtime" exec "$container" nginx -t; then
-                if _run_no_lock_fd "$runtime" exec "$container" nginx -s reload; then
-                    log_ok "NPM (${runtime}:${container}) 配置校验通过并已重载"
-                else
-                    _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
-                        "NPM (${runtime}:${container}) nginx -s reload 失败，正在自动回滚 ${target_out_dir} ..." \
-                        "已回滚到之前的 NPM 规则文件，请检查 NPM 容器状态"
-                    return 1
-                fi
-                # 容器内挂载可达性探针（仅告警不阻断）
-                local probe_prefix="${eff_include_prefix:-/data/geoip}"
-                local probe_file="${probe_prefix%/}/china.conf"
-                if ! _run_no_lock_fd "$runtime" exec "$container" test -f "$probe_file" >/dev/null 2>&1; then
-                    log_warn "容器 '${container}' 内未找到 ${probe_file}，请核对目录映射 (${target_out_dir} -> ${probe_prefix})"
-                fi
-            else
-                check_ok=0
-            fi
-        else
-            # shellcheck disable=SC2034
-            NPM_LAST_DEPLOY_RELOADED=0
-            log_warn "未检测到运行中的 ${runtime} 容器 '${container}'，.conf 文件已写入 ${target_out_dir} 但尚未重载（状态保持待应用）"
-        fi
-    elif [ "$runtime" = "native" ]; then
-        local nginx_bin=""
-        if command -v nginx >/dev/null 2>&1; then
-            nginx_bin="$(command -v nginx)"
-        else
-            local cand_ngx=""
-            for cand_ngx in /www/server/nginx/sbin/nginx /usr/local/openresty/nginx/sbin/nginx; do
-                if [ -x "$cand_ngx" ]; then
-                    nginx_bin="$cand_ngx"
-                    break
-                fi
-            done
-        fi
-        if [ -n "$nginx_bin" ]; then
-            reload_needed=1
-            if _run_no_lock_fd "$nginx_bin" -t; then
-                if _run_no_lock_fd "$nginx_bin" -s reload 2>/dev/null; then
-                    log_ok "原生 Nginx 配置校验通过并已重载"
-                else
-                    _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
-                        "原生 Nginx nginx -s reload 失败，正在自动回滚 ${target_out_dir} ..." \
-                        "已回滚到之前的 NPM 规则文件，请检查 Nginx 进程状态"
-                    return 1
-                fi
-            else
-                check_ok=0
-            fi
-        else
-            log_info "未检测到 nginx 命令，.conf 文件已写入 ${target_out_dir}"
-        fi
-    else
-        log_info "NPM 规则文件已写入 ${target_out_dir}"
-    fi
-
-    if [ "$reload_needed" -eq 1 ] && [ "$check_ok" -eq 0 ]; then
+    local reload_rc=0
+    _reload_effective_npm_nginx "$runtime" "$container" "$target_out_dir" "$eff_include_prefix" 1 || reload_rc=$?
+    if [ "$reload_rc" -eq 0 ]; then
+        # shellcheck disable=SC2034
+        NPM_LAST_DEPLOY_RELOADED=1
+    elif [ "$reload_rc" -eq 2 ]; then
         _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
             "Nginx 配置校验失败，正在自动回滚 ${target_out_dir} ..." \
             "已回滚到之前的 NPM 规则文件，请检查 NPM 配置"
+        return 1
+    elif [ "$reload_rc" -eq 3 ]; then
+        _rollback_npm_with_persist "$target_out_dir" "$backup_dir" \
+            "Nginx 重载失败，正在自动回滚 ${target_out_dir} ..." \
+            "已回滚到之前的 NPM 规则文件，请检查 NPM/Nginx 进程状态"
+        return 1
+    else
+        # reload_rc == 4: 无运行中的容器或本机未安装 nginx，不标记为已生效并返回非零
+        # shellcheck disable=SC2034
+        NPM_LAST_DEPLOY_RELOADED=0
         return 1
     fi
 
@@ -796,6 +850,438 @@ cleanup_unreferenced_npm_confs() {
     deploy_npm_confs "$empty_gen" "${work_bak}/bak" || rc=$?
     rm -rf -- "$work_bak" 2>/dev/null || true
     return "$rc"
+}
+
+# 按指定文件名清理未被引用的受管 NPM .conf（供 ENABLE_NPM=no 时单组 off/del/cf-realip off --apply 使用）
+remove_specific_npm_confs() {
+    NPM_LAST_DEPLOY_RELOADED=0
+    NPM_LAST_REMOVED_CONFS=()
+    NPM_LAST_RETAINED_CONFS=()
+
+    _resolve_npm_effective_vars
+    local runtime="$_EFF_NPM_RUNTIME"
+    local container="$_EFF_NPM_CONTAINER"
+    local target_out_dir="$_EFF_NPM_OUT_DIR"
+    local eff_include_prefix="$_EFF_NPM_INCLUDE_PREFIX"
+
+    if ! validate_npm_out_dir "$target_out_dir"; then
+        log_err "NPM_OUT_DIR 无效或为受保护目录: '${target_out_dir}'"
+        return 1
+    fi
+    if [ ! -d "$target_out_dir" ]; then
+        if _has_live_npm_or_nginx_runtime; then
+            NPM_LAST_DEPLOY_RELOADED=1
+            return 0
+        fi
+        log_err "未检测到运行中的 NPM 容器或本机 Nginx 环境"
+        return 1
+    fi
+
+    local -A ref_map=()
+    local ref_tmp=""
+    ref_tmp="$(mktemp "${TMPDIR:-/tmp}/setip-npm-srefs.XXXXXX")" || return 1
+    CLEANUP_DIRS+=("$ref_tmp")
+    _collect_proxy_host_refs_to_file "$ref_tmp" "$target_out_dir" "$runtime" "$container" "$eff_include_prefix"
+    local rb="" rp=""
+    while IFS=$'\t' read -r rb rp || [ -n "${rb:-}" ]; do
+        [[ "${rb:-}" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] || continue
+        [ -n "${rp:-}" ] || continue
+        ref_map[$rb]="${ref_map[$rb]:+${ref_map[$rb]}, }${rp}"
+    done < "$ref_tmp"
+    rm -f -- "$ref_tmp"
+
+    local bak_dir=""
+    bak_dir="$(mktemp -d "${TMPDIR:-/tmp}/setip-npm-sbak.XXXXXX")" || return 1
+    CLEANUP_DIRS+=("$bak_dir")
+
+    local fname="" fpath=""
+    for fname in "$@"; do
+        [[ "$fname" == *.conf ]] || fname="${fname}.conf"
+        fpath="${target_out_dir}/${fname}"
+        [ -f "$fpath" ] || continue
+        _is_managed_geoip_conf "$fpath" || continue
+        if { [ "${PROXY_HOST_DIR_FOUND:-1}" -eq 0 ] && [ -z "${SETIP_NPM_PROXY_HOST_DIR:-}" ]; } || [ -n "${ref_map[$fname]:-}" ]; then
+            NPM_LAST_RETAINED_CONFS+=("$fname")
+            if [ -n "${ref_map[$fname]:-}" ]; then
+                log_warn "保留旧规则 ${fname}（站点引用中: ${ref_map[$fname]}）"
+            else
+                log_warn "未检测到站点配置目录，保留旧规则文件: ${fname}"
+            fi
+        else
+            cp -a "$fpath" "${bak_dir}/${fname}" || { rm -rf -- "$bak_dir"; return 1; }
+            if ! rm -f -- "$fpath"; then
+                cp -a "${bak_dir}/${fname}" "$fpath" 2>/dev/null || true
+                rm -rf -- "$bak_dir"
+                return 1
+            fi
+            NPM_LAST_REMOVED_CONFS+=("$fname")
+        fi
+    done
+
+    local reload_rc=0
+    _reload_effective_npm_nginx "$runtime" "$container" "$target_out_dir" "$eff_include_prefix" 0 || reload_rc=$?
+    if [ "$reload_rc" -ne 0 ]; then
+        if [ "${#NPM_LAST_REMOVED_CONFS[@]}" -gt 0 ]; then
+            cp -a "${bak_dir}"/*.conf "$target_out_dir/" 2>/dev/null || true
+            NPM_LAST_REMOVED_CONFS=()
+        fi
+        rm -rf -- "$bak_dir"
+        return 1
+    fi
+    NPM_LAST_DEPLOY_RELOADED=1
+    rm -rf -- "$bak_dir"
+    return 0
+}
+
+# 自动移除 NPM / Nginx 站点配置及 NPM database.sqlite 中的 GeoIP include 引用
+# 用法: clean_npm_geoip_includes [--reload] <组名|文件名.conf|--all> [...]
+clean_npm_geoip_includes() {
+    local do_reload=0
+    if [ "${1:-}" = "--reload" ]; then
+        do_reload=1
+        shift
+    fi
+    NPM_LAST_CLEANED_INCLUDES_COUNT=0
+    NPM_LAST_CLEANED_HOST_FILES=()
+    [ "$#" -gt 0 ] || return 0
+
+    _resolve_npm_effective_vars
+    local runtime="$_EFF_NPM_RUNTIME"
+    local container="$_EFF_NPM_CONTAINER"
+    local out_dir="$_EFF_NPM_OUT_DIR"
+    local inc_prefix="${_EFF_NPM_INCLUDE_PREFIX:-/data/geoip}"
+
+    local clean_all=0
+    local -A _inc_target_map=()
+    local arg="" norm_name="" item="" short="" r="" _c="" _t="" _s="" f=""
+    for arg in "$@"; do
+        if [ "$arg" = "--all" ] || [ "$arg" = "all" ]; then
+            clean_all=1
+        else
+            norm_name="$arg"
+            if [ "${norm_name,,}" = "cf-realip" ]; then
+                norm_name="cloudflare-realip.conf"
+            elif [[ "$norm_name" != *.conf ]]; then
+                norm_name="${norm_name}.conf"
+            fi
+            [[ "$norm_name" =~ ^[A-Za-z0-9_.-]+\.conf$ ]] && _inc_target_map["$norm_name"]=1
+        fi
+    done
+
+    if [ "$clean_all" -eq 1 ]; then
+        for norm_name in china.conf cn.conf allow.conf cloudflare-realip.conf; do
+            _inc_target_map["$norm_name"]=1
+        done
+        for item in "${PROVINCE_LIST[@]}"; do
+            IFS='|' read -r _ _ _ short <<< "$item"
+            _inc_target_map["${short}.conf"]=1
+        done
+        for r in ${RULES[@]+"${RULES[@]}"}; do
+            [ -z "${r//[[:space:]]/}" ] && continue
+            _parse_fw_rule "$r" _c _t _s || continue
+            if ! is_port_target "$_t" && [[ "${_t}.conf" =~ ^[A-Za-z0-9_.-]+\.conf$ ]]; then
+                _inc_target_map["${_t}.conf"]=1
+            fi
+        done
+        if [ -n "$out_dir" ] && [ -d "$out_dir" ]; then
+            local ng_was=0
+            shopt -q nullglob && ng_was=1
+            shopt -s nullglob
+            for f in "$out_dir"/*.conf; do
+                if [ -f "$f" ] && _is_managed_geoip_conf "$f"; then
+                    _inc_target_map["$(basename "$f")"]=1
+                fi
+            done
+            [ "$ng_was" -eq 0 ] && shopt -u nullglob
+        fi
+    fi
+
+    [ "${#_inc_target_map[@]}" -gt 0 ] || return 0
+
+    local -a ph_files=()
+    local -a db_files=()
+    local ng_was_set=0
+    shopt -q nullglob && ng_was_set=1
+    shopt -s nullglob
+    local d="" data_dir=""
+    if [ -n "${SETIP_NPM_PROXY_HOST_DIR:-}" ]; then
+        if [ -d "$SETIP_NPM_PROXY_HOST_DIR" ]; then
+            for f in "${SETIP_NPM_PROXY_HOST_DIR%/}"/*.conf; do
+                [ -f "$f" ] && ph_files+=("$f")
+            done
+            data_dir="$(dirname "$(dirname "${SETIP_NPM_PROXY_HOST_DIR%/}")")"
+            [ -f "${data_dir}/database.sqlite" ] && db_files+=("${data_dir}/database.sqlite")
+        fi
+    else
+        data_dir="$(dirname "$out_dir")"
+        for d in proxy_host redirection_host dead_host stream custom; do
+            if [ -d "${data_dir}/nginx/${d}" ]; then
+                for f in "${data_dir}/nginx/${d}"/*.conf; do
+                    [ -f "$f" ] && ph_files+=("$f")
+                done
+            fi
+        done
+        if [ -d "${data_dir}/custom_nginx" ]; then
+            for f in "${data_dir}/custom_nginx"/*.conf; do
+                [ -f "$f" ] && ph_files+=("$f")
+            done
+        fi
+        [ -f "${data_dir}/database.sqlite" ] && db_files+=("${data_dir}/database.sqlite")
+
+        if [ "${#ph_files[@]}" -eq 0 ] && [ "$runtime" != "native" ]; then
+            local insp_out="" insp_rt="" insp_data=""
+            if insp_out="$(_inspect_container_npm_data "$out_dir" 2>/dev/null)"; then
+                IFS=$'\t' read -r insp_rt insp_data <<< "$insp_out"
+                if [ -n "$insp_data" ]; then
+                    for d in proxy_host redirection_host dead_host stream custom; do
+                        if [ -d "${insp_data}/nginx/${d}" ]; then
+                            for f in "${insp_data}/nginx/${d}"/*.conf; do
+                                [ -f "$f" ] && ph_files+=("$f")
+                            done
+                        fi
+                    done
+                    if [ -d "${insp_data}/custom_nginx" ]; then
+                        for f in "${insp_data}/custom_nginx"/*.conf; do
+                            [ -f "$f" ] && ph_files+=("$f")
+                        done
+                    fi
+                    [ -f "${insp_data}/database.sqlite" ] && db_files+=("${insp_data}/database.sqlite")
+                fi
+            fi
+        fi
+
+        if [ "$runtime" = "native" ] || [[ "$out_dir" == /etc/nginx || "$out_dir" == /etc/nginx/* ]]; then
+            [ -f "/etc/nginx/nginx.conf" ] && ph_files+=("/etc/nginx/nginx.conf")
+            for f in /etc/nginx/conf.d/*.conf /etc/nginx/snippets/*.conf /etc/nginx/sites-enabled/*; do
+                [ -f "$f" ] && ph_files+=("$f")
+            done
+        fi
+        if [ "$runtime" = "native" ] || [[ "$out_dir" == /opt/1panel/* ]]; then
+            for f in /opt/1panel/apps/openresty/openresty/conf/conf.d/*.conf /opt/1panel/www/sites/*/proxy/*.conf; do
+                [ -f "$f" ] && ph_files+=("$f")
+            done
+        fi
+        if [ "$runtime" = "native" ] || [[ "$out_dir" == /www/server/* ]]; then
+            [ -f "/www/server/nginx/conf/nginx.conf" ] && ph_files+=("/www/server/nginx/conf/nginx.conf")
+            for f in /www/server/panel/vhost/nginx/*.conf; do
+                [ -f "$f" ] && ph_files+=("$f")
+            done
+        fi
+    fi
+    [ "$ng_was_set" -eq 0 ] && shopt -u nullglob
+
+    if [ "${#ph_files[@]}" -eq 0 ] && [ "${#db_files[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    local bak_dir=""
+    bak_dir="$(mktemp -d "${TMPDIR:-/tmp}/setip-inc-bak.XXXXXX")" || return 1
+    CLEANUP_DIRS+=("$bak_dir")
+
+    local targets_nl=""
+    targets_nl="$(printf '%s\n' "${!_inc_target_map[@]}")"
+    local py_out="" py_rc=0
+    py_out="$(
+        SETIP_INC_TARGETS="$targets_nl" \
+        SETIP_INC_CLEAN_ALL="$clean_all" \
+        SETIP_INC_PREFIX="$inc_prefix" \
+        SETIP_INC_OUT_DIR="$out_dir" \
+        SETIP_INC_BAK_DIR="$bak_dir" \
+        SETIP_INC_DB_FILES="$(printf '%s\n' "${db_files[@]+"${db_files[@]}"}")" \
+        python3 - "${ph_files[@]+"${ph_files[@]}"}" <<'PY'
+import fnmatch
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+
+targets = {x.strip() for x in os.environ.get("SETIP_INC_TARGETS", "").splitlines() if x.strip()}
+clean_all = os.environ.get("SETIP_INC_CLEAN_ALL", "0") == "1"
+inc_prefix = os.environ.get("SETIP_INC_PREFIX", "/data/geoip").rstrip("/") or "/data/geoip"
+out_dir = os.environ.get("SETIP_INC_OUT_DIR", "").rstrip("/")
+bak_dir = Path(os.environ["SETIP_INC_BAK_DIR"])
+db_files = [x.strip() for x in os.environ.get("SETIP_INC_DB_FILES", "").splitlines() if x.strip()]
+host_files = [x for x in sys.argv[1:] if x]
+
+valid_dirs = {inc_prefix}
+if out_dir:
+    valid_dirs.add(out_dir)
+
+INC_STMT_RE = re.compile(
+    r"""(?P<lead>[ \t]*)include(?P<sep>[ \t]+|(?=["']))(?P<arg>"[^"\r\n;]+"|'[^'\r\n;]+'|[^\s;#{}]+)[ \t]*;""",
+    re.ASCII,
+)
+
+def is_target_include(raw_arg: str) -> bool:
+    val = raw_arg.strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        val = val[1:-1].strip()
+    if "/" not in val:
+        return False
+    dpart, base = val.rsplit("/", 1)
+    dpart = dpart.rstrip("/") or "/"
+    if dpart not in valid_dirs:
+        return False
+    if clean_all and any(ch in base for ch in "*?["):
+        return any(fnmatch.fnmatchcase(t, base) for t in targets) or base == "*.conf"
+    if clean_all and re.fullmatch(r"[0-9]{6}\.conf", base):
+        return True
+    return base in targets
+
+def strip_includes_from_text(content: str):
+    removed_cnt = 0
+    out_lines = []
+    for raw_line in content.splitlines(keepends=True):
+        eol = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+        body = raw_line[:-len(eol)] if eol else raw_line
+        # Find unquoted # comment boundary
+        q = ""
+        code_part = body
+        comment_part = ""
+        i = 0
+        while i < len(body):
+            ch = body[i]
+            if q:
+                if ch == "\\" and i + 1 < len(body):
+                    i += 2
+                    continue
+                if ch == q:
+                    q = ""
+            else:
+                if ch in ('"', "'"):
+                    q = ch
+                elif ch == "#":
+                    code_part = body[:i]
+                    comment_part = body[i:]
+                    break
+            i += 1
+
+        if "include" not in code_part:
+            out_lines.append(raw_line)
+            continue
+
+        line_hits = 0
+        def _repl(m):
+            nonlocal line_hits
+            if is_target_include(m.group("arg")):
+                line_hits += 1
+                return ""
+            return m.group(0)
+
+        new_code = INC_STMT_RE.sub(_repl, code_part)
+        if line_hits == 0:
+            out_lines.append(raw_line)
+            continue
+        removed_cnt += line_hits
+        if new_code.strip() == "":
+            # Entire directive line was just the removed GeoIP include (plus optional inline comment) -> drop line
+            continue
+        out_lines.append(new_code.rstrip() + (" " + comment_part if comment_part else "") + eol)
+    return "".join(out_lines), removed_cnt
+
+total_cleaned = 0
+modified_files = []
+manifest = []
+
+for idx, fpath_s in enumerate(host_files):
+    fpath = Path(fpath_s)
+    if not fpath.is_file():
+        continue
+    raw_text = fpath.read_text(encoding="utf-8", errors="surrogateescape")
+    new_text, cnt = strip_includes_from_text(raw_text)
+    if cnt <= 0 or new_text == raw_text:
+        continue
+    bak_path = bak_dir / f"host_{idx}.bak"
+    shutil.copy2(fpath, bak_path)
+    manifest.append((str(bak_path), str(fpath)))
+    st_mode = fpath.stat().st_mode & 0o7777
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="surrogateescape", dir=str(fpath.parent), prefix=f".{fpath.name}.tmp.", delete=False) as tf:
+        tf.write(new_text)
+        tmp_name = tf.name
+    os.chmod(tmp_name, st_mode)
+    os.replace(tmp_name, fpath)
+    total_cleaned += cnt
+    modified_files.append(str(fpath))
+
+for d_idx, dpath_s in enumerate(db_files):
+    dpath = Path(dpath_s)
+    if not dpath.is_file():
+        continue
+    bak_db = bak_dir / f"db_{d_idx}.sqlite.bak"
+    shutil.copy2(dpath, bak_db)
+    db_changed = False
+    try:
+        conn = sqlite3.connect(str(dpath))
+        cur = conn.cursor()
+        for tbl in ("proxy_host", "redirection_host", "dead_host", "stream"):
+            cols = [r[1] for r in cur.execute(f"PRAGMA table_info({tbl})").fetchall()]
+            if "id" not in cols or "advanced_config" not in cols:
+                continue
+            rows = cur.execute(f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config LIKE '%include%'").fetchall()
+            for row_id, adv in rows:
+                if not isinstance(adv, str):
+                    continue
+                new_adv, c = strip_includes_from_text(adv)
+                if c > 0 and new_adv != adv:
+                    cur.execute(f"UPDATE {tbl} SET advanced_config = ? WHERE id = ?", (new_adv, row_id))
+                    db_changed = True
+        if db_changed:
+            conn.commit()
+            manifest.append((str(bak_db), str(dpath)))
+        conn.close()
+    except sqlite3.Error:
+        pass
+    if not db_changed and bak_db.exists():
+        bak_db.unlink()
+
+(bak_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+print(json.dumps({"cleaned": total_cleaned, "files": modified_files}, ensure_ascii=False))
+PY
+    )" || py_rc=$?
+
+    if [ "$py_rc" -ne 0 ]; then
+        rm -rf -- "$bak_dir" 2>/dev/null || true
+        log_err "清理站点 include 引用失败"
+        return 1
+    fi
+
+    local cleaned_cnt="0"
+    cleaned_cnt="$(printf '%s' "$py_out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(int(d.get("cleaned",0)))' 2>/dev/null || printf '0')"
+    NPM_LAST_CLEANED_INCLUDES_COUNT="$cleaned_cnt"
+    mapfile -t NPM_LAST_CLEANED_HOST_FILES < <(
+        printf '%s' "$py_out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); [print(x) for x in d.get("files",[])]' 2>/dev/null || true
+    )
+
+    if [ "$cleaned_cnt" -gt 0 ]; then
+        log_ok "已从 ${#NPM_LAST_CLEANED_HOST_FILES[@]} 个站点配置自动移除 ${cleaned_cnt} 处 GeoIP include 引用"
+        if [ "$do_reload" -eq 1 ]; then
+            local rel_rc=0
+            _reload_effective_npm_nginx "$runtime" "$container" "$out_dir" "$inc_prefix" 0 || rel_rc=$?
+            if [ "$rel_rc" -ne 0 ]; then
+                SETIP_INC_BAK_DIR="$bak_dir" python3 - <<'PY' 2>/dev/null || true
+import json, os, shutil
+from pathlib import Path
+mf = Path(os.environ["SETIP_INC_BAK_DIR"]) / "manifest.json"
+if mf.is_file():
+    for src_s, dst_s in json.loads(mf.read_text(encoding="utf-8")):
+        if Path(src_s).is_file():
+            shutil.copy2(src_s, dst_s)
+PY
+                NPM_LAST_CLEANED_INCLUDES_COUNT=0
+                NPM_LAST_CLEANED_HOST_FILES=()
+                rm -rf -- "$bak_dir" 2>/dev/null || true
+                log_err "移除 include 后 Nginx 校验或重载失败，已自动回滚站点配置"
+                return 1
+            fi
+        fi
+    fi
+
+    rm -rf -- "$bak_dir" 2>/dev/null || true
+    return 0
 }
 
 # ==================== NPM 引用清单 ====================
