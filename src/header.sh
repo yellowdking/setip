@@ -13,7 +13,7 @@ if [ "${SETIP_PRESERVE_PATH:-0}" != "1" ]; then
     fi
 fi
 
-SETIP_VERSION="2.3.0"
+SETIP_VERSION="2.3.1"
 SETIP_REPO="${SETIP_REPO:-yellowdking/setip}"
 _SETIP_CUSTOM_UPDATE_URL="${SETIP_UPDATE_URL:-}"
 SETIP_UPDATE_URL="${SETIP_UPDATE_URL:-https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh}"
@@ -2716,7 +2716,7 @@ refresh_nft_rule_counters() {
                     if (has_tcp && has_udp) {
                         tp = pkts_map[lp, "tcp"] + pkts_map[lp, "udp"]
                         tb = bytes_map[lp, "tcp"] + bytes_map[lp, "udp"]
-                        printf "%s/both\t%s pkts / %s\n", lp, fmt_pkts(tp), fmt_bytes(tb)
+                        printf "%s/both\t%s pkts / %s\n", lp, fmt_pkts(tp), fmt_bytes(bytes_map[lp, "udp"] + bytes_map[lp, "tcp"])
                     }
                 }
             }
