@@ -11413,6 +11413,7 @@ NPM_LAST_CLEANED_HOST_INCLUDES_COUNT=0
 NPM_LAST_CLEANED_DB_INCLUDES_COUNT=0
 NPM_LAST_DEPLOY_RELOADED=0
 
+# shellcheck disable=SC2120
 _find_native_nginx_bin() {
     local hint_dir="${1:-${NPM_OUT_DIR:-}}"
     # 按输出目录归属优先匹配对应面板的 nginx/openresty 二进制，避免多实例并存时重载错实例
