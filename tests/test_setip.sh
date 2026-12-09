@@ -3605,7 +3605,7 @@ printf '\n=== 10f. v2.5.0 安全加固与原子缓存回归测试 ===\n'
 # 1) 非法数字上限环境变量（abc）不得引发算术报错崩溃
 write_conf "no" "yes" "no" "" '    "gx|55822"' ''
 set +e
-bad_env_out="$(SETIP_MAX_IPLIST_BYTES="abc" SETIP_MAX_IPLIST_LINES="xyz" "$SETIP_SH" apply --refresh </dev/null 2>&1)"
+SETIP_MAX_IPLIST_BYTES="abc" SETIP_MAX_IPLIST_LINES="xyz" "$SETIP_SH" apply --refresh </dev/null >/dev/null 2>&1
 bad_env_rc=$?
 set -e
 assert_eq "0" "$bad_env_rc" "SETIP_MAX_IPLIST_BYTES/LINES 非数字时自动回退默认安全上限不崩溃"
