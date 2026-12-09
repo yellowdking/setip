@@ -91,7 +91,11 @@ func ParseLegacyConf(text string) (*Config, error) {
 				cfg.General.BaseURL = v
 			}
 		case "ENABLE_NPM":
-			cfg.NPM.Enabled = (v == "yes")
+			b, err := parseLegacyBool(k, v)
+			if err != nil {
+				return nil, err
+			}
+			cfg.NPM.Enabled = b
 		case "NPM_RUNTIME":
 			if v != "" {
 				cfg.NPM.Runtime = v
@@ -109,11 +113,23 @@ func ParseLegacyConf(text string) (*Config, error) {
 				cfg.NPM.IncludePrefix = v
 			}
 		case "NPM_ALL_PROVINCES":
-			cfg.NPM.AllProvinces = (v == "yes")
+			b, err := parseLegacyBool(k, v)
+			if err != nil {
+				return nil, err
+			}
+			cfg.NPM.AllProvinces = b
 		case "ENABLE_FW":
-			cfg.Firewall.Enabled = (v == "yes")
+			b, err := parseLegacyBool(k, v)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Firewall.Enabled = b
 		case "LOCAL_ALLOW":
-			cfg.Firewall.LocalAllow = (v == "yes")
+			b, err := parseLegacyBool(k, v)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Firewall.LocalAllow = b
 		case "IPV6_MODE":
 			if v != "" {
 				cfg.Firewall.IPv6Mode = v
@@ -124,17 +140,35 @@ func ParseLegacyConf(text string) (*Config, error) {
 				cfg.Firewall.ExtraAllow = strings.Fields(rep.Replace(v))
 			}
 		case "ENABLE_SSH_ROLLBACK":
-			cfg.Firewall.SSHRollback = (v == "yes")
+			b, err := parseLegacyBool(k, v)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Firewall.SSHRollback = b
 		case "SSH_ROLLBACK_TIMEOUT":
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				cfg.Firewall.SSHRollbackTimeout = n
+			} else {
+				return nil, fmt.Errorf("旧配置键 %s 值无效: %q（需为正整数）", k, v)
 			}
 		case "ENABLE_PF":
-			cfg.Forward.Enabled = (v == "yes")
+			b, err := parseLegacyBool(k, v)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Forward.Enabled = b
 		case "PF_DNS_CRON":
-			cfg.Forward.DNSCron = (v == "yes")
+			b, err := parseLegacyBool(k, v)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Forward.DNSCron = b
 		case "ENABLE_CRON":
-			cfg.Cron.Enabled = (v == "yes")
+			b, err := parseLegacyBool(k, v)
+			if err != nil {
+				return nil, err
+			}
+			cfg.Cron.Enabled = b
 		case "CRON_SCHEDULE":
 			if v != "" {
 				cfg.Cron.Schedule = v
@@ -207,6 +241,17 @@ func ParseLegacyConf(text string) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func parseLegacyBool(key, val string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "yes":
+		return true, nil
+	case "no":
+		return false, nil
+	default:
+		return false, fmt.Errorf("旧配置键 %s 值无效: %q（仅允许 yes/no）", key, val)
+	}
 }
 
 func unquoteLegacy(s string) string {

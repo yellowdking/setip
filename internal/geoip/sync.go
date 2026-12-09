@@ -33,9 +33,11 @@ type SyncOptions struct {
 
 // SyncResult reports the verified source directory and new manifest timestamp (if any).
 type SyncResult struct {
-	ManifestTS string
-	FromCache  bool
-	MirrorUsed string
+	ManifestTS     string
+	FromCache      bool
+	CacheFallback  bool
+	FallbackReason string
+	MirrorUsed     string
 }
 
 // RemoteURLForFile maps local filename to mirror URL path.
@@ -274,7 +276,12 @@ func fallbackToCache(dstDir string, reqFiles []string, opts SyncOptions, valOpts
 		cleanDirTxts(dstDir)
 		return SyncResult{}, fmt.Errorf("下载失败 (%v) 且本地缓存未通过校验 (%w)", dlErr, err)
 	}
-	return SyncResult{ManifestTS: ts, FromCache: true}, nil
+	return SyncResult{
+		ManifestTS:     ts,
+		FromCache:      true,
+		CacheFallback:  true,
+		FallbackReason: dlErr.Error(),
+	}, nil
 }
 
 func copyAllFromDir(srcDir, dstDir string, reqFiles []string) error {

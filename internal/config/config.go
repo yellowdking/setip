@@ -81,7 +81,7 @@ type PFRule struct {
 	TargetPort string `json:"target_port"` // port, range, or "same"
 	Proto      string `json:"proto"`       // tcp | udp | both
 	Label      string `json:"label"`
-	Enabled    bool     `json:"enabled"`
+	Enabled    bool   `json:"enabled"`
 }
 
 type NPMGroup struct {
@@ -400,6 +400,23 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	if c.NPM.IncludePrefix != "" {
+		if !strings.HasPrefix(c.NPM.IncludePrefix, "/") || strings.Contains(c.NPM.IncludePrefix, "..") || strings.ContainsAny(c.NPM.IncludePrefix, " \t\r\n;\"'") {
+			return fmt.Errorf("npm.include_prefix 无效（须以 / 开头且不含 .. 或空白）: %q", c.NPM.IncludePrefix)
+		}
+	}
+	if c.NPM.Container != "" && strings.ContainsAny(c.NPM.Container, " \t\r\n/;\"'$`") {
+		return fmt.Errorf("npm.container 包含非法字符: %q", c.NPM.Container)
+	}
+	if c.Firewall.SSHRollbackTimeout < 15 || c.Firewall.SSHRollbackTimeout > 600 {
+		return fmt.Errorf("firewall.ssh_rollback_timeout 超出范围 (15-600): %d", c.Firewall.SSHRollbackTimeout)
+	}
+	if c.General.Proxy != "" {
+		lowP := strings.ToLower(c.General.Proxy)
+		if !strings.HasPrefix(lowP, "http://") && !strings.HasPrefix(lowP, "https://") && !strings.HasPrefix(lowP, "socks5://") && !strings.HasPrefix(lowP, "socks5h://") {
+			return fmt.Errorf("general.proxy 协议无效（仅支持 http/https/socks5/socks5h）: %q", c.General.Proxy)
+		}
+	}
 	return nil
 }
 
@@ -427,6 +444,8 @@ func ParseTOML(text string) (*Config, error) {
 	text = strings.TrimPrefix(text, "\ufeff")
 	cfg := Default()
 	section := ""
+	seenSections := map[string]bool{}
+	seenKeys := map[string]bool{}
 	var curFW *FWRule
 	var curPF *PFRule
 	var curNPM *NPMGroup
@@ -441,6 +460,7 @@ func ParseTOML(text string) (*Config, error) {
 		if strings.HasPrefix(line, "[[") && strings.HasSuffix(line, "]]") {
 			name := strings.TrimSpace(line[2 : len(line)-2])
 			curFW, curPF, curNPM = nil, nil, nil
+			seenKeys = map[string]bool{}
 			switch name {
 			case "fw_rules":
 				cfg.FWRules = append(cfg.FWRules, FWRule{Enabled: true})
@@ -462,6 +482,11 @@ func ParseTOML(text string) (*Config, error) {
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			name := strings.TrimSpace(line[1 : len(line)-1])
 			curFW, curPF, curNPM = nil, nil, nil
+			if seenSections[name] {
+				return nil, fmt.Errorf("第 %d 行: 重复配置节 [%s]", lineno, name)
+			}
+			seenSections[name] = true
+			seenKeys = map[string]bool{}
 			switch name {
 			case "general", "firewall", "forward", "npm", "cron":
 				section = name
@@ -475,6 +500,10 @@ func ParseTOML(text string) (*Config, error) {
 			return nil, fmt.Errorf("第 %d 行: 语法错误（缺少 '='）", lineno)
 		}
 		key := strings.TrimSpace(line[:eq])
+		if seenKeys[key] {
+			return nil, fmt.Errorf("第 %d 行 (%s.%s): 重复键名", lineno, section, key)
+		}
+		seenKeys[key] = true
 		valRaw := stripTOMLComment(strings.TrimSpace(line[eq+1:]))
 
 		if err := assignTOMLKey(cfg, section, curFW, curPF, curNPM, key, valRaw); err != nil {

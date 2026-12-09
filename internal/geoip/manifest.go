@@ -147,6 +147,12 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 		if parsed.Files == nil {
 			return "", fmt.Errorf("manifest.json 缺少 files 字段")
 		}
+		if parsed.SchemaVersion != 2 {
+			return "", fmt.Errorf("manifest.json schema_version 不支持 (%d，期望 2)", parsed.SchemaVersion)
+		}
+		if parsed.TotalFiles > 0 && parsed.TotalFiles != len(parsed.Files) {
+			return "", fmt.Errorf("manifest.json total_files (%d) 与 files 数量 (%d) 不一致", parsed.TotalFiles, len(parsed.Files))
+		}
 		if parsed.GeneratedAt != "" || opts.RequireSig {
 			ts, err := time.Parse(time.RFC3339, strings.TrimSpace(parsed.GeneratedAt))
 			if err != nil {
@@ -162,7 +168,7 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 			mfTS = ts
 		}
 		mf = &parsed
-		if mf.DisjointProvinces {
+		if mf.DisjointProvinces || opts.RequireSig {
 			opts.RequireDisjointProv = true
 		}
 	} else if opts.RequireSig {
@@ -308,9 +314,14 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 
 	// Anti-expansion & anti-shrink delta guards against previous cache
 	if opts.PrevCacheDir != "" && (!opts.AllowExpansion || !opts.AllowShrink) {
+		prevHasData := dirHasExistingGeoIP(opts.PrevCacheDir)
 		for fname, newSpans := range loaded {
 			prevP := filepath.Join(opts.PrevCacheDir, fname)
 			if !fileIsRegular(prevP) {
+				// Fail closed if prev cache already had data and a critical national baseline file was deleted
+				if prevHasData && opts.RequireSig && (fname == "china.txt" || fname == "cn.txt") {
+					return "", fmt.Errorf("本地缓存缺少基线文件 %s，无法建立防暴增/防骤降基线（如确认为全新初始化请清空缓存目录后重试）", fname)
+				}
 				continue
 			}
 			prevSpans, _, err := LoadCIDRFile(prevP, true)

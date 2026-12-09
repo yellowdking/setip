@@ -131,3 +131,22 @@ PF_RULES=(
 		t.Fatalf("expected literal proxy value preserved without execution, got %q", cfg.General.Proxy)
 	}
 }
+
+func TestMigrateRejectsInvalidBoolWithKeyName(t *testing.T) {
+	_, err := ParseLegacyConf("ENABLE_FW=\"true\"\n")
+	if err == nil || !strings.Contains(err.Error(), "ENABLE_FW") {
+		t.Fatalf("expected ENABLE_FW bool validation error, got: %v", err)
+	}
+}
+
+func TestTOMLRejectsDuplicateKeysAndInvalidSemantics(t *testing.T) {
+	if _, err := ParseTOML("schema_version = 3\n[firewall]\nenabled = true\nenabled = false\n"); err == nil {
+		t.Fatalf("expected duplicate key error")
+	}
+	if _, err := ParseTOML("schema_version = 3\n[npm]\ninclude_prefix = \"relative/path\"\n"); err == nil {
+		t.Fatalf("expected invalid include_prefix error")
+	}
+	if _, err := ParseTOML("schema_version = 3\n[firewall]\nssh_rollback_timeout = 5\n"); err == nil {
+		t.Fatalf("expected out-of-range ssh_rollback_timeout error")
+	}
+}
