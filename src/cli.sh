@@ -267,7 +267,7 @@ show_status() {
         ST_FW_EN="$ENABLE_FW" ST_FW_PAUSED="$fw_paused_b" ST_FW_TBL="$fw_table_loaded" ST_FW_DIRTY="$fw_dirty_b" ST_FW_STATE="$fw_state_code" \
         ST_PF_EN="$ENABLE_PF" ST_PF_PAUSED="$pf_paused_b" ST_PF_TBL="$pf_table_loaded" ST_PF_DIRTY="$pf_dirty_b" ST_PF_STATE="$pf_state_code" \
         ST_NPM_EN="$ENABLE_NPM" ST_NPM_LIVE="$npm_live_rt" ST_NPM_DIRTY="$npm_dirty_b" ST_NPM_CNT="$npm_conf_cnt" ST_NPM_STATE="$npm_state_code" \
-        ST_NPM_ALL="$NPM_ALL_PROVINCES" ST_NPM_CF="${NPM_CF_REALIP:-no}" \
+        ST_NPM_ALL="$NPM_ALL_PROVINCES" \
         ST_RULES="$rules_nl" ST_PF_RULES="$pf_rules_nl" \
         python3 - <<'PY'
 import json, os, re
@@ -342,7 +342,6 @@ payload = {
             "dirty": os.environ["ST_NPM_DIRTY"] == "1",
             "conf_count": int(os.environ["ST_NPM_CNT"]),
             "all_provinces": os.environ["ST_NPM_ALL"] == "yes",
-            "cf_realip": os.environ["ST_NPM_CF"] == "yes",
             "state": os.environ["ST_NPM_STATE"],
         },
     },
@@ -463,10 +462,8 @@ PY
         fi
     fi
 
-    if [ "${#npm_lines[@]}" -gt 0 ] || [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-        printf '[NPM] %s%s\n' \
-            "$([ "${#npm_lines[@]}" -gt 0 ] && printf '自定义: %s' "${npm_lines[*]}" || printf '内置规则')" \
-            "$([ "${NPM_CF_REALIP:-no}" = "yes" ] && printf ' | CF真实IP: 开启' || true)"
+    if [ "${#npm_lines[@]}" -gt 0 ]; then
+        printf '[NPM] 自定义: %s\n' "${npm_lines[*]}"
     fi
 
     local legacy_out=""
@@ -630,12 +627,10 @@ import json, sys
 out = {}
 for item in sys.argv[1:]:
     k, _, v = item.partition("=")
-    if v in ("true", "false"):
-        out[k] = (v == "true")
-    elif v.startswith("int:"):
-        out[k] = int(v[4:])
-    elif v.startswith("bool:"):
-        out[k] = v[5:].lower() in ("1", "true", "yes", "on")
+    if k.endswith(":bool"):
+        out[k[:-5]] = v.lower() in ("1", "true", "yes", "on")
+    elif k.endswith(":int"):
+        out[k[:-4]] = int(v)
     else:
         out[k] = v
 print(json.dumps(out, ensure_ascii=False))
@@ -694,7 +689,7 @@ _cli_fail() {
     local msg="$2"
     log_err "$msg"
     if [ "$json_out" -eq 1 ]; then
-        _json_print_kv "ok=false" "error=${msg}"
+        _json_print_kv "ok:bool=false" "error=${msg}"
     fi
 }
 
@@ -1172,21 +1167,21 @@ PY
                 return 1
             fi
             if ! parsed_regions="$(parse_regions_input "$raw_regions")"; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=地区参数无效: ${raw_regions}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=地区参数无效: ${raw_regions}"
                 return 1
             fi
 
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
 
@@ -1228,16 +1223,23 @@ PY
                 _parse_fw_rule "${RULES[$exact_match_idx]}" codes target state
                 if [ "$codes" = "$parsed_regions" ]; then
                     _cli_log_ok "$json_out" "规则已存在: ${norm_ports} -> $(format_regions_display "$parsed_regions")"
-                    local apply_rc=0
+                    local apply_rc=0 applied_str="false"
                     if [ "$do_apply" -eq 1 ]; then
-                        _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?
+                        if _cli_run_apply "$json_out" apply_fw_only prefer_cache; then
+                            applied_str="true"
+                        else
+                            apply_rc=$?
+                        fi
                     fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=add" "changed=false" "ports=${norm_ports}" "regions=${parsed_regions}"
+                            _json_print_kv "ok:bool=true" "action=add" "changed:bool=false" "applied:bool=${applied_str}" "ports=${norm_ports}" "regions=${parsed_regions}"
                         else
-                            _json_print_kv "ok=false" "error=应用防火墙规则失败"
+                            local _fw_err="应用防火墙规则失败"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，未应用规则"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "unconfirmed" ] && _fw_err="防火墙存在未确认回滚标记，未应用规则"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                         fi
                     fi
                     return "$apply_rc"
@@ -1294,16 +1296,23 @@ PY
                 return 1
             fi
             _cli_log_ok "$json_out" "已添加端口限制: ${norm_ports} -> $(format_regions_display "$parsed_regions")"
-            local apply_rc=0
+            local apply_rc=0 applied_str="false"
             if [ "$do_apply" -eq 1 ]; then
-                _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?
+                if _cli_run_apply "$json_out" apply_fw_only prefer_cache; then
+                    applied_str="true"
+                else
+                    apply_rc=$?
+                fi
             fi
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _json_print_kv "ok=true" "action=add" "changed=true" "ports=${norm_ports}" "regions=${parsed_regions}"
+                    _json_print_kv "ok:bool=true" "action=add" "changed:bool=true" "applied:bool=${applied_str}" "ports=${norm_ports}" "regions=${parsed_regions}"
                 else
-                    _json_print_kv "ok=false" "error=应用防火墙规则失败"
+                    local _fw_err="应用防火墙规则失败"
+                    [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                    [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "unconfirmed" ] && _fw_err="防火墙存在未确认回滚标记，配置已保存但未应用"
+                    _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                 fi
             fi
             return "$apply_rc"
@@ -1315,23 +1324,23 @@ PY
             fi
             local target_arg="${pos[0]}"
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local match_idx="" res_rc=0
             match_idx="$(_resolve_fw_rule_target_idx "$target_arg")" || res_rc=$?
             if [ "$res_rc" -ne 0 ]; then
                 if [ "$res_rc" -eq 2 ]; then
-                    [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=目标存在序号与端口歧义: ${target_arg}"
+                    [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=目标存在序号与端口歧义: ${target_arg}"
                 else
                     _cli_fail "$json_out" "未找到匹配的防火墙规则: ${target_arg}"
                 fi
@@ -1355,27 +1364,41 @@ PY
                         return 1
                     fi
                     _cli_log_ok "$json_out" "已从规则移除端口 ${target_arg}"
-                    local apply_rc=0
-                    [ "$do_apply" -eq 1 ] && { _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?; }
+                    local apply_rc=0 applied_str="false"
+                    if [ "$do_apply" -eq 1 ]; then
+                        if _cli_run_apply "$json_out" apply_fw_only prefer_cache; then
+                            applied_str="true"
+                        else
+                            apply_rc=$?
+                        fi
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=del" "target=${target_arg}"
+                            _json_print_kv "ok:bool=true" "action=del" "applied:bool=${applied_str}" "target=${target_arg}"
                         else
-                            _json_print_kv "ok=false" "error=应用防火墙规则失败"
+                            local _fw_err="应用防火墙规则失败"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                         fi
                     fi
                     return "$apply_rc"
                 fi
             fi
-            local del_rc=0
-            _cli_run_apply "$json_out" setip_fw_del_indices_locked "$match_idx" "$do_apply" || del_rc=$?
+            local del_rc=0 applied_str="false"
+            if _cli_run_apply "$json_out" setip_fw_del_indices_locked "$match_idx" "$do_apply"; then
+                [ "$do_apply" -eq 1 ] && applied_str="true"
+            else
+                del_rc=$?
+            fi
             _release_setip_lock
             if [ "$del_rc" -eq 0 ]; then
                 _cli_log_ok "$json_out" "已删除端口规则: ${target}"
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=true" "action=del" "target=${target}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=true" "action=del" "applied:bool=${applied_str}" "target=${target}"
             elif [ "$json_out" -eq 1 ]; then
-                _json_print_kv "ok=false" "error=删除防火墙规则失败"
+                local _fw_err="删除或应用防火墙规则失败"
+                [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
             fi
             return "$del_rc"
             ;;
@@ -1385,16 +1408,16 @@ PY
                 return 1
             fi
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local p0="${pos[0]:-}" p1="${pos[1]:-}"
@@ -1424,14 +1447,22 @@ PY
                         return 1
                     fi
                     _cli_log_ok "$json_out" "防火墙总开关: ${ENABLE_FW}"
-                    local apply_rc=0
-                    [ "$do_apply" -eq 1 ] && { _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?; }
+                    local apply_rc=0 applied_str="false"
+                    if [ "$do_apply" -eq 1 ]; then
+                        if _cli_run_apply "$json_out" apply_fw_only prefer_cache; then
+                            applied_str="true"
+                        else
+                            apply_rc=$?
+                        fi
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "enable_fw=bool:${ENABLE_FW}"
+                            _json_print_kv "ok:bool=true" "action=toggle" "applied:bool=${applied_str}" "enable_fw:bool=${ENABLE_FW}"
                         else
-                            _json_print_kv "ok=false" "error=应用防火墙规则失败"
+                            local _fw_err="应用防火墙规则失败"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                         fi
                     fi
                     return "$apply_rc"
@@ -1452,21 +1483,27 @@ PY
                     match_idx="$(_resolve_fw_rule_target_idx "$target_arg")" || res_rc=$?
                     if [ "$res_rc" -ne 0 ]; then
                         if [ "$res_rc" -eq 2 ]; then
-                            [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=目标存在序号与端口歧义: ${target_arg}"
+                            [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=目标存在序号与端口歧义: ${target_arg}"
                         else
                             _cli_fail "$json_out" "未找到匹配的防火墙规则: ${target_arg}"
                         fi
                         _release_setip_lock
                         return 1
                     fi
-                    local tog_rc=0
-                    _cli_run_apply "$json_out" setip_fw_toggle_indices_locked "$match_idx" "$explicit" "$do_apply" || tog_rc=$?
+                    local tog_rc=0 applied_str="false"
+                    if _cli_run_apply "$json_out" setip_fw_toggle_indices_locked "$match_idx" "$explicit" "$do_apply"; then
+                        [ "$do_apply" -eq 1 ] && applied_str="true"
+                    else
+                        tog_rc=$?
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$tog_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "target=${target_arg}"
+                            _json_print_kv "ok:bool=true" "action=toggle" "applied:bool=${applied_str}" "target=${target_arg}"
                         else
-                            _json_print_kv "ok=false" "error=切换防火墙规则状态失败"
+                            local _fw_err="切换或应用防火墙规则状态失败"
+                            [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _fw_err="防火墙当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_fw_err}"
                         fi
                     fi
                     return "$tog_rc"
@@ -1734,7 +1771,7 @@ PY
                 return 1
             fi
             if ! _validate_pf_tport_for_lport "$in_lport" "$in_tport"; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=目标端口无效: ${in_tport}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=目标端口无效: ${in_tport}"
                 return 1
             fi
             [ "${in_tport,,}" = "same" ] && in_tport="same"
@@ -1747,7 +1784,7 @@ PY
             local parsed_geo=""
             if [ -n "$geoip" ]; then
                 if ! parsed_geo="$(parse_regions_input "$geoip")"; then
-                    [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=地区参数无效: ${geoip}"
+                    [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=地区参数无效: ${geoip}"
                     return 1
                 fi
             fi
@@ -1768,16 +1805,16 @@ PY
             fi
 
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
 
@@ -1830,19 +1867,23 @@ PY
                 _cli_log_ok "$json_out" "已添加转发规则: ${in_lport}/${proto} -> ${in_host}:${in_tport} [${label}]"
             fi
 
-            local apply_rc=0
+            local apply_rc=0 applied_str="false"
             if [ "$do_apply" -eq 1 ]; then
                 _cli_run_apply "$json_out" apply_pf_only || apply_rc=$?
                 if [ "$apply_rc" -eq 0 ] && [ "$fw_changed" -eq 1 ]; then
                     _cli_run_apply "$json_out" apply_fw_only prefer_cache || apply_rc=$?
                 fi
+                [ "$apply_rc" -eq 0 ] && applied_str="true"
             fi
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _json_print_kv "ok=true" "action=add" "lport=${in_lport}" "thost=${in_host}" "tport=${in_tport}" "proto=${proto}" "label=${label}"
+                    _json_print_kv "ok:bool=true" "action=add" "applied:bool=${applied_str}" "lport=${in_lport}" "thost=${in_host}" "tport=${in_tport}" "proto=${proto}" "label=${label}"
                 else
-                    _json_print_kv "ok=false" "error=应用端口转发规则失败"
+                    local _pf_err="应用端口转发规则失败"
+                    [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
+                    [ "${FW_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="防火墙当前处于暂停状态，联动规则未应用"
+                    _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_pf_err}"
                 fi
             fi
             return "$apply_rc"
@@ -1854,16 +1895,16 @@ PY
             fi
             local target_arg="${pos[0]}"
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local filter_p=""
@@ -1872,20 +1913,26 @@ PY
             match_idx="$(_resolve_pf_rule_target_idx "$target_arg" "$filter_p")" || res_rc=$?
             if [ "$res_rc" -ne 0 ]; then
                 [ "$res_rc" -eq 1 ] && log_err "未找到匹配的转发规则: ${target_arg}"
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=未找到匹配的转发规则或存在多协议歧义: ${target_arg}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=未找到匹配的转发规则或存在多协议歧义: ${target_arg}"
                 _release_setip_lock
                 return 1
             fi
             local lp th tp pr lb st
             _parse_pf_rule "${PF_RULES[$match_idx]}" lp th tp pr lb st
-            local del_rc=0
-            _cli_run_apply "$json_out" setip_pf_del_indices_locked "$match_idx" "$do_apply" || del_rc=$?
+            local del_rc=0 applied_str="false"
+            if _cli_run_apply "$json_out" setip_pf_del_indices_locked "$match_idx" "$do_apply"; then
+                [ "$do_apply" -eq 1 ] && applied_str="true"
+            else
+                del_rc=$?
+            fi
             _release_setip_lock
             if [ "$del_rc" -eq 0 ]; then
                 _cli_log_ok "$json_out" "已删除转发规则: ${lp}/${pr}"
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=true" "action=del" "lport=${lp}" "proto=${pr}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=true" "action=del" "applied:bool=${applied_str}" "lport=${lp}" "proto=${pr}"
             elif [ "$json_out" -eq 1 ]; then
-                _json_print_kv "ok=false" "error=删除转发规则失败"
+                local _pf_err="删除或应用转发规则失败"
+                [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
+                _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_pf_err}"
             fi
             return "$del_rc"
             ;;
@@ -1895,16 +1942,16 @@ PY
                 return 1
             fi
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local p0="${pos[0]:-}" p1="${pos[1]:-}"
@@ -1934,14 +1981,22 @@ PY
                         return 1
                     fi
                     _cli_log_ok "$json_out" "端口转发总开关: ${ENABLE_PF}"
-                    local apply_rc=0
-                    [ "$do_apply" -eq 1 ] && { _cli_run_apply "$json_out" apply_pf_only || apply_rc=$?; }
+                    local apply_rc=0 applied_str="false"
+                    if [ "$do_apply" -eq 1 ]; then
+                        if _cli_run_apply "$json_out" apply_pf_only; then
+                            applied_str="true"
+                        else
+                            apply_rc=$?
+                        fi
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "enable_pf=${ENABLE_PF}"
+                            _json_print_kv "ok:bool=true" "action=toggle" "applied:bool=${applied_str}" "enable_pf:bool=${ENABLE_PF}"
                         else
-                            _json_print_kv "ok=false" "error=应用端口转发规则失败"
+                            local _pf_err="应用端口转发规则失败"
+                            [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_pf_err}"
                         fi
                     fi
                     return "$apply_rc"
@@ -1963,18 +2018,24 @@ PY
                     match_idx="$(_resolve_pf_rule_target_idx "$p0" "$filter_p")" || res_rc=$?
                     if [ "$res_rc" -ne 0 ]; then
                         [ "$res_rc" -eq 1 ] && log_err "未找到匹配的转发规则: ${p0}"
-                        [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=未找到匹配的转发规则或存在多协议歧义: ${p0}"
+                        [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=未找到匹配的转发规则或存在多协议歧义: ${p0}"
                         _release_setip_lock
                         return 1
                     fi
-                    local tog_rc=0
-                    _cli_run_apply "$json_out" setip_pf_toggle_indices_locked "$match_idx" "$explicit" "$do_apply" || tog_rc=$?
+                    local tog_rc=0 applied_str="false"
+                    if _cli_run_apply "$json_out" setip_pf_toggle_indices_locked "$match_idx" "$explicit" "$do_apply"; then
+                        [ "$do_apply" -eq 1 ] && applied_str="true"
+                    else
+                        tog_rc=$?
+                    fi
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$tog_rc" -eq 0 ]; then
-                            _json_print_kv "ok=true" "action=toggle" "target=${p0}"
+                            _json_print_kv "ok:bool=true" "action=toggle" "applied:bool=${applied_str}" "target=${p0}"
                         else
-                            _json_print_kv "ok=false" "error=切换转发规则状态失败"
+                            local _pf_err="切换或应用转发规则状态失败"
+                            [ "${PF_LAST_APPLY_SKIPPED_REASON:-}" = "paused" ] && _pf_err="端口转发当前处于暂停状态，配置已保存但未应用"
+                            _json_print_kv "ok:bool=false" "applied:bool=false" "error=${_pf_err}"
                         fi
                     fi
                     return "$tog_rc"
@@ -2050,10 +2111,10 @@ for kv in sys.argv[1:]:
     if "=" not in kv:
         continue
     k, v = kv.split("=", 1)
-    if v.startswith("bool:"):
-        out[k] = v[5:].lower() in ("true", "yes", "1", "on")
-    elif v.startswith("int:"):
-        out[k] = int(v[4:])
+    if k.endswith(":bool"):
+        out[k[:-5]] = v.lower() in ("true", "yes", "1", "on")
+    elif k.endswith(":int"):
+        out[k[:-4]] = int(v)
     else:
         out[k] = v
 if not out["ok"] and os.environ.get("J_ERR"):
@@ -2150,7 +2211,7 @@ _cli_npm() {
                         npm_json_args+=("$idx_disp" "$target" "$codes" "$state")
                     fi
                 done
-                NPM_ENABLE="$ENABLE_NPM" NPM_ALL_P="${NPM_ALL_PROVINCES:-yes}" NPM_CF="${NPM_CF_REALIP:-no}" python3 - "${npm_json_args[@]+"${npm_json_args[@]}"}" <<'PY'
+                NPM_ENABLE="$ENABLE_NPM" NPM_ALL_P="${NPM_ALL_PROVINCES:-yes}" python3 - "${npm_json_args[@]+"${npm_json_args[@]}"}" <<'PY'
 import json, os, sys
 groups = []
 args = sys.argv[1:]
@@ -2168,13 +2229,12 @@ print(json.dumps({
     "enabled": os.environ["NPM_ENABLE"] == "yes",
     "enable_npm": os.environ["NPM_ENABLE"] == "yes",
     "all_provinces": os.environ["NPM_ALL_P"] == "yes",
-    "cf_realip": os.environ["NPM_CF"] == "yes",
     "groups": groups,
 }, ensure_ascii=False))
 PY
             else
                 local i r codes target state idx_disp=0
-                printf 'NPM: %s | 全 34 省: %s | CF 真实 IP: %s\n' "$ENABLE_NPM" "$NPM_ALL_PROVINCES" "${NPM_CF_REALIP:-no}"
+                printf 'NPM: %s | 全 34 省: %s\n' "$ENABLE_NPM" "$NPM_ALL_PROVINCES"
                 for ((i = 0; i < ${#RULES[@]}; i++)); do
                     r="${RULES[$i]}"
                     [ -z "${r//[[:space:]]/}" ] && continue
@@ -2199,7 +2259,7 @@ PY
                 raw_regions="${pos[1]}"
             fi
             if ! parsed_regions="$(parse_regions_input "$raw_regions")"; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=地区参数无效: ${raw_regions}"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=地区参数无效: ${raw_regions}"
                 return 1
             fi
             if [ -z "$gname" ]; then
@@ -2214,16 +2274,16 @@ PY
             fi
 
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
 
@@ -2286,9 +2346,9 @@ PY
             _release_setip_lock
             if [ "$json_out" -eq 1 ]; then
                 if [ "$apply_rc" -eq 0 ]; then
-                    _print_npm_op_json "true" "add" "$applied_str" "" "name=${gname}" "regions=${parsed_regions}" "enable_npm=bool:${ENABLE_NPM}"
+                    _print_npm_op_json "true" "add" "$applied_str" "" "name=${gname}" "regions=${parsed_regions}" "enable_npm:bool=${ENABLE_NPM}"
                 else
-                    _print_npm_op_json "false" "add" "false" "应用 NPM 规则失败" "name=${gname}" "regions=${parsed_regions}" "enable_npm=bool:${ENABLE_NPM}"
+                    _print_npm_op_json "false" "add" "false" "应用 NPM 规则失败" "name=${gname}" "regions=${parsed_regions}" "enable_npm:bool=${ENABLE_NPM}"
                 fi
             fi
             return "$apply_rc"
@@ -2300,16 +2360,16 @@ PY
             fi
             local target_arg="${pos[0]}"
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local match_idx=""
@@ -2368,16 +2428,16 @@ PY
                 return 1
             fi
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local p0="${pos[0]:-}" p1="${pos[1]:-}"
@@ -2407,7 +2467,7 @@ PY
                         _tog_all_inc_args+=("--all")
                         if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tog_all_inc_args[@]}"; then
                             _release_setip_lock
-                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "enable_npm=bool:${ENABLE_NPM}"
+                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "enable_npm:bool=${ENABLE_NPM}"
                             return 1
                         fi
                     fi
@@ -2445,9 +2505,9 @@ PY
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$apply_rc" -eq 0 ]; then
-                            _print_npm_op_json "true" "toggle" "$applied_str" "" "enable_npm=bool:${ENABLE_NPM}"
+                            _print_npm_op_json "true" "toggle" "$applied_str" "" "enable_npm:bool=${ENABLE_NPM}"
                         else
-                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-应用 NPM 规则失败}" "enable_npm=bool:${ENABLE_NPM}"
+                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-应用 NPM 规则失败}" "enable_npm:bool=${ENABLE_NPM}"
                         fi
                     fi
                     return "$apply_rc"
@@ -2485,7 +2545,7 @@ PY
                         _tog_inc_args+=("${_tt}.conf")
                         if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_tog_inc_args[@]}"; then
                             _release_setip_lock
-                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "target=${_tt}" "state=${_ts}" "enabled=bool:${_ts}"
+                            [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "toggle" "false" "自动移除站点 include 引用失败" "target=${_tt}" "state=${_ts}" "enabled:bool=${_ts}"
                             return 1
                         fi
                     fi
@@ -2506,113 +2566,30 @@ PY
                     _release_setip_lock
                     if [ "$json_out" -eq 1 ]; then
                         if [ "$tog_rc" -eq 0 ]; then
-                            _print_npm_op_json "true" "toggle" "$applied_str" "" "target=${_tt}" "state=${next_st}" "enabled=bool:${next_st}"
+                            _print_npm_op_json "true" "toggle" "$applied_str" "" "target=${_tt}" "state=${next_st}" "enabled:bool=${next_st}"
                         else
-                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-切换 NPM 自定义组状态失败}" "target=${_tt}" "state=${next_st}" "enabled=bool:${next_st}"
+                            _print_npm_op_json "false" "toggle" "false" "${err_msg:-切换 NPM 自定义组状态失败}" "target=${_tt}" "state=${next_st}" "enabled:bool=${next_st}"
                         fi
                     fi
                     return "$tog_rc"
                     ;;
             esac
             ;;
-        cf-realip)
-            if [ "${#pos[@]}" -gt 1 ]; then
-                _cli_fail "$json_out" "用法: setip npm cf-realip [on|off|toggle] [--clean-includes] [--apply] [--json]"
-                return 1
-            fi
-            if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
-                return 1
-            fi
-            if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
-                return 1
-            fi
-            if ! load_config; then
-                _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
-                return 1
-            fi
-            local mode="${pos[0]:-toggle}" new_cf=""
-            case "${mode,,}" in
-                on|yes|enable|1) new_cf="yes" ;;
-                off|no|disable|0) new_cf="no" ;;
-                toggle|"")
-                    if [ "${NPM_CF_REALIP:-no}" = "yes" ]; then
-                        new_cf="no"
-                    else
-                        new_cf="yes"
-                    fi
-                    ;;
-                *)
-                    _cli_fail "$json_out" "无效参数: ${mode}（支持 on|off|toggle）"
-                    _release_setip_lock
-                    return 1
-                    ;;
-            esac
-            local apply_rc=0 applied_str="false" err_msg=""
-            if [ "$new_cf" = "no" ] && [ "$do_clean_includes" -eq 1 ]; then
-                local -a _cf_inc_args=()
-                [ "$do_apply" -eq 1 ] && _cf_inc_args+=("--reload")
-                _cf_inc_args+=("cloudflare-realip.conf")
-                if ! _cli_run_apply "$json_out" clean_npm_geoip_includes "${_cf_inc_args[@]}"; then
-                    _release_setip_lock
-                    [ "$json_out" -eq 1 ] && _print_npm_op_json "false" "cf-realip" "false" "自动移除站点 include 引用失败" "cf_realip=bool:${NPM_CF_REALIP:-no}"
-                    return 1
-                fi
-            fi
-            NPM_CF_REALIP="$new_cf"
-            if ! save_config; then
-                _release_setip_lock
-                _cli_fail "$json_out" "保存配置失败"
-                return 1
-            fi
-            _cli_log_ok "$json_out" "Cloudflare 真实 IP: ${NPM_CF_REALIP}"
-            if [ "$apply_rc" -eq 0 ] && [ "$do_apply" -eq 1 ]; then
-                if [ "$ENABLE_NPM" = "yes" ]; then
-                    _cli_run_apply "$json_out" apply_npm_only prefer_cache || apply_rc=$?
-                elif [ "$NPM_CF_REALIP" = "no" ]; then
-                    _cli_run_apply "$json_out" remove_specific_npm_confs "cloudflare-realip.conf" || apply_rc=$?
-                else
-                    apply_rc=1
-                    err_msg="当前 ENABLE_NPM=no，无法应用开启 Cloudflare 真实 IP（请先执行 setip npm toggle on）"
-                    [ "$json_out" -eq 0 ] && log_err "$err_msg"
-                fi
-                if [ "$apply_rc" -ne 0 ]; then
-                    [ -z "$err_msg" ] && err_msg="应用 Cloudflare 真实 IP 配置失败"
-                elif [ "$NPM_CF_REALIP" = "no" ] && _npm_target_was_retained "cloudflare-realip.conf"; then
-                    apply_rc=1
-                    err_msg="cloudflare-realip.conf 仍被站点引用而保留生效中（可加 --clean-includes 自动移除站点 include 引用）"
-                    [ "$json_out" -eq 0 ] && log_err "$err_msg"
-                else
-                    applied_str="true"
-                fi
-            fi
-            _release_setip_lock
-            if [ "$json_out" -eq 1 ]; then
-                if [ "$apply_rc" -eq 0 ]; then
-                    _print_npm_op_json "true" "cf-realip" "$applied_str" "" "cf_realip=bool:${NPM_CF_REALIP}"
-                else
-                    _print_npm_op_json "false" "cf-realip" "false" "${err_msg:-应用 Cloudflare 真实 IP 配置失败}" "cf_realip=bool:${NPM_CF_REALIP}"
-                fi
-            fi
-            return "$apply_rc"
-            ;;
         clean-includes)
             if [ "${#pos[@]}" -eq 0 ]; then
                 pos=("--all")
             fi
             if ! require_root; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=需要 root 权限"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=需要 root 权限"
                 return 1
             fi
             if ! _acquire_setip_lock; then
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=获取并发锁失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=获取并发锁失败"
                 return 1
             fi
             if ! load_config; then
                 _release_setip_lock
-                [ "$json_out" -eq 1 ] && _json_print_kv "ok=false" "error=加载配置失败"
+                [ "$json_out" -eq 1 ] && _json_print_kv "ok:bool=false" "error=加载配置失败"
                 return 1
             fi
             local clean_rc=0 applied_str="false"
@@ -2640,7 +2617,7 @@ PY
             return "$clean_rc"
             ;;
         *)
-            _cli_fail "$json_out" "未知 npm 操作: ${sub}（支持 add|del|toggle|list|cf-realip|clean-includes）"
+            _cli_fail "$json_out" "未知 npm 操作: ${sub}（支持 add|del|toggle|list|clean-includes）"
             return 1
             ;;
     esac
@@ -3180,7 +3157,8 @@ self_update() {
     tmp_script="${work}/setip.sh"
     tmp_sha="${work}/setip.sh.sha256"
 
-    local -a curl_args=(-fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
+    local -a curl_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize 10485760 --connect-timeout 15 --max-time 60 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
+    local -a sha_curl_args=(-fsSL --proto '=https' --tlsv1.2 --max-filesize 4096 --connect-timeout 15 --max-time 30 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache')
 
     local -a update_urls=()
     if [ -n "${_SETIP_CUSTOM_UPDATE_URL:-}" ]; then
@@ -3246,9 +3224,10 @@ self_update() {
             sha_urls+=(
                 "https://github.com/${SETIP_REPO}/releases/latest/download/setip.sh.sha256"
                 "https://raw.githubusercontent.com/${SETIP_REPO}/main/setip.sh.sha256"
-                "https://cdn.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh.sha256"
+                "https://cdn.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh"
                 "https://fastly.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh.sha256"
             )
+            sha_urls[4]="https://cdn.jsdelivr.net/gh/${SETIP_REPO}@main/setip.sh.sha256"
         else
             sha_urls=("${SETIP_UPDATE_URL}.sha256")
             sha_mandatory=0
@@ -3257,7 +3236,7 @@ self_update() {
         local sha_dl_ok=0 s_url="" expected_sha=""
         for s_url in "${sha_urls[@]}"; do
             rm -f -- "$tmp_sha"
-            if _run_curl_no_lock "${curl_args[@]}" "$s_url" -o "$tmp_sha" && expected_sha="$(_extract_sha256_from_file "$tmp_sha")"; then
+            if _run_curl_no_lock "${sha_curl_args[@]}" "$s_url" -o "$tmp_sha" && expected_sha="$(_extract_sha256_from_file "$tmp_sha")"; then
                 sha_dl_ok=1
                 break
             fi
@@ -3402,6 +3381,7 @@ uninstall_setip() {
             lock_held=1
         elif [ "${SETIP_FORCE:-0}" = "1" ]; then
             log_warn "获取并发锁超时，因 --force 继续卸载"
+            uninst_err=1
         else
             log_err "获取并发锁超时，已中止卸载（如需强制清理请加 --force）"
             return 1
@@ -3416,13 +3396,20 @@ uninstall_setip() {
                 if filtered="$(_filter_setip_cron_lines "$orig_bin_path" "$current")"; then
                     if _write_crontab_or_clear "$filtered" 1; then
                         log_ok "已移除 setip 定时任务"
+                    else
+                        log_err "写入 crontab 失败"
+                        uninst_err=1
                     fi
                 else
                     log_err "过滤 crontab 失败，已保留原 crontab"
+                    uninst_err=1
                 fi
             else
                 log_ok "已移除 setip 定时任务"
             fi
+        else
+            log_err "读取 crontab 失败"
+            uninst_err=1
         fi
     fi
 
@@ -3434,13 +3421,13 @@ uninstall_setip() {
             _run_no_lock_fd systemctl --no-ask-password reset-failed "setip-resume-${u_sfx}.timer" "setip-resume-${u_sfx}.service" >/dev/null 2>&1 || true
         done
     fi
-    cleanup_systemd_timers "$orig_systemd_dir" || true
+    cleanup_systemd_timers "$orig_systemd_dir" || uninst_err=1
     local unit_path="${orig_systemd_dir}/${SYSTEMD_UNIT}"
     if [ -f "$unit_path" ]; then
         if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
             _run_no_lock_fd systemctl --no-ask-password disable --now "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
         fi
-        rm -f -- "$unit_path"
+        rm -f -- "$unit_path" || uninst_err=1
         if [ "$SETIP_SKIP_SYSTEMD" != "1" ] && command -v systemctl >/dev/null 2>&1; then
             _run_no_lock_fd systemctl --no-ask-password daemon-reload >/dev/null 2>&1 || true
         fi
@@ -3503,7 +3490,7 @@ uninstall_setip() {
         done
     fi
 
-    if [ "$uninst_err" -ne 0 ] && [ "$force_uninstall" != "1" ]; then
+    if [ "$uninst_err" -ne 0 ]; then
         log_warn "setip 卸载已完成，但部分清理步骤发生异常（请核查上方告警）"
         return 1
     fi
@@ -3530,7 +3517,7 @@ setip v${SETIP_VERSION}
   setip pf-refresh                             刷新域名转发 DNS 解析
   setip fw <add|del|toggle|list> ...           非交互管理端口限制规则 [--replace|--apply|--force|--json]
   setip pf <add|del|toggle|list> ...           非交互管理端口转发规则 [--proto|--tport|--label|--geoip|--no-probe|--apply|--force|--json]
-  setip npm <add|del|toggle|list|cf-realip|clean-includes> [--replace|--no-enable|--clean-includes|--apply|--force|--json]
+  setip npm <add|del|toggle|list|clean-includes> [--replace|--no-enable|--clean-includes|--apply|--force|--json]
                                                非交互管理 NPM 规则与清理站点 include
   setip pause [fw|pf|all] [--minutes N]        应急暂停规则
   setip resume [fw|pf|all] [--if-expired]      恢复已暂停规则
