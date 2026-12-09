@@ -1,0 +1,133 @@
+package config
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestTOMLRoundTripAndSpecialChars(t *testing.T) {
+	cfg := Default()
+	cfg.General.Proxy = "http://user:p$(id)`w`\t@127.0.0.1:7890"
+	cfg.Firewall.ExtraAllow = []string{"203.0.113.5", "2001:db8::/32"}
+	cfg.FWRules = []FWRule{
+		{Regions: []string{"gx", "gd"}, Ports: []string{"443", "8000-8010"}, Enabled: true},
+		{Regions: []string{"china"}, Ports: []string{"22"}, Enabled: false},
+	}
+	cfg.PFRules = []PFRule{
+		{ListenPort: "40588", TargetHost: "192.168.5.14", TargetPort: "same", Proto: "both", Label: "int:123", Enabled: true},
+	}
+	cfg.NPMGroups = []NPMGroup{
+		{Name: "gx_gd", Regions: []string{"gx", "gd"}, Enabled: true},
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if got.General.Proxy != cfg.General.Proxy {
+		t.Fatalf("proxy roundtrip mismatch: got %q want %q", got.General.Proxy, cfg.General.Proxy)
+	}
+	if len(got.FWRules) != 2 || got.FWRules[0].Ports[1] != "8000-8010" || got.FWRules[1].Enabled {
+		t.Fatalf("fw_rules roundtrip mismatch: %+v", got.FWRules)
+	}
+	if len(got.PFRules) != 1 || got.PFRules[0].Label != "int:123" {
+		t.Fatalf("pf_rules roundtrip mismatch: %+v", got.PFRules)
+	}
+	if len(got.NPMGroups) != 1 || got.NPMGroups[0].Name != "gx_gd" {
+		t.Fatalf("npm_groups roundtrip mismatch: %+v", got.NPMGroups)
+	}
+}
+
+func TestConfigSemanticValidationWithExactKeyDiagnostics(t *testing.T) {
+	cases := []struct {
+		name      string
+		toml      string
+		wantSub   string
+	}{
+		{
+			name:    "unknown key with line number",
+			toml:    "schema_version = 3\n[firewall]\nbogus_flag = true\n",
+			wantSub: "firewall.bogus_flag",
+		},
+		{
+			name:    "invalid ipv6_mode",
+			toml:    "schema_version = 3\n[firewall]\nipv6_mode = \"maybe\"\n",
+			wantSub: "firewall.ipv6_mode",
+		},
+		{
+			name:    "invalid extra_allow",
+			toml:    "schema_version = 3\n[firewall]\nextra_allow = [\"not-an-ip\"]\n",
+			wantSub: "firewall.extra_allow",
+		},
+		{
+			name:    "invalid cron schedule",
+			toml:    "schema_version = 3\n[cron]\nschedule = \"99 99 99 99 99\"\n",
+			wantSub: "cron.schedule",
+		},
+		{
+			name:    "plaintext http base_url rejected",
+			toml:    "schema_version = 3\n[general]\nbase_url = \"http://evil.example/ip-data\"\n",
+			wantSub: "general.base_url",
+		},
+		{
+			name:    "reserved npm group name rejected",
+			toml:    "schema_version = 3\n[[npm_groups]]\nname = \"china\"\nregions = [\"gx\"]\nenabled = true\n",
+			wantSub: "npm_groups[0].name",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseTOML(tc.toml)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error %q does not mention %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestParseLegacyConfPureData(t *testing.T) {
+	legacy := `
+# legacy v2 geoip.conf
+ENABLE_FW="yes"
+LOCAL_ALLOW="yes"
+IPV6_MODE="drop"
+EXTRA_ALLOW="203.0.113.10 2001:db8::/32"
+PROXY="http://user:pass$(touch /tmp/pwned)@127.0.0.1:7890"
+ENABLE_NPM="yes"
+NPM_OUT_DIR="/opt/nginx/config/data/geoip"
+NPM_INCLUDE_PREFIX="/data/geoip"
+NPM_ALL_PROVINCES="yes"
+RULES=(
+  "gx,gd|443,8080|on"
+  "china|22|off"
+)
+PF_RULES=(
+  "40588|192.168.5.14|same|both|nas|on"
+)
+`
+	cfg, err := ParseLegacyConf(legacy)
+	if err != nil {
+		t.Fatalf("ParseLegacyConf failed: %v", err)
+	}
+	if !cfg.Firewall.Enabled || !cfg.NPM.Enabled {
+		t.Fatalf("expected fw & npm enabled")
+	}
+	if len(cfg.FWRules) != 2 || len(cfg.PFRules) != 1 {
+		t.Fatalf("unexpected rule counts: fw=%d pf=%d", len(cfg.FWRules), len(cfg.PFRules))
+	}
+	if cfg.FWRules[1].Enabled {
+		t.Fatalf("expected second fw rule disabled")
+	}
+	if !strings.Contains(cfg.General.Proxy, "$(touch /tmp/pwned)") {
+		t.Fatalf("expected literal proxy value preserved without execution, got %q", cfg.General.Proxy)
+	}
+}
