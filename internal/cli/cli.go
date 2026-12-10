@@ -24,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.2.8"
+const Version = "3.2.9"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -1884,7 +1884,8 @@ func (a *App) cmdNPM(ctx context.Context, args []string) int {
 			}
 		}
 		lock.Release()
-		return applySingleNPMWithChanged("add", changed, map[string]any{"group": name}, fmt.Sprintf("[OK] 已保存 NPM 组: %s.conf -> %s", name, region.FormatDisplay(regs)))
+		includePath := strings.TrimRight(cfg.NPM.IncludePrefix, "/") + "/" + name + ".conf"
+		return applySingleNPMWithChanged("add", changed, map[string]any{"group": name}, fmt.Sprintf("[OK] 已保存 NPM 组: %s.conf -> %s (include %s;)", name, region.FormatDisplay(regs), includePath))
 	case "edit":
 		if len(pos) < 2 {
 			a.failOut(jsonOut, "用法: setip npm edit <组名|序号> <地区> [--apply] [--json]")
@@ -1907,7 +1908,8 @@ func (a *App) cmdNPM(ctx context.Context, args []string) int {
 			return 1
 		}
 		lock.Release()
-		return applySingleNPM("edit", map[string]any{"group": name}, fmt.Sprintf("[OK] 已修改 NPM 组: %s.conf -> %s", name, region.FormatDisplay(regs)))
+		includePath := strings.TrimRight(cfg.NPM.IncludePrefix, "/") + "/" + name + ".conf"
+		return applySingleNPM("edit", map[string]any{"group": name}, fmt.Sprintf("[OK] 已修改 NPM 组: %s.conf -> %s (include %s;)", name, region.FormatDisplay(regs), includePath))
 	case "toggle":
 		if len(pos) < 1 {
 			a.failOut(jsonOut, "用法: setip npm toggle <组名|序号> [--apply] [--json]")

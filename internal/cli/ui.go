@@ -4,8 +4,47 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"strings"
+
+	"github.com/yellowdking/setip/internal/region"
 )
+
+func displayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		if r >= 0x1100 {
+			w += 2
+		} else {
+			w++
+		}
+	}
+	return w
+}
+
+func printRegionCheatSheet(out io.Writer) {
+	fmt.Fprintln(out, "可用地区（支持简称 / 序号 1-31 / 省名，逗号分隔；全国用 china）：")
+	items := make([]string, 0, len(region.Provinces)+1)
+	for _, p := range region.Provinces {
+		items = append(items, fmt.Sprintf("%d)%s(%s)", p.Num, p.Name, p.Short))
+	}
+	items = append(items, "china)全国")
+
+	const cols = 6
+	const cellWidth = 14
+	for i, cell := range items {
+		fmt.Fprint(out, cell)
+		if (i+1)%cols == 0 || i == len(items)-1 {
+			fmt.Fprintln(out)
+		} else {
+			pad := cellWidth - displayWidth(cell)
+			if pad < 1 {
+				pad = 1
+			}
+			fmt.Fprint(out, strings.Repeat(" ", pad))
+		}
+	}
+}
 
 func readMenuLine(r *bufio.Reader) (string, bool) {
 	line, err := r.ReadString('\n')
@@ -86,7 +125,8 @@ func (a *App) menuFW(ctx context.Context, r *bufio.Reader) {
 		}
 		switch c {
 		case "1":
-			fmt.Fprint(out, "地区 (如 gx,gd 或 china): ")
+			printRegionCheatSheet(out)
+			fmt.Fprint(out, "地区 (简称/序号/省名，逗号分隔，如 gx,gd 或 china): ")
 			reg, ok := readMenuLine(r)
 			if !ok || reg == "" {
 				continue
@@ -103,7 +143,8 @@ func (a *App) menuFW(ctx context.Context, r *bufio.Reader) {
 			if !ok || idx == "" {
 				continue
 			}
-			fmt.Fprint(out, "新地区: ")
+			printRegionCheatSheet(out)
+			fmt.Fprint(out, "新地区 (简称/序号/省名，逗号分隔): ")
 			reg, ok := readMenuLine(r)
 			if !ok || reg == "" {
 				continue
@@ -244,24 +285,26 @@ func (a *App) menuNPM(ctx context.Context, r *bufio.Reader) {
 		}
 		switch c {
 		case "1":
-			fmt.Fprint(out, "组名: ")
+			printRegionCheatSheet(out)
+			fmt.Fprint(out, "组名 (生成 <组名>.conf，如 gx_gd): ")
 			name, ok := readMenuLine(r)
 			if !ok || name == "" {
 				continue
 			}
-			fmt.Fprint(out, "地区: ")
+			fmt.Fprint(out, "地区 (简称/序号/省名，逗号分隔，如 gx,gd 或 19,20): ")
 			reg, ok := readMenuLine(r)
 			if !ok || reg == "" {
 				continue
 			}
 			_ = a.cmdNPM(ctx, []string{"add", name, reg, "--apply"})
 		case "2":
+			printRegionCheatSheet(out)
 			fmt.Fprint(out, "组名或序号: ")
 			target, ok := readMenuLine(r)
 			if !ok || target == "" {
 				continue
 			}
-			fmt.Fprint(out, "新地区: ")
+			fmt.Fprint(out, "新地区 (简称/序号/省名，逗号分隔): ")
 			reg, ok := readMenuLine(r)
 			if !ok || reg == "" {
 				continue

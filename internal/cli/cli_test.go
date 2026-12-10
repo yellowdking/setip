@@ -1015,3 +1015,30 @@ func TestRunInteractiveHeaderClean(t *testing.T) {
 		t.Fatalf("interactive status should omit raw data hash line:\n%s", got)
 	}
 }
+
+func TestInteractiveMenuPrintsRegionCheatSheetAndNPMIncludeHint(t *testing.T) {
+	app, outBuf, errBuf := newTestApp(t)
+	app.Stdin = strings.NewReader("3\n1\ndemo_grp\n19,20\n3\ndemo_grp\n0\n0\n")
+
+	if rc := app.RunInteractive(context.Background()); rc != 0 {
+		t.Fatalf("RunInteractive failed: rc=%d out=%s err=%s", rc, outBuf.String(), errBuf.String())
+	}
+	got := outBuf.String()
+	for _, want := range []string{
+		"1)北京(bj)",
+		"20)广西(gx)",
+		"31)新疆(xj)",
+		"china)全国",
+		"组名 (生成 <组名>.conf，如 gx_gd):",
+		"include /data/geoip/demo_grp.conf;",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected interactive NPM output to contain %q, got:\n%s\nerr:\n%s", want, got, errBuf.String())
+		}
+	}
+	for _, banned := range []string{"(tw)", "(hk)", "(mo)", "(cn)"} {
+		if strings.Contains(got, banned) {
+			t.Fatalf("cheat sheet must not contain removed region %q:\n%s", banned, got)
+		}
+	}
+}
