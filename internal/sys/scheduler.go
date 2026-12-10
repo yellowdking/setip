@@ -22,18 +22,9 @@ const (
 	CronTagPF    = "# setip-pf-dns-refresh"
 )
 
-// SyncBootService atomically writes or removes setip-geoip.service and enables it when systemd is active.
-func SyncBootService(ctx context.Context, paths state.Paths, needBoot bool) error {
-	unitPath := filepath.Join(paths.SystemdDir, UnitBoot)
-	if !needBoot {
-		if _, err := os.Stat(unitPath); err == nil {
-			_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "disable", UnitBoot).Run()
-			_ = os.Remove(unitPath)
-			_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "daemon-reload").Run()
-		}
-		return nil
-	}
-	content := fmt.Sprintf(`[Unit]
+// BootUnitContent returns the canonical systemd unit content for setip-geoip.service.
+func BootUnitContent(binPath string) string {
+	return fmt.Sprintf(`[Unit]
 Description=setip GeoIP Firewall & Port Forwarding
 After=network-online.target
 Wants=network-online.target
@@ -45,7 +36,44 @@ RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
-`, paths.BinPath)
+`, binPath)
+}
+
+// BootServiceMatchesReality reports whether the on-disk systemd boot unit (and enablement when using /etc/systemd/system) matches needBoot.
+func BootServiceMatchesReality(paths state.Paths, needBoot bool) bool {
+	unitPath := filepath.Join(paths.SystemdDir, UnitBoot)
+	fi, err := os.Lstat(unitPath)
+	if !needBoot {
+		return os.IsNotExist(err)
+	}
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return false
+	}
+	raw, err := os.ReadFile(unitPath)
+	if err != nil || string(raw) != BootUnitContent(paths.BinPath) {
+		return false
+	}
+	if paths.SystemdDir == "/etc/systemd/system" && hasSystemd() {
+		out, err := exec.Command("systemctl", "--no-ask-password", "is-enabled", UnitBoot).Output()
+		if err != nil || strings.TrimSpace(string(out)) != "enabled" {
+			return false
+		}
+	}
+	return true
+}
+
+// SyncBootService atomically writes or removes setip-geoip.service and enables it when systemd is active.
+func SyncBootService(ctx context.Context, paths state.Paths, needBoot bool) error {
+	unitPath := filepath.Join(paths.SystemdDir, UnitBoot)
+	if !needBoot {
+		if _, err := os.Stat(unitPath); err == nil {
+			_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "disable", UnitBoot).Run()
+			_ = os.Remove(unitPath)
+			_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "daemon-reload").Run()
+		}
+		return nil
+	}
+	content := BootUnitContent(paths.BinPath)
 	if err := state.AtomicWriteFile(unitPath, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("写入 %s 失败: %w", UnitBoot, err)
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,9 @@ import (
 
 	"github.com/yellowdking/setip/internal/config"
 )
+
+// ErrLockTimeout is returned when AcquireLock cannot obtain the flock before timeout.
+var ErrLockTimeout = errors.New("lock timeout")
 
 // AppliedState is persisted atomically in /opt/geoip/state.json.
 type AppliedState struct {

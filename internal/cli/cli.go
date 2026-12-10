@@ -24,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.2.0"
+const Version = "3.2.1"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -40,8 +40,9 @@ type appOps struct {
 	disableCompat    func(ctx context.Context, sysctlDir string) error
 	cleanupStaleUDP  func(ctx context.Context, staleIPs []string)
 	deployNPM        func(ctx context.Context, cfg *config.Config, genDir string) (bool, npm.CleanResult, error)
-	syncBoot         func(ctx context.Context, paths state.Paths, needBoot bool) error
-	syncScheduler    func(ctx context.Context, cfg *config.Config, paths state.Paths) error
+	syncBoot           func(ctx context.Context, paths state.Paths, needBoot bool) error
+	bootMatchesReality func(paths state.Paths, needBoot bool) bool
+	syncScheduler      func(ctx context.Context, cfg *config.Config, paths state.Paths) error
 	detectSSHPorts   func() []int
 	spawnWatchdog    func(timeoutSec int, hadPrev bool, token string) error
 	spawnPauseResume func(target string, until int64) error
@@ -63,8 +64,9 @@ func defaultAppOps(paths state.Paths) appOps {
 		disableCompat:    fw.DisableForwardCompat,
 		cleanupStaleUDP:  fw.CleanupStaleUDPConntrack,
 		deployNPM:        npm.DeployConfs,
-		syncBoot:         sys.SyncBootService,
-		syncScheduler:    sys.SyncScheduler,
+		syncBoot:           sys.SyncBootService,
+		bootMatchesReality: sys.BootServiceMatchesReality,
+		syncScheduler:      sys.SyncScheduler,
 		detectSSHPorts:   fw.DetectSSHPorts,
 		spawnWatchdog: func(timeoutSec int, hadPrev bool, token string) error {
 			hp := "0"
@@ -203,6 +205,9 @@ func (a *App) getOps() appOps {
 	}
 	if o.syncBoot == nil {
 		o.syncBoot = d.syncBoot
+	}
+	if o.bootMatchesReality == nil {
+		o.bootMatchesReality = d.bootMatchesReality
 	}
 	if o.syncScheduler == nil {
 		o.syncScheduler = d.syncScheduler
@@ -841,7 +846,7 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 	schedHash := state.ComputeSchedulerHash(cfg, a.Paths.BinPath)
 	stateDirty := false
 	needBoot := (cfg.Firewall.Enabled && len(cfg.FWRules) > 0) || (cfg.Forward.Enabled && len(cfg.PFRules) > 0)
-	if opts.Force || st.BootHash != bootHash {
+	if opts.Force || st.BootHash != bootHash || !ops.bootMatchesReality(a.Paths, needBoot) {
 		if err := ops.syncBoot(ctx, a.Paths, needBoot); err != nil {
 			if !opts.Quiet {
 				fmt.Fprintf(a.stderr(), "[WARN] 同步开机服务失败: %v\n", err)
@@ -1190,6 +1195,15 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 	} else {
 		checks = append(checks, check{"ip_cache", "ok", "IP 缓存", "正常"})
 	}
+	ops := a.getOps()
+	needBoot := (cfg.Firewall.Enabled && len(cfg.FWRules) > 0) || (cfg.Forward.Enabled && len(cfg.PFRules) > 0)
+	if needBoot {
+		if ops.bootMatchesReality(a.Paths, true) {
+			checks = append(checks, check{"boot_service", "ok", "开机自启", "正常"})
+		} else {
+			checks = append(checks, check{"boot_service", "warn", "开机自启", "服务缺失或未启用（可运行 setip apply 修复）"})
+		}
+	}
 	type probe struct {
 		ListenPort string `json:"lport"`
 		TargetHost string `json:"thost"`
@@ -1197,7 +1211,6 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 		LatencyMs  int64  `json:"latency_ms"`
 	}
 	probes := []probe{}
-	ops := a.getOps()
 	resolved, _, _, _ := ops.resolvePFTargets(ctx, cfg, a.Paths.PFDNSState)
 	for i, r := range cfg.PFRules {
 		if !r.Enabled {

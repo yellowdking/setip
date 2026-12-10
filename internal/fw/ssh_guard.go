@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -202,8 +203,11 @@ func MarkerContentHash(raw []byte) string {
 }
 
 var (
-	watchdogApplyNFT = ApplyNFTAtomic
-	watchdogClearNFT = ClearNFTTable
+	watchdogApplyNFT          = ApplyNFTAtomic
+	watchdogClearNFT          = ClearNFTTable
+	watchdogAcquireLock       = state.AcquireLock
+	watchdogLockSlice         = 10 * time.Second
+	watchdogLockRetryInterval = 2 * time.Second
 )
 
 func appendWatchdogLog(logFile, msg string) {
@@ -251,9 +255,38 @@ func RunSSHWatchdogDuration(ctx context.Context, unconfirmedFile, prevSnapFile, 
 	if strings.TrimSpace(lockFile) == "" {
 		return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚失败: 缺少 lockFile 参数"))
 	}
-	lk, err := state.AcquireLock(lockFile, false, 15*time.Second)
-	if err != nil {
-		return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚获取互斥锁失败: %w", err))
+	var lk *state.FileLock
+	retryLogged := false
+	for {
+		var lErr error
+		lk, lErr = watchdogAcquireLock(lockFile, false, watchdogLockSlice)
+		if lErr == nil {
+			break
+		}
+		if !errors.Is(lErr, state.ErrLockTimeout) {
+			return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚获取互斥锁失败: %w", lErr))
+		}
+		// Read-only peek on lock timeout: never remove markers or snapshots outside the lock.
+		if rawPeek, pErr := os.ReadFile(unconfirmedFile); pErr != nil {
+			if os.IsNotExist(pErr) {
+				appendWatchdogLog(logFile, "skip rollback: marker already removed while waiting for lock")
+				return nil
+			}
+		} else if expectedToken != "" && MarkerContentHash(rawPeek) != expectedToken {
+			appendWatchdogLog(logFile, "skip rollback: marker generation mismatch while waiting for lock")
+			return nil
+		}
+		if !retryLogged {
+			appendWatchdogLog(logFile, "[WARN] 获取回滚锁超时，持续重试中: "+lErr.Error())
+			retryLogged = true
+		}
+		rt := time.NewTimer(watchdogLockRetryInterval)
+		select {
+		case <-ctx.Done():
+			rt.Stop()
+			return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚等待互斥锁被取消: %w", ctx.Err()))
+		case <-rt.C:
+		}
 	}
 	defer lk.Release()
 

@@ -3,9 +3,12 @@ package fw
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -230,30 +233,206 @@ func TestSSHWatchdogGenerationMismatchAndConcurrentConfirmLock(t *testing.T) {
 		t.Fatalf("expected generation mismatch logged to watchdog.log, got %v %q", err, string(lb))
 	}
 
-	// Concurrent confirm holding exclusive lock removes unconfirmedFile before releasing lock;
+	// Concurrent confirm holding exclusive flock removes unconfirmedFile before releasing lock;
 	// watchdog fires during lock hold and must skip rollback once lock is acquired.
-	markerRaw := []byte(`{"nonce":"concurrent"}`)
+	t.Run("flock_concurrent_confirm", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("flock contention test runs on Unix/Linux")
+		}
+		markerRaw := []byte(`{"nonce":"concurrent"}`)
+		_ = os.WriteFile(unconf, markerRaw, 0o600)
+		_ = os.WriteFile(prevSnap, []byte("table inet setip_geoip {}\n"), 0o600)
+		lk, err := state.AcquireLock(lockFile, false, 5*time.Second)
+		if err != nil {
+			t.Fatalf("AcquireLock failed: %v", err)
+		}
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, lockFile, stateFile, MarkerContentHash(markerRaw), true, 10*time.Millisecond)
+		}()
+		time.Sleep(40 * time.Millisecond)
+		if rolledBack {
+			t.Fatalf("watchdog must NOT roll back while confirm holds lock")
+		}
+		_ = os.Remove(unconf)
+		lk.Release()
+		if err := <-doneCh; err != nil {
+			t.Fatalf("expected clean exit after concurrent confirm, got %v", err)
+		}
+		if rolledBack {
+			t.Fatalf("watchdog must NOT roll back after confirm removed marker under lock")
+		}
+	})
+}
+
+func TestSSHWatchdogRetriesOnLockTimeoutThenRollsBack(t *testing.T) {
+	origApply := watchdogApplyNFT
+	origAcq := watchdogAcquireLock
+	origSlice := watchdogLockSlice
+	origInterval := watchdogLockRetryInterval
+	t.Cleanup(func() {
+		watchdogApplyNFT = origApply
+		watchdogAcquireLock = origAcq
+		watchdogLockSlice = origSlice
+		watchdogLockRetryInterval = origInterval
+	})
+
+	watchdogLockSlice = 5 * time.Millisecond
+	watchdogLockRetryInterval = 5 * time.Millisecond
+
+	var attempts atomic.Int32
+	watchdogAcquireLock = func(lockPath string, shared bool, timeout time.Duration) (*state.FileLock, error) {
+		if attempts.Add(1) < 3 {
+			return nil, fmt.Errorf("busy: %w", state.ErrLockTimeout)
+		}
+		return state.AcquireLock(lockPath, shared, timeout)
+	}
+	var rolledBack atomic.Bool
+	watchdogApplyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		rolledBack.Store(true)
+		return nil
+	}
+
+	dir := t.TempDir()
+	unconf := filepath.Join(dir, ".fw_unconfirmed")
+	prevSnap := filepath.Join(dir, ".fw_prev.nft")
+	rulesNFT := filepath.Join(dir, "fw-rules.nft")
+	logFile := filepath.Join(dir, "watchdog.log")
+	rbErrFile := filepath.Join(dir, ".fw_rollback_err")
+	lockFile := filepath.Join(dir, ".setip.lock")
+	stateFile := filepath.Join(dir, "state.json")
+
+	_ = state.SaveApplied(stateFile, state.AppliedState{
+		FWHash:        "fw1",
+		SSHPolicyHash: "ssh1",
+	})
+	markerRaw := []byte(`{"nonce":"retry1"}`)
 	_ = os.WriteFile(unconf, markerRaw, 0o600)
 	_ = os.WriteFile(prevSnap, []byte("table inet setip_geoip {}\n"), 0o600)
-	lk, err := state.AcquireLock(lockFile, false, 5*time.Second)
-	if err != nil {
-		t.Fatalf("AcquireLock failed: %v", err)
+
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, lockFile, stateFile, MarkerContentHash(markerRaw), true, 2*time.Millisecond); err != nil {
+		t.Fatalf("expected watchdog retry to succeed on 3rd lock attempt, got %v", err)
 	}
-	doneCh := make(chan error, 1)
-	go func() {
-		doneCh <- RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, lockFile, stateFile, MarkerContentHash(markerRaw), true, 10*time.Millisecond)
-	}()
-	time.Sleep(40 * time.Millisecond)
-	if rolledBack {
-		t.Fatalf("watchdog must NOT roll back while confirm holds lock")
+	if !rolledBack.Load() || attempts.Load() != 3 {
+		t.Fatalf("expected rollback=true after 3 attempts, got rollback=%v attempts=%d", rolledBack.Load(), attempts.Load())
 	}
-	_ = os.Remove(unconf)
-	lk.Release()
-	if err := <-doneCh; err != nil {
-		t.Fatalf("expected clean exit after concurrent confirm, got %v", err)
+	if _, err := os.Stat(unconf); !os.IsNotExist(err) {
+		t.Fatalf("expected marker removed after delayed rollback")
 	}
-	if rolledBack {
-		t.Fatalf("watchdog must NOT roll back after confirm removed marker under lock")
+	stAfter, _ := state.LoadApplied(stateFile)
+	if stAfter.FWHash != "" || stAfter.SSHPolicyHash != "" {
+		t.Fatalf("expected dirty FW state after delayed rollback, got %+v", stAfter)
+	}
+	if lb, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(lb), "持续重试中") {
+		t.Fatalf("expected retry warning in watchdog.log, got %v %q", err, string(lb))
+	}
+}
+
+func TestSSHWatchdogLockRetryExitsEarlyWhenConfirmedOrSuperseded(t *testing.T) {
+	origApply := watchdogApplyNFT
+	origAcq := watchdogAcquireLock
+	origSlice := watchdogLockSlice
+	origInterval := watchdogLockRetryInterval
+	t.Cleanup(func() {
+		watchdogApplyNFT = origApply
+		watchdogAcquireLock = origAcq
+		watchdogLockSlice = origSlice
+		watchdogLockRetryInterval = origInterval
+	})
+
+	watchdogLockSlice = 5 * time.Millisecond
+	watchdogLockRetryInterval = 5 * time.Millisecond
+
+	var rolledBack atomic.Bool
+	watchdogApplyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		rolledBack.Store(true)
+		return nil
+	}
+
+	// Subcase A: marker deleted (confirmed) while lock keeps timing out -> exit nil without removing prevSnap outside lock
+	var calls atomic.Int32
+	dir := t.TempDir()
+	unconf := filepath.Join(dir, ".fw_unconfirmed")
+	prevSnap := filepath.Join(dir, ".fw_prev.nft")
+	rulesNFT := filepath.Join(dir, "fw-rules.nft")
+	logFile := filepath.Join(dir, "watchdog.log")
+	rbErrFile := filepath.Join(dir, ".fw_rollback_err")
+	lockFile := filepath.Join(dir, ".setip.lock")
+	stateFile := filepath.Join(dir, "state.json")
+
+	markerRaw := []byte(`{"nonce":"gen1"}`)
+	_ = os.WriteFile(unconf, markerRaw, 0o600)
+	_ = os.WriteFile(prevSnap, []byte("table inet setip_geoip {}\n"), 0o600)
+
+	watchdogAcquireLock = func(lockPath string, shared bool, timeout time.Duration) (*state.FileLock, error) {
+		if calls.Add(1) == 2 {
+			_ = os.Remove(unconf)
+		}
+		return nil, fmt.Errorf("busy: %w", state.ErrLockTimeout)
+	}
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, lockFile, stateFile, MarkerContentHash(markerRaw), true, 2*time.Millisecond); err != nil {
+		t.Fatalf("expected early clean exit on confirm during retry, got %v", err)
+	}
+	if rolledBack.Load() {
+		t.Fatalf("must not roll back after marker confirmed")
+	}
+	if _, err := os.Stat(prevSnap); err != nil {
+		t.Fatalf("watchdog must NOT delete prevSnap outside lock: %v", err)
+	}
+
+	// Subcase B: marker overwritten by gen2 while lock keeps timing out -> exit nil without touching gen2 files
+	calls.Store(0)
+	_ = os.WriteFile(unconf, markerRaw, 0o600)
+	watchdogAcquireLock = func(lockPath string, shared bool, timeout time.Duration) (*state.FileLock, error) {
+		if calls.Add(1) == 2 {
+			_ = os.WriteFile(unconf, []byte(`{"nonce":"gen2"}`), 0o600)
+		}
+		return nil, fmt.Errorf("busy: %w", state.ErrLockTimeout)
+	}
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, lockFile, stateFile, MarkerContentHash(markerRaw), true, 2*time.Millisecond); err != nil {
+		t.Fatalf("expected early clean exit on superseded marker during retry, got %v", err)
+	}
+	if rolledBack.Load() {
+		t.Fatalf("must not roll back after marker superseded")
+	}
+	if _, err := os.Stat(unconf); err != nil {
+		t.Fatalf("gen2 marker must remain untouched: %v", err)
+	}
+}
+
+func TestSSHWatchdogLockFatalErrorFailsClosedImmediately(t *testing.T) {
+	origAcq := watchdogAcquireLock
+	t.Cleanup(func() { watchdogAcquireLock = origAcq })
+
+	var calls atomic.Int32
+	watchdogAcquireLock = func(lockPath string, shared bool, timeout time.Duration) (*state.FileLock, error) {
+		calls.Add(1)
+		return nil, errors.New("permission denied")
+	}
+
+	dir := t.TempDir()
+	unconf := filepath.Join(dir, ".fw_unconfirmed")
+	prevSnap := filepath.Join(dir, ".fw_prev.nft")
+	rulesNFT := filepath.Join(dir, "fw-rules.nft")
+	logFile := filepath.Join(dir, "watchdog.log")
+	rbErrFile := filepath.Join(dir, ".fw_rollback_err")
+	lockFile := filepath.Join(dir, ".setip.lock")
+	stateFile := filepath.Join(dir, "state.json")
+
+	markerRaw := []byte(`{"nonce":"fatal"}`)
+	_ = os.WriteFile(unconf, markerRaw, 0o600)
+
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, lockFile, stateFile, MarkerContentHash(markerRaw), false, 2*time.Millisecond); err == nil {
+		t.Fatalf("expected non-timeout lock error to fail immediately")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected single lock attempt on non-timeout fatal error, got %d", calls.Load())
+	}
+	if _, err := os.Stat(unconf); err != nil {
+		t.Fatalf("marker must be preserved on lock error: %v", err)
+	}
+	if b, err := os.ReadFile(rbErrFile); err != nil || !strings.Contains(string(b), "permission denied") {
+		t.Fatalf("expected rollbackErrFile to record lock error, got %v %q", err, string(b))
 	}
 }
 

@@ -1,6 +1,7 @@
 package npm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -545,6 +546,16 @@ func writePreservingMeta(path string, data []byte, fi os.FileInfo) error {
 
 var lookPathForNPMDB = exec.LookPath
 
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // stripIncludesInNPMDB uses python3's built-in sqlite3 module with row-level CAS to clean advanced_config and proxy_host.locations.
 func stripIncludesInNPMDB(ctx context.Context, dbPath string, validDirs, targets map[string]bool) ([]dbRowChange, error) {
 	py, err := lookPathForNPMDB("python3")
@@ -592,26 +603,47 @@ print(json.dumps(out))
 	var changes []dbRowChange
 	for _, r := range rows {
 		if r.Column == "locations" {
-			var locs []map[string]any
-			if err := json.Unmarshal([]byte(r.Val), &locs); err != nil {
-				return nil, fmt.Errorf("解析 NPM proxy_host id=%d locations JSON 失败: %w", r.ID, err)
+			var rawElems []json.RawMessage
+			if err := json.Unmarshal([]byte(r.Val), &rawElems); err != nil || rawElems == nil {
+				return nil, fmt.Errorf("解析 NPM proxy_host id=%d locations JSON 失败: %v", r.ID, err)
 			}
 			locChanged := false
-			for i, loc := range locs {
-				adv, ok := loc["advanced_config"].(string)
-				if !ok || strings.TrimSpace(adv) == "" {
+			for i, rawElem := range rawElems {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(rawElem, &obj); err != nil || obj == nil {
+					return nil, fmt.Errorf("解析 NPM proxy_host id=%d locations[%d] JSON 对象失败: %v", r.ID, i, err)
+				}
+				rawAdv, ok := obj["advanced_config"]
+				if !ok || bytes.Equal(bytes.TrimSpace(rawAdv), []byte("null")) {
+					continue
+				}
+				var adv string
+				if err := json.Unmarshal(rawAdv, &adv); err != nil {
+					return nil, fmt.Errorf("解析 NPM proxy_host id=%d locations[%d].advanced_config 失败: %w", r.ID, i, err)
+				}
+				if strings.TrimSpace(adv) == "" {
 					continue
 				}
 				cleaned, matches := StripIncludes(adv, validDirs, targets)
-				if len(matches) > 0 {
-					locs[i]["advanced_config"] = cleaned
-					locChanged = true
+				if len(matches) == 0 {
+					continue
 				}
+				encodedAdv, err := marshalJSONNoEscape(cleaned)
+				if err != nil {
+					return nil, err
+				}
+				obj["advanced_config"] = json.RawMessage(encodedAdv)
+				encodedObj, err := marshalJSONNoEscape(obj)
+				if err != nil {
+					return nil, err
+				}
+				rawElems[i] = json.RawMessage(encodedObj)
+				locChanged = true
 			}
 			if !locChanged {
 				continue
 			}
-			newBytes, err := json.Marshal(locs)
+			newBytes, err := marshalJSONNoEscape(rawElems)
 			if err != nil {
 				return nil, err
 			}

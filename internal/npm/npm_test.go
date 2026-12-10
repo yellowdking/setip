@@ -194,8 +194,8 @@ conn = sqlite3.connect(sys.argv[1])
 cur = conn.cursor()
 cur.execute("CREATE TABLE proxy_host (id INTEGER PRIMARY KEY, advanced_config TEXT, locations TEXT)")
 locs = json.dumps([
-    {"path": "/api", "advanced_config": "include /data/geoip/gx_old.conf;\nproxy_pass http://app;\n"},
-    {"path": "/keep", "advanced_config": "include /data/geoip/china.conf;\n"}
+    {"id": 9007199254740993, "path": "/api", "advanced_config": "include /data/geoip/gx_old.conf;\nproxy_pass http://app/?a=1&b=2;\n# <tag>"},
+    {"id": 9007199254740995, "path": "/keep", "advanced_config": "include /data/geoip/china.conf;\n"}
 ])
 cur.execute("INSERT INTO proxy_host (id, advanced_config, locations) VALUES (1, '', ?)", (locs,))
 conn.commit()
@@ -216,6 +216,11 @@ conn.close()
 	}
 	if strings.Contains(changes[0].NewVal, "gx_old.conf") || !strings.Contains(changes[0].NewVal, "china.conf") || !strings.Contains(changes[0].NewVal, "proxy_pass") {
 		t.Fatalf("unexpected cleaned locations payload: %s", changes[0].NewVal)
+	}
+	for _, want := range []string{"9007199254740993", "9007199254740995", "a=1&b=2", "<tag>"} {
+		if !strings.Contains(changes[0].NewVal, want) {
+			t.Fatalf("expected %q preserved verbatim without precision loss or HTML escaping in %s", want, changes[0].NewVal)
+		}
 	}
 
 	// Clean revert succeeds while DB row still matches NewVal

@@ -50,7 +50,7 @@ func AcquireLock(lockPath string, shared bool, timeout time.Duration) (*FileLock
 		}
 		if time.Now().After(deadline) {
 			_ = f.Close()
-			return nil, fmt.Errorf("获取并发锁超时 (%s): %s", timeout, lockPath)
+			return nil, fmt.Errorf("获取并发锁超时 (%s): %s: %w", timeout, lockPath, ErrLockTimeout)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
