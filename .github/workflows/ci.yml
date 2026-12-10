@@ -85,6 +85,22 @@ jobs:
           EOF
           sudo nft -c -f "$TMPD/fw.nft"
 
+          cat > "$TMPD/pf.nft" << 'EOF'
+          table ip setip_forward
+          delete table ip setip_forward
+          table ip setip_forward {
+              chain prerouting {
+                  type nat hook prerouting priority dstnat; policy accept;
+                  tcp dport 40588 meta mark set meta mark & 0x0000ffff | 0x5e710000 ct mark set meta mark counter dnat to 192.168.5.14:40588
+              }
+              chain postrouting {
+                  type nat hook postrouting priority srcnat; policy accept;
+                  ct mark & 0xffff0000 == 0x5e710000 counter masquerade
+              }
+          }
+          EOF
+          sudo nft -c -f "$TMPD/pf.nft"
+
           # Verify Nginx allow/deny conf syntax with real nginx -t
           mkdir -p "$TMPD/nginx"
           cat > "$TMPD/nginx/gx.conf" << 'EOF'

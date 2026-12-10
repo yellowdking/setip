@@ -19,9 +19,10 @@ import (
 
 const (
 	FWTable       = "setip_geoip"
-	PFTable       = "setip_forward"
-	PFConnmark    = "0x5e710000"
-	PFConnmarkMsk = "0xffff0000"
+	PFTable           = "setip_forward"
+	PFConnmark        = "0x5e710000"
+	PFConnmarkMsk     = "0xffff0000"
+	PFConnmarkClearMs = "0x0000ffff"
 )
 
 var localV4CIDRs = []string{
@@ -188,8 +189,8 @@ func GeneratePFRuleset(cfg *config.Config, resolved map[int]string) (string, int
 		isRange := strings.Contains(r.ListenPort, "-")
 		for _, proto := range protos {
 			if isRange && strings.EqualFold(r.TargetPort, "same") {
-				fmt.Fprintf(&b, "        %s dport %s meta mark set mark & ~%s | %s ct mark set mark counter dnat to %s\n",
-					proto, r.ListenPort, PFConnmarkMsk, PFConnmark, tip)
+				fmt.Fprintf(&b, "        %s dport %s meta mark set meta mark & %s | %s ct mark set meta mark counter dnat to %s\n",
+					proto, r.ListenPort, PFConnmarkClearMs, PFConnmark, tip)
 			} else if isRange {
 				ls, le, _ := config.ValidatePortOrRange(r.ListenPort)
 				ts, te, _ := config.ValidatePortOrRange(r.TargetPort)
@@ -200,15 +201,15 @@ func GeneratePFRuleset(cfg *config.Config, resolved map[int]string) (string, int
 				for p := 0; p <= le-ls; p++ {
 					pairs = append(pairs, fmt.Sprintf("%d : %d", ls+p, ts+p))
 				}
-				fmt.Fprintf(&b, "        %s dport %s meta mark set mark & ~%s | %s ct mark set mark counter dnat ip to %s : %s dport map { %s }\n",
-					proto, r.ListenPort, PFConnmarkMsk, PFConnmark, tip, proto, strings.Join(pairs, ", "))
+				fmt.Fprintf(&b, "        %s dport %s meta mark set meta mark & %s | %s ct mark set meta mark counter dnat ip to %s : %s dport map { %s }\n",
+					proto, r.ListenPort, PFConnmarkClearMs, PFConnmark, tip, proto, strings.Join(pairs, ", "))
 			} else {
 				tp := r.TargetPort
 				if strings.EqualFold(tp, "same") {
 					tp = r.ListenPort
 				}
-				fmt.Fprintf(&b, "        %s dport %s meta mark set mark & ~%s | %s ct mark set mark counter dnat to %s:%s\n",
-					proto, r.ListenPort, PFConnmarkMsk, PFConnmark, tip, tp)
+				fmt.Fprintf(&b, "        %s dport %s meta mark set meta mark & %s | %s ct mark set meta mark counter dnat to %s:%s\n",
+					proto, r.ListenPort, PFConnmarkClearMs, PFConnmark, tip, tp)
 			}
 		}
 	}

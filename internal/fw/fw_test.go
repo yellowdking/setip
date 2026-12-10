@@ -41,7 +41,10 @@ func TestGenerateFWAndPFRuleset(t *testing.T) {
 	if err != nil || pn != 1 {
 		t.Fatalf("GeneratePFRuleset failed: n=%d err=%v", pn, err)
 	}
-	if !strings.Contains(pfText, "dnat to 192.168.5.14:40588") || !strings.Contains(pfText, "masquerade") {
+	if !strings.Contains(pfText, "dnat to 192.168.5.14:40588") ||
+		!strings.Contains(pfText, "meta mark set meta mark & 0x0000ffff | 0x5e710000 ct mark set meta mark") ||
+		strings.Contains(pfText, "~0x") ||
+		!strings.Contains(pfText, "masquerade") {
 		t.Fatalf("unexpected pf ruleset:\n%s", pfText)
 	}
 }
