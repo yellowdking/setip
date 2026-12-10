@@ -24,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.2.6"
+const Version = "3.2.7"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -262,6 +262,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdApply(ctx, args[1:], false)
 	case "update":
 		return a.cmdApply(ctx, args[1:], true)
+	case "upgrade":
+		return a.cmdUpgrade(ctx, args[1:])
 	case "confirm":
 		return a.cmdConfirm(args[1:])
 	case "pf-refresh":
@@ -301,6 +303,7 @@ func (a *App) printHelp() {
   setip                                       进入交互菜单
   setip apply [--fw|--pf|--npm] [--refresh] [--strict-refresh] [--force] [--json]
   setip update [--strict-refresh] [--json]    联网更新 IP 库并同步规则
+  setip upgrade [--check] [--force] [--json]  检查并更新 setip 程序
   setip confirm [--json]                      确认涉及 SSH 端口的防火墙变更
   setip pf-refresh [--json]                   刷新端口转发域名解析
   setip status [--json]                       查看当前状态

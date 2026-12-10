@@ -307,8 +307,8 @@ func (a *App) menuApply(ctx context.Context, r *bufio.Reader) {
 
 func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) {
 	out := a.stdout()
-	fmt.Fprintln(out, "\n  1) 暂停  2) 恢复  3) 迁移旧配置  0) 返回")
-	fmt.Fprint(out, "请选择 [0-3]: ")
+	fmt.Fprintln(out, "\n  1) 暂停  2) 恢复  3) 迁移旧配置  4) 更新程序  0) 返回")
+	fmt.Fprint(out, "请选择 [0-4]: ")
 	c, ok := readMenuLine(r)
 	if !ok {
 		return
@@ -345,5 +345,7 @@ func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) {
 		_ = a.cmdResume(ctx, []string{t})
 	case "3":
 		_ = a.cmdMigrate(nil)
+	case "4":
+		_ = a.cmdUpgrade(ctx, nil)
 	}
 }
