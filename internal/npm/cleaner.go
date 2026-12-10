@@ -257,20 +257,23 @@ func collectSiteConfFiles(rt string, outDir string, nativeInst *NativeInstance) 
 }
 
 type fileBackup struct {
-	path string
-	orig []byte
-	mode os.FileMode
+	path       string
+	orig       []byte
+	mode       os.FileMode
+	isSymlink  bool
+	linkTarget string
 }
 
 type dbRowChange struct {
 	Table  string `json:"table"`
+	Column string `json:"column"`
 	ID     int64  `json:"id"`
 	OldVal string `json:"old_val"`
 	NewVal string `json:"new_val"`
 }
 
 // RemoveCustomGroupConfs safely removes custom group .conf files using the exact transactional order:
-// 1. Guard against deleting preset files (china, cn, 34 provinces).
+// 1. Guard against deleting preset files (china, 31 provinces).
 // 2. Strip matching include statements from site .conf files + NPM SQLite DB (row-level CAS).
 // 3. Validate (nginx -t) & reload Nginx.
 // 4. Delete managed custom .conf files ONLY after reload succeeds.
@@ -299,7 +302,11 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 		p := filepath.Join(cfg.NPM.OutDir, fname)
 		if fi, err := os.Lstat(p); err == nil {
 			if fi.Mode()&os.ModeSymlink != 0 {
-				return res, fmt.Errorf("拒绝删除符号链接文件: %s", p)
+				if !isStaleManagedSymlink(p) {
+					return res, fmt.Errorf("拒绝删除非受管符号链接文件: %s", p)
+				}
+				confPaths = append(confPaths, p)
+				continue
 			}
 			if !fi.Mode().IsRegular() {
 				return res, fmt.Errorf("拒绝删除非常规文件: %s", p)
@@ -316,7 +323,7 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 		return res, nil
 	}
 
-	rt, ct, nativeInst, err := ResolveRuntimeInstance(ctx, cfg)
+	rt, ct, nativeInst, err := resolveRuntimeInst(ctx, cfg)
 	if err != nil {
 		return res, err
 	}
@@ -408,7 +415,7 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 
 	// Step 3: nginx -t -> reload (only if we modified site configs or DB or are about to delete active confs)
 	if len(backups) > 0 || len(dbChanges) > 0 || len(confPaths) > 0 {
-		if err := testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix); err != nil {
+		if err := testAndReloadNginxInstFn(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix); err != nil {
 			if rbErr := rollbackAll(); rbErr != nil {
 				return res, fmt.Errorf("清理引用后 Nginx 校验/重载失败 (%v)，且回滚失败: %v", err, rbErr)
 			}
@@ -416,10 +423,17 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 		}
 	}
 
-	// Step 4: Only AFTER reload succeeds, delete managed custom .conf files
+	// Step 4: Only AFTER reload succeeds, delete managed custom .conf files (or unlink stale symlinks only)
 	rollbackRemoved := func(items []fileBackup) error {
 		var errs []string
 		for _, rb := range items {
+			if rb.isSymlink {
+				_ = os.Remove(rb.path)
+				if err := os.Symlink(rb.linkTarget, rb.path); err != nil {
+					errs = append(errs, fmt.Sprintf("恢复符号链接 %s 失败: %v", rb.path, err))
+				}
+				continue
+			}
 			if err := state.AtomicWriteFile(rb.path, rb.orig, rb.mode); err != nil {
 				errs = append(errs, fmt.Sprintf("恢复 %s 失败: %v", rb.path, err))
 			}
@@ -432,6 +446,37 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 
 	var removedBackups []fileBackup
 	for _, cp := range confPaths {
+		lfi, err := os.Lstat(cp)
+		if err != nil {
+			rb1 := rollbackRemoved(removedBackups)
+			rb2 := rollbackAll()
+			if rb1 != nil || rb2 != nil {
+				return res, fmt.Errorf("读取待删文件 %s 失败 (%v)，且回滚失败 (%v; %v)", cp, err, rb1, rb2)
+			}
+			return res, fmt.Errorf("读取待删文件 %s 失败（已回滚）: %w", cp, err)
+		}
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(cp)
+			if err != nil {
+				rb1 := rollbackRemoved(removedBackups)
+				rb2 := rollbackAll()
+				if rb1 != nil || rb2 != nil {
+					return res, fmt.Errorf("读取符号链接 %s 目标失败 (%v)，且回滚失败 (%v; %v)", cp, err, rb1, rb2)
+				}
+				return res, fmt.Errorf("读取符号链接 %s 目标失败（已回滚）: %w", cp, err)
+			}
+			if err := os.Remove(cp); err != nil {
+				rb1 := rollbackRemoved(removedBackups)
+				rb2 := rollbackAll()
+				if rb1 != nil || rb2 != nil {
+					return res, fmt.Errorf("解除符号链接 %s 失败 (%v)，且回滚失败 (%v; %v)", cp, err, rb1, rb2)
+				}
+				return res, fmt.Errorf("解除符号链接 %s 失败（已回滚）: %w", cp, err)
+			}
+			removedBackups = append(removedBackups, fileBackup{path: cp, isSymlink: true, linkTarget: target})
+			res.RemovedConfs = append(res.RemovedConfs, filepath.Base(cp))
+			continue
+		}
 		fi, err := os.Stat(cp)
 		if err != nil {
 			rb1 := rollbackRemoved(removedBackups)
@@ -464,10 +509,10 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 
 	// Final sanity test after conf removal so no lingering reference can break next nginx restart
 	if len(removedBackups) > 0 {
-		if err := testNginxInst(ctx, rt, ct, nativeInst); err != nil {
+		if err := testNginxInstFn(ctx, rt, ct, nativeInst); err != nil {
 			rb1 := rollbackRemoved(removedBackups)
 			rb2 := rollbackAll()
-			relErr := testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix)
+			relErr := testAndReloadNginxInstFn(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix)
 			if rb1 != nil || rb2 != nil || relErr != nil {
 				return res, fmt.Errorf("删除规则文件后仍有未识别引用导致 nginx -t 失败 (%v)，且回滚未完全成功 (conf=%v, site=%v, reload=%v)", err, rb1, rb2, relErr)
 			}
@@ -500,7 +545,7 @@ func writePreservingMeta(path string, data []byte, fi os.FileInfo) error {
 
 var lookPathForNPMDB = exec.LookPath
 
-// stripIncludesInNPMDB uses python3's built-in sqlite3 module with row-level CAS to clean advanced_config.
+// stripIncludesInNPMDB uses python3's built-in sqlite3 module with row-level CAS to clean advanced_config and proxy_host.locations.
 func stripIncludesInNPMDB(ctx context.Context, dbPath string, validDirs, targets map[string]bool) ([]dbRowChange, error) {
 	py, err := lookPathForNPMDB("python3")
 	if err != nil {
@@ -519,7 +564,14 @@ for tbl in ("proxy_host", "redirection_host", "dead_host", "stream"):
         continue
     cur.execute(f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config != ''")
     for row in cur.fetchall():
-        out.append({"table": tbl, "id": row[0], "val": row[1]})
+        out.append({"table": tbl, "column": "advanced_config", "id": row[0], "val": row[1]})
+    if tbl == "proxy_host":
+        cur.execute("PRAGMA table_info(proxy_host)")
+        cols = {c[1] for c in cur.fetchall()}
+        if "locations" in cols:
+            cur.execute("SELECT id, locations FROM proxy_host WHERE locations IS NOT NULL AND locations != ''")
+            for row in cur.fetchall():
+                out.append({"table": tbl, "column": "locations", "id": row[0], "val": row[1]})
 conn.close()
 print(json.dumps(out))
 `
@@ -528,9 +580,10 @@ print(json.dumps(out))
 		return nil, fmt.Errorf("读取 NPM SQLite 失败: %s", strings.TrimSpace(string(rawOut)))
 	}
 	var rows []struct {
-		Table string `json:"table"`
-		ID    int64  `json:"id"`
-		Val   string `json:"val"`
+		Table  string `json:"table"`
+		Column string `json:"column"`
+		ID     int64  `json:"id"`
+		Val    string `json:"val"`
 	}
 	if err := json.Unmarshal(rawOut, &rows); err != nil {
 		return nil, err
@@ -538,12 +591,46 @@ print(json.dumps(out))
 
 	var changes []dbRowChange
 	for _, r := range rows {
+		if r.Column == "locations" {
+			var locs []map[string]any
+			if err := json.Unmarshal([]byte(r.Val), &locs); err != nil {
+				return nil, fmt.Errorf("解析 NPM proxy_host id=%d locations JSON 失败: %w", r.ID, err)
+			}
+			locChanged := false
+			for i, loc := range locs {
+				adv, ok := loc["advanced_config"].(string)
+				if !ok || strings.TrimSpace(adv) == "" {
+					continue
+				}
+				cleaned, matches := StripIncludes(adv, validDirs, targets)
+				if len(matches) > 0 {
+					locs[i]["advanced_config"] = cleaned
+					locChanged = true
+				}
+			}
+			if !locChanged {
+				continue
+			}
+			newBytes, err := json.Marshal(locs)
+			if err != nil {
+				return nil, err
+			}
+			changes = append(changes, dbRowChange{
+				Table:  r.Table,
+				Column: "locations",
+				ID:     r.ID,
+				OldVal: r.Val,
+				NewVal: string(newBytes),
+			})
+			continue
+		}
 		cleaned, matches := StripIncludes(r.Val, validDirs, targets)
 		if len(matches) == 0 {
 			continue
 		}
 		changes = append(changes, dbRowChange{
 			Table:  r.Table,
+			Column: "advanced_config",
 			ID:     r.ID,
 			OldVal: r.Val,
 			NewVal: cleaned,
@@ -578,19 +665,24 @@ revert = sys.argv[2] == "1"
 changes = json.loads(sys.stdin.read())
 conn = sqlite3.connect(db_path, timeout=5.0)
 cur = conn.cursor()
-allowed = {"proxy_host", "redirection_host", "dead_host", "stream"}
+allowed_tables = {"proxy_host", "redirection_host", "dead_host", "stream"}
+allowed_cols = {"advanced_config", "locations"}
 try:
     cur.execute("BEGIN IMMEDIATE")
     for ch in changes:
         tbl = ch["table"]
-        if tbl not in allowed:
+        col = ch.get("column") or "advanced_config"
+        if tbl not in allowed_tables:
             raise RuntimeError("disallowed table: " + tbl)
+        if col not in allowed_cols or (col == "locations" and tbl != "proxy_host"):
+            raise RuntimeError(f"disallowed column {col} on {tbl}")
         if revert:
-            cur.execute(f"UPDATE {tbl} SET advanced_config = ? WHERE id = ? AND advanced_config = ?", (ch["old_val"], ch["id"], ch["new_val"]))
+            cur.execute(f"UPDATE {tbl} SET {col} = ? WHERE id = ? AND {col} = ?", (ch["old_val"], ch["id"], ch["new_val"]))
         else:
-            cur.execute(f"UPDATE {tbl} SET advanced_config = ? WHERE id = ? AND advanced_config = ?", (ch["new_val"], ch["id"], ch["old_val"]))
-            if cur.rowcount != 1:
-                raise RuntimeError(f"CAS conflict on {tbl} id={ch['id']}")
+            cur.execute(f"UPDATE {tbl} SET {col} = ? WHERE id = ? AND {col} = ?", (ch["new_val"], ch["id"], ch["old_val"]))
+        if cur.rowcount != 1:
+            mode = "revert" if revert else "update"
+            raise RuntimeError(f"CAS conflict during {mode} on {tbl}.{col} id={ch['id']} (rowcount={cur.rowcount})")
     conn.commit()
 except Exception:
     conn.rollback()

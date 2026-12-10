@@ -227,17 +227,17 @@ func recordRollbackFailure(logFile, rollbackErrFile string, err error) error {
 	return err
 }
 
-// RunSSHWatchdog sleeps for timeoutSec; if unconfirmedFile matches expectedToken, it rolls back the FW table.
-// If rollback fails, unconfirmedFile and prevSnapFile are preserved and the error is persisted to log/rollbackErrFile.
-func RunSSHWatchdog(ctx context.Context, unconfirmedFile, prevSnapFile, rulesNFT, logFile, rollbackErrFile, expectedToken string, hadPrevTable bool, timeoutSec int) error {
+// RunSSHWatchdog sleeps for timeoutSec; under lockFile it re-reads unconfirmedFile and rolls back if expectedToken matches,
+// then marks firewall state dirty in stateFile. If rollback fails, unconfirmedFile and prevSnapFile are preserved.
+func RunSSHWatchdog(ctx context.Context, unconfirmedFile, prevSnapFile, rulesNFT, logFile, rollbackErrFile, lockFile, stateFile, expectedToken string, hadPrevTable bool, timeoutSec int) error {
 	if timeoutSec <= 0 {
 		timeoutSec = 60
 	}
-	return RunSSHWatchdogDuration(ctx, unconfirmedFile, prevSnapFile, rulesNFT, logFile, rollbackErrFile, expectedToken, hadPrevTable, time.Duration(timeoutSec)*time.Second)
+	return RunSSHWatchdogDuration(ctx, unconfirmedFile, prevSnapFile, rulesNFT, logFile, rollbackErrFile, lockFile, stateFile, expectedToken, hadPrevTable, time.Duration(timeoutSec)*time.Second)
 }
 
 // RunSSHWatchdogDuration is the duration-typed core of RunSSHWatchdog.
-func RunSSHWatchdogDuration(ctx context.Context, unconfirmedFile, prevSnapFile, rulesNFT, logFile, rollbackErrFile, expectedToken string, hadPrevTable bool, timeout time.Duration) error {
+func RunSSHWatchdogDuration(ctx context.Context, unconfirmedFile, prevSnapFile, rulesNFT, logFile, rollbackErrFile, lockFile, stateFile, expectedToken string, hadPrevTable bool, timeout time.Duration) error {
 	if timeout < 0 {
 		timeout = 60 * time.Second
 	}
@@ -248,10 +248,20 @@ func RunSSHWatchdogDuration(ctx context.Context, unconfirmedFile, prevSnapFile, 
 		return ctx.Err()
 	case <-t.C:
 	}
+	if strings.TrimSpace(lockFile) == "" {
+		return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚失败: 缺少 lockFile 参数"))
+	}
+	lk, err := state.AcquireLock(lockFile, false, 15*time.Second)
+	if err != nil {
+		return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚获取互斥锁失败: %w", err))
+	}
+	defer lk.Release()
+
 	rawMarker, err := os.ReadFile(unconfirmedFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			_ = os.Remove(prevSnapFile)
+			appendWatchdogLog(logFile, "skip rollback: marker already removed inside lock")
 			return nil
 		}
 		return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚读取未确认标记失败: %w", err))
@@ -281,11 +291,23 @@ func RunSSHWatchdogDuration(ctx context.Context, unconfirmedFile, prevSnapFile, 
 			return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚清空防火墙失败（保留未确认标记）: %w", err))
 		}
 	}
+	if strings.TrimSpace(stateFile) != "" {
+		st, loadErr := state.LoadApplied(stateFile)
+		if loadErr != nil {
+			appendWatchdogLog(logFile, "[WARN] 回滚后读取 state.json 失败: "+loadErr.Error())
+		}
+		st.FWHash = ""
+		st.FWCacheHash = ""
+		st.SSHPolicyHash = ""
+		if saveErr := state.SaveApplied(stateFile, st); saveErr != nil {
+			return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚已完成但标记 state dirty 失败: %w", saveErr))
+		}
+	}
 	if err := os.Remove(unconfirmedFile); err != nil && !os.IsNotExist(err) {
 		return recordRollbackFailure(logFile, rollbackErrFile, fmt.Errorf("SSH 回滚已完成但清理未确认标记失败: %w", err))
 	}
 	_ = os.Remove(prevSnapFile)
 	_ = os.Remove(rollbackErrFile)
-	appendWatchdogLog(logFile, "[OK] SSH 超时未确认，已自动回滚防火墙规则")
+	appendWatchdogLog(logFile, "[OK] SSH 超时未确认，已自动回滚防火墙规则并标记 state dirty")
 	return nil
 }

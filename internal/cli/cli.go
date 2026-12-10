@@ -24,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.1.0"
+const Version = "3.2.0"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -296,9 +296,9 @@ func (a *App) printHelp() {
   setip status [--json]                       查看当前状态
   setip doctor [--json]                       系统与转发体检
   setip test <IP> [端口] [--json]             离线模拟测试 IP 放行结果
-  setip fw <list|add|edit|del|toggle> ...     管理端口地区限制
-  setip pf <list|add|edit|del|toggle> ...     管理端口转发
-  setip npm <list|add|edit|del|toggle> ...    管理 NPM 地区组
+  setip fw <list|add|edit|del|toggle> ...     管理端口地区限制（edit/del/toggle 按序号）
+  setip pf <list|add|edit|del|toggle> ...     管理端口转发（edit/del/toggle 按序号）
+  setip npm <list|add|edit|del|toggle> ...    管理 NPM 地区组（edit/del/toggle 按组名或序号）
   setip pause [fw|pf|all] [--minutes N] [--json]
   setip resume [fw|pf|all] [--json]
   setip migrate [--from path] [--json]        迁移旧版 geoip.conf 至 config.toml
@@ -355,14 +355,19 @@ func (a *App) cmdMigrate(args []string) int {
 	if v, ok := flagValExplicit(args, "--from"); ok {
 		src = v
 	}
-	cfg, err := config.MigrateLegacyConf(src)
+	rep, err := config.MigrateLegacyConfDetailed(src)
 	if err != nil {
 		a.failOut(jsonOut, fmt.Sprintf("迁移失败: %v", err))
 		return 1
 	}
+	cfg := rep.Config
 	if err := cfg.Save(a.Paths.ConfigFile); err != nil {
 		a.failOut(jsonOut, fmt.Sprintf("保存新配置失败: %v", err))
 		return 1
+	}
+	warnings := rep.Warnings
+	if warnings == nil {
+		warnings = []string{}
 	}
 	if jsonOut {
 		a.printJSON(map[string]any{
@@ -370,10 +375,15 @@ func (a *App) cmdMigrate(args []string) int {
 			"fw_count":   len(cfg.FWRules),
 			"pf_count":   len(cfg.PFRules),
 			"npm_groups": len(cfg.NPMGroups),
+			"discarded":  rep.Discarded,
+			"warnings":   warnings,
 		})
 	} else {
-		fmt.Fprintf(a.stdout(), "[OK] 已迁移 %s -> %s（防火墙 %d 条，转发 %d 条，NPM 组 %d 个）\n",
-			src, a.Paths.ConfigFile, len(cfg.FWRules), len(cfg.PFRules), len(cfg.NPMGroups))
+		for _, w := range warnings {
+			fmt.Fprintf(a.stderr(), "[WARN] %s\n", w)
+		}
+		fmt.Fprintf(a.stdout(), "[OK] 已迁移 %s -> %s（防火墙 %d 条，转发 %d 条，NPM 组 %d 个，丢弃 %d 项）\n",
+			src, a.Paths.ConfigFile, len(cfg.FWRules), len(cfg.PFRules), len(cfg.NPMGroups), rep.Discarded)
 	}
 	return 0
 }
@@ -553,7 +563,6 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 
 	if needLists {
 		reqSet["china.txt"] = true
-		reqSet["cn.txt"] = true
 		var reqFiles []string
 		for k := range reqSet {
 			reqFiles = append(reqFiles, k)
@@ -599,21 +608,28 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 		} else if cnt > 0 {
 			sshPorts := ops.detectSSHPorts()
 			sshAffected := fw.FWRulesAffectSSH(cfg, sshPorts)
-			sshDataHash, _ := fw.ComputeSSHDataHash(cfg, sshPorts, srcDir)
-			if sshDataHash == "" {
+			sshDataHash, dhErr := fw.ComputeSSHDataHash(cfg, sshPorts, srcDir)
+			fwErr := false
+			if dhErr != nil {
+				recordModErr(&report.FW, fmt.Sprintf("计算 SSH 关联名单哈希失败: %v", dhErr))
+				fwErr = true
+			} else if sshDataHash == "" {
 				sshDataHash = pendingDataHash
 			}
-			sshHash := fw.ComputeSSHPolicyHash(cfg, sshPorts, sshDataHash)
-			armWatchdog := cfg.Firewall.SSHRollback && sshAffected && sshHash != st.SSHPolicyHash && !opts.Force
+			sshHash := ""
+			armWatchdog := false
+			if !fwErr {
+				sshHash = fw.ComputeSSHPolicyHash(cfg, sshPorts, sshDataHash)
+				armWatchdog = cfg.Firewall.SSHRollback && sshAffected && sshHash != st.SSHPolicyHash && !opts.Force
+			}
 
-			fwErr := false
 			var prevSnap string
 			var hadPrev bool
 			var prevPersist []byte
 			var prevPersistExisted bool
 			var markerToken string
 
-			if armWatchdog {
+			if !fwErr && armWatchdog {
 				var sErr error
 				prevSnap, hadPrev, sErr = ops.snapshotNFT(ctx, "inet", fw.FWTable, a.Paths.RulesNFT)
 				if sErr != nil {
@@ -821,12 +837,31 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 		return failEarly(fmt.Sprintf("保存应用状态失败: %v", err))
 	}
 
+	bootHash := state.ComputeBootHash(cfg, a.Paths.RulesNFT, a.Paths.PFNFT, a.Paths.BinPath)
+	schedHash := state.ComputeSchedulerHash(cfg, a.Paths.BinPath)
+	stateDirty := false
 	needBoot := (cfg.Firewall.Enabled && len(cfg.FWRules) > 0) || (cfg.Forward.Enabled && len(cfg.PFRules) > 0)
-	if err := ops.syncBoot(ctx, a.Paths, needBoot); err != nil && !opts.Quiet {
-		fmt.Fprintf(a.stderr(), "[WARN] 同步开机服务失败: %v\n", err)
+	if opts.Force || st.BootHash != bootHash {
+		if err := ops.syncBoot(ctx, a.Paths, needBoot); err != nil {
+			if !opts.Quiet {
+				fmt.Fprintf(a.stderr(), "[WARN] 同步开机服务失败: %v\n", err)
+			}
+		} else {
+			st.BootHash = bootHash
+			stateDirty = true
+		}
 	}
-	if err := ops.syncScheduler(ctx, cfg, a.Paths); err != nil {
-		return failEarly(fmt.Sprintf("同步定时任务失败: %v", err))
+	if opts.Force || st.SchedulerHash != schedHash {
+		if err := ops.syncScheduler(ctx, cfg, a.Paths); err != nil {
+			return failEarly(fmt.Sprintf("同步定时任务失败: %v", err))
+		}
+		st.SchedulerHash = schedHash
+		stateDirty = true
+	}
+	if stateDirty {
+		if err := state.SaveApplied(a.Paths.StateFile, st); err != nil {
+			return failEarly(fmt.Sprintf("保存应用状态失败: %v", err))
+		}
 	}
 
 	if len(moduleErrs) > 0 {
@@ -853,8 +888,7 @@ func (a *App) cmdConfirm(args []string) int {
 	defer lock.Release()
 
 	// Step 1: Load and validate config BEFORE inspecting or deleting markers
-	cfg, err := a.loadOrInitConfig()
-	if err != nil {
+	if _, err := a.loadOrInitConfig(); err != nil {
 		a.failOut(jsonOut, fmt.Sprintf("配置无效，拒绝确认: %v", err))
 		return 1
 	}
@@ -883,17 +917,18 @@ func (a *App) cmdConfirm(args []string) int {
 		return 0
 	}
 
-	// Step 3: Persist ssh_policy_hash from marker (or validated config fallback) BEFORE deleting marker
+	// Step 3: Strictly parse JSON marker and validate 64-hex SHA-256 ssh_policy_hash BEFORE deleting marker
 	var markerDoc struct {
 		SSHPolicyHash string `json:"ssh_policy_hash"`
 	}
-	_ = json.Unmarshal(rawMarker, &markerDoc)
+	if err := json.Unmarshal(rawMarker, &markerDoc); err != nil {
+		a.failOut(jsonOut, fmt.Sprintf("未确认标记格式损坏，拒绝确认: %v", err))
+		return 1
+	}
 	policyHash := strings.TrimSpace(markerDoc.SSHPolicyHash)
-	if policyHash == "" {
-		ops := a.getOps()
-		sshPorts := ops.detectSSHPorts()
-		dataHash, _ := fw.ComputeSSHDataHash(cfg, sshPorts, a.Paths.CacheDir)
-		policyHash = fw.ComputeSSHPolicyHash(cfg, sshPorts, dataHash)
+	if !isValidSHA256Hex(policyHash) {
+		a.failOut(jsonOut, fmt.Sprintf("未确认标记 ssh_policy_hash 格式无效 (%q)，拒绝确认", policyHash))
+		return 1
 	}
 
 	st, err := state.LoadApplied(a.Paths.StateFile)
@@ -932,11 +967,41 @@ func (a *App) cmdSSHWatchdogInternal(ctx context.Context, args []string) int {
 	}
 	hadPrev := flagVal(args, "--had-prev", "0") == "1"
 	token := flagVal(args, "--token", "")
-	if err := fw.RunSSHWatchdog(ctx, a.Paths.UnconfirmedFW, a.Paths.PrevSnapFW, a.Paths.RulesNFT, a.Paths.WatchdogLog, a.Paths.RollbackErrFW, token, hadPrev, timeoutSec); err != nil {
+	if err := fw.RunSSHWatchdog(ctx, a.Paths.UnconfirmedFW, a.Paths.PrevSnapFW, a.Paths.RulesNFT, a.Paths.WatchdogLog, a.Paths.RollbackErrFW, a.Paths.LockFile, a.Paths.StateFile, token, hadPrev, timeoutSec); err != nil {
 		fmt.Fprintf(a.stderr(), "[ERR] %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalStringSets(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	m := make(map[string]int, len(a))
+	for _, v := range a {
+		m[v]++
+	}
+	for _, v := range b {
+		if m[v] == 0 {
+			return false
+		}
+		m[v]--
+	}
+	return true
 }
 
 func (a *App) cmdPauseResumeInternal(ctx context.Context, args []string) int {
@@ -1270,7 +1335,7 @@ func (a *App) cmdFW(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	applySingleFW := func(action string, textMsg string) int {
+	applySingleFWWithChanged := func(action string, changed bool, textMsg string) int {
 		applied := false
 		skipReason := ""
 		var extra map[string]any
@@ -1280,12 +1345,15 @@ func (a *App) cmdFW(ctx context.Context, args []string) int {
 				extra = map[string]any{"degraded": true, "degraded_reason": rep.DegradedReason}
 			}
 			if rc != 0 {
-				return a.mutationOut(jsonOut, false, action, true, rep.FW.Applied, rep.FW.SkipReason, "配置已保存但应用失败: "+rep.Error, extra, "")
+				return a.mutationOut(jsonOut, false, action, changed, rep.FW.Applied, rep.FW.SkipReason, "配置已保存但应用失败: "+rep.Error, extra, "")
 			}
 			applied = rep.FW.Applied
 			skipReason = rep.FW.SkipReason
 		}
-		return a.mutationOut(jsonOut, true, action, true, applied, skipReason, "", extra, textMsg)
+		return a.mutationOut(jsonOut, true, action, changed, applied, skipReason, "", extra, textMsg)
+	}
+	applySingleFW := func(action string, textMsg string) int {
+		return applySingleFWWithChanged(action, true, textMsg)
 	}
 
 	switch sub {
@@ -1312,13 +1380,27 @@ func (a *App) cmdFW(ctx context.Context, args []string) int {
 			a.failOut(jsonOut, err.Error())
 			return 1
 		}
-		cfg.FWRules = append(cfg.FWRules, config.FWRule{Regions: regs, Ports: ports, Enabled: true})
-		cfg.Firewall.Enabled = true
-		if err := cfg.Save(a.Paths.ConfigFile); err != nil {
-			a.failOut(jsonOut, err.Error())
-			return 1
+		dup := false
+		if cfg.Firewall.Enabled {
+			for _, r := range cfg.FWRules {
+				if r.Enabled && region.EqualSets(r.Regions, regs) && equalStringSets(r.Ports, ports) {
+					dup = true
+					break
+				}
+			}
+		}
+		if !dup {
+			cfg.FWRules = append(cfg.FWRules, config.FWRule{Regions: regs, Ports: ports, Enabled: true})
+			cfg.Firewall.Enabled = true
+			if err := cfg.Save(a.Paths.ConfigFile); err != nil {
+				a.failOut(jsonOut, err.Error())
+				return 1
+			}
 		}
 		lock.Release()
+		if dup {
+			return applySingleFWWithChanged("add", false, fmt.Sprintf("[OK] 已存在相同端口限制: %s -> %s", region.FormatDisplay(regs), strings.Join(ports, ",")))
+		}
 		return applySingleFW("add", fmt.Sprintf("[OK] 已添加端口限制: %s -> %s", region.FormatDisplay(regs), strings.Join(ports, ",")))
 	case "edit":
 		if len(pos) < 3 {
@@ -1694,7 +1776,7 @@ func (a *App) cmdNPM(ctx context.Context, args []string) int {
 		return 1
 	}
 
-	applySingleNPM := func(action string, extra map[string]any, textMsg string) int {
+	applySingleNPMWithChanged := func(action string, changed bool, extra map[string]any, textMsg string) int {
 		applied := false
 		skipReason := ""
 		if doApply {
@@ -1707,12 +1789,15 @@ func (a *App) cmdNPM(ctx context.Context, args []string) int {
 				extra["degraded_reason"] = rep.DegradedReason
 			}
 			if rc != 0 {
-				return a.mutationOut(jsonOut, false, action, true, rep.NPM.Applied, rep.NPM.SkipReason, "配置已保存但应用失败: "+rep.Error, extra, "")
+				return a.mutationOut(jsonOut, false, action, changed, rep.NPM.Applied, rep.NPM.SkipReason, "配置已保存但应用失败: "+rep.Error, extra, "")
 			}
 			applied = rep.NPM.Applied
 			skipReason = rep.NPM.SkipReason
 		}
-		return a.mutationOut(jsonOut, true, action, true, applied, skipReason, "", extra, textMsg)
+		return a.mutationOut(jsonOut, true, action, changed, applied, skipReason, "", extra, textMsg)
+	}
+	applySingleNPM := func(action string, extra map[string]any, textMsg string) int {
+		return applySingleNPMWithChanged(action, true, extra, textMsg)
 	}
 
 	switch sub {
@@ -1745,9 +1830,14 @@ func (a *App) cmdNPM(ctx context.Context, args []string) int {
 			return 1
 		}
 		updated := false
+		changed := true
 		for i, g := range cfg.NPMGroups {
 			if strings.EqualFold(g.Name, name) {
-				cfg.NPMGroups[i] = config.NPMGroup{Name: name, Regions: regs, Enabled: true}
+				if g.Name == name && g.Enabled && cfg.NPM.Enabled && region.EqualSets(g.Regions, regs) {
+					changed = false
+				} else {
+					cfg.NPMGroups[i] = config.NPMGroup{Name: name, Regions: regs, Enabled: true}
+				}
 				updated = true
 				break
 			}
@@ -1755,13 +1845,15 @@ func (a *App) cmdNPM(ctx context.Context, args []string) int {
 		if !updated {
 			cfg.NPMGroups = append(cfg.NPMGroups, config.NPMGroup{Name: name, Regions: regs, Enabled: true})
 		}
-		cfg.NPM.Enabled = true
-		if err := cfg.Save(a.Paths.ConfigFile); err != nil {
-			a.failOut(jsonOut, err.Error())
-			return 1
+		if changed {
+			cfg.NPM.Enabled = true
+			if err := cfg.Save(a.Paths.ConfigFile); err != nil {
+				a.failOut(jsonOut, err.Error())
+				return 1
+			}
 		}
 		lock.Release()
-		return applySingleNPM("add", map[string]any{"group": name}, fmt.Sprintf("[OK] 已保存 NPM 组: %s.conf -> %s", name, region.FormatDisplay(regs)))
+		return applySingleNPMWithChanged("add", changed, map[string]any{"group": name}, fmt.Sprintf("[OK] 已保存 NPM 组: %s.conf -> %s", name, region.FormatDisplay(regs)))
 	case "edit":
 		if len(pos) < 2 {
 			a.failOut(jsonOut, "用法: setip npm edit <组名|序号> <地区> [--apply] [--json]")

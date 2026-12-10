@@ -24,12 +24,12 @@ setip fw add gx,gd 443,8443
 setip apply
 
 # 添加端口转发并应用
-setip pf add 40588 192.168.5.14 same both nas
+setip pf add 40588 192.168.5.14 same --proto both --label nas
 setip apply --pf
 
 # NPM 地区规则组
 setip npm add gx_gd gx,gd
-setip npm toggle on
+setip npm toggle gx_gd
 setip apply --npm
 
 # 测试 IP 命中情况

@@ -62,7 +62,7 @@ func TestDeployConfsRejectsEmptyOrUnmanagedGenDir(t *testing.T) {
 func TestRemoveCustomGroupConfsNeverDeletesPresets(t *testing.T) {
 	cfg := config.Default()
 	cfg.NPM.OutDir = filepath.Join(t.TempDir(), "geoip")
-	for _, preset := range []string{"china", "cn", "gx", "450000"} {
+	for _, preset := range []string{"china", "gx", "450000"} {
 		if _, err := RemoveCustomGroupConfs(context.Background(), cfg, []string{preset}); err == nil {
 			t.Fatalf("expected preset %q deletion to be refused", preset)
 		}
@@ -99,12 +99,29 @@ func TestRollbackSiteFilesSurfacesError(t *testing.T) {
 	}
 }
 
-func TestRemoveCustomGroupRejectsSymlinkTarget(t *testing.T) {
+func TestStaleManagedSymlinkCleanupConvergenceAndRollback(t *testing.T) {
+	origRes := resolveRuntimeInst
+	origTest := testNginxInstFn
+	origReload := testAndReloadNginxInstFn
+	t.Cleanup(func() {
+		resolveRuntimeInst = origRes
+		testNginxInstFn = origTest
+		testAndReloadNginxInstFn = origReload
+	})
+	resolveRuntimeInst = func(ctx context.Context, cfg *config.Config) (string, string, *NativeInstance, error) {
+		return "docker", "npm", nil, nil
+	}
+	testNginxInstFn = func(ctx context.Context, rt, ct string, nativeInst *NativeInstance) error { return nil }
+	testAndReloadNginxInstFn = func(ctx context.Context, rt, ct string, nativeInst *NativeInstance, incPrefix string) error {
+		return nil
+	}
+
 	outDir := t.TempDir()
-	realConf := filepath.Join(t.TempDir(), "real.conf")
-	_ = os.WriteFile(realConf, []byte(ManagedHeader+"\nallow 1.2.3.0/24;\n"), 0o644)
-	linkPath := filepath.Join(outDir, "symgrp.conf")
-	if err := os.Symlink(realConf, linkPath); err != nil {
+	// 1. Unmanaged symlink target (no ManagedHeader) must still be refused by RemoveCustomGroupConfs
+	unmanagedReal := filepath.Join(t.TempDir(), "unmanaged.conf")
+	_ = os.WriteFile(unmanagedReal, []byte("allow 1.2.3.0/24;\n"), 0o644)
+	unmanagedLink := filepath.Join(outDir, "unmanaged_sym.conf")
+	if err := os.Symlink(unmanagedReal, unmanagedLink); err != nil {
 		if runtime.GOOS == "windows" {
 			t.Skip("symlink creation requires privilege on Windows")
 		}
@@ -112,9 +129,132 @@ func TestRemoveCustomGroupRejectsSymlinkTarget(t *testing.T) {
 	}
 	cfg := config.Default()
 	cfg.NPM.OutDir = outDir
-	_, err := RemoveCustomGroupConfs(context.Background(), cfg, []string{"symgrp"})
-	if err == nil || !strings.Contains(err.Error(), "符号链接") {
-		t.Fatalf("expected symlink target to be rejected, got: %v", err)
+	if _, err := RemoveCustomGroupConfs(context.Background(), cfg, []string{"unmanaged_sym"}); err == nil || !strings.Contains(err.Error(), "符号链接") {
+		t.Fatalf("expected unmanaged symlink to be rejected, got: %v", err)
+	}
+	_ = os.Remove(unmanagedLink)
+
+	// 2. Stale managed symlink in outDir: DeployConfs unlinks symlink WITHOUT deleting target, and second apply converges
+	managedReal := filepath.Join(t.TempDir(), "real_stale.conf")
+	_ = os.WriteFile(managedReal, []byte(ManagedHeader+"\nallow 1.2.3.0/24;\ndeny all;\n"), 0o644)
+	staleLink := filepath.Join(outDir, "old_sym.conf")
+	if err := os.Symlink(managedReal, staleLink); err != nil {
+		t.Fatal(err)
+	}
+
+	genDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(genDir, "china.conf"), []byte(ManagedHeader+"\nallow 1.2.3.0/24;\ndeny all;\n"), 0o644)
+
+	reloaded1, clean1, err := DeployConfs(context.Background(), cfg, genDir)
+	if err != nil || !reloaded1 || len(clean1.RemovedConfs) != 1 || clean1.RemovedConfs[0] != "old_sym.conf" {
+		t.Fatalf("expected DeployConfs to unlink stale managed symlink old_sym.conf, got reloaded=%v clean=%+v err=%v", reloaded1, clean1, err)
+	}
+	if _, err := os.Lstat(staleLink); !os.IsNotExist(err) {
+		t.Fatalf("expected stale symlink %s to be unlinked", staleLink)
+	}
+	if _, err := os.Stat(managedReal); err != nil {
+		t.Fatalf("expected symlink target file %s to remain untouched: %v", managedReal, err)
+	}
+
+	// Second DeployConfs converges immediately (no reload, no removed confs)
+	reloaded2, clean2, err := DeployConfs(context.Background(), cfg, genDir)
+	if err != nil || reloaded2 || len(clean2.RemovedConfs) != 0 {
+		t.Fatalf("expected second DeployConfs to converge cleanly, got reloaded=%v clean=%+v err=%v", reloaded2, clean2, err)
+	}
+}
+
+func findWorkingPythonWithSQLite(t *testing.T) string {
+	t.Helper()
+	for _, cand := range []string{"python3", "python"} {
+		p, err := exec.LookPath(cand)
+		if err != nil {
+			continue
+		}
+		if err := exec.Command(p, "-c", "import sqlite3; print(1)").Run(); err == nil {
+			return p
+		}
+	}
+	t.Skip("python3/python with sqlite3 not found in PATH")
+	return ""
+}
+
+func TestStripIncludesInNPMDBLocationsAndRevertRowcount(t *testing.T) {
+	py := findWorkingPythonWithSQLite(t)
+	origLookPath := lookPathForNPMDB
+	t.Cleanup(func() { lookPathForNPMDB = origLookPath })
+	lookPathForNPMDB = func(file string) (string, error) {
+		return py, nil
+	}
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "database.sqlite")
+	setupScript := `
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+cur = conn.cursor()
+cur.execute("CREATE TABLE proxy_host (id INTEGER PRIMARY KEY, advanced_config TEXT, locations TEXT)")
+locs = json.dumps([
+    {"path": "/api", "advanced_config": "include /data/geoip/gx_old.conf;\nproxy_pass http://app;\n"},
+    {"path": "/keep", "advanced_config": "include /data/geoip/china.conf;\n"}
+])
+cur.execute("INSERT INTO proxy_host (id, advanced_config, locations) VALUES (1, '', ?)", (locs,))
+conn.commit()
+conn.close()
+`
+	if out, err := exec.Command(py, "-c", setupScript, dbPath).CombinedOutput(); err != nil {
+		t.Fatalf("failed to create test sqlite DB: %v (%s)", err, string(out))
+	}
+
+	validDirs := map[string]bool{"/data/geoip": true}
+	targets := map[string]bool{"gx_old.conf": true}
+	changes, err := stripIncludesInNPMDB(context.Background(), dbPath, validDirs, targets)
+	if err != nil {
+		t.Fatalf("stripIncludesInNPMDB failed: %v", err)
+	}
+	if len(changes) != 1 || changes[0].Column != "locations" {
+		t.Fatalf("expected 1 locations DB change, got %+v", changes)
+	}
+	if strings.Contains(changes[0].NewVal, "gx_old.conf") || !strings.Contains(changes[0].NewVal, "china.conf") || !strings.Contains(changes[0].NewVal, "proxy_pass") {
+		t.Fatalf("unexpected cleaned locations payload: %s", changes[0].NewVal)
+	}
+
+	// Clean revert succeeds while DB row still matches NewVal
+	if err := rollbackNPMDBRows(context.Background(), dbPath, changes); err != nil {
+		t.Fatalf("expected clean revert to succeed, got: %v", err)
+	}
+
+	// Re-strip, mutate row out-of-band, and assert revert fails closed on rowcount != 1
+	changes2, err := stripIncludesInNPMDB(context.Background(), dbPath, validDirs, targets)
+	if err != nil || len(changes2) != 1 {
+		t.Fatalf("re-strip failed: %+v err=%v", changes2, err)
+	}
+	tamperScript := `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("UPDATE proxy_host SET locations = '[]' WHERE id = 1")
+conn.commit()
+conn.close()
+`
+	if out, err := exec.Command(py, "-c", tamperScript, dbPath).CombinedOutput(); err != nil {
+		t.Fatalf("tamper failed: %v (%s)", err, string(out))
+	}
+	if err := rollbackNPMDBRows(context.Background(), dbPath, changes2); err == nil || !strings.Contains(err.Error(), "rowcount=0") {
+		t.Fatalf("expected revert with stale NewVal to fail closed on rowcount=0, got: %v", err)
+	}
+
+	// Malformed JSON in locations must fail closed cleanly
+	badScript := `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("UPDATE proxy_host SET locations = '{bad json' WHERE id = 1")
+conn.commit()
+conn.close()
+`
+	if out, err := exec.Command(py, "-c", badScript, dbPath).CombinedOutput(); err != nil {
+		t.Fatalf("bad json setup failed: %v (%s)", err, string(out))
+	}
+	if _, err := stripIncludesInNPMDB(context.Background(), dbPath, validDirs, targets); err == nil {
+		t.Fatalf("expected malformed locations JSON to fail closed")
 	}
 }
 

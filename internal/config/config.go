@@ -231,7 +231,41 @@ func ValidateHTTPSURL(raw string) error {
 	return nil
 }
 
-// ValidateExtraAllowItem validates a single IPv4/IPv6 IP or CIDR entry (rejecting /0 and < /8 for v4).
+var (
+	containerNameRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	specialAllowCIDRs   = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("::ffff:0:0/96"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("ff00::/8"),
+	}
+)
+
+// ValidateMetowolfBaseURL restricts base_url to https://metowolf.github.io endpoints.
+func ValidateMetowolfBaseURL(raw string) error {
+	if err := ValidateHTTPSURL(raw); err != nil {
+		return err
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("URL 格式无效: %w", err)
+	}
+	if u.User != nil {
+		return fmt.Errorf("base_url 禁止包含用户信息: %q", raw)
+	}
+	if strings.ToLower(u.Hostname()) != "metowolf.github.io" {
+		return fmt.Errorf("仅允许官方 metowolf.github.io 数据源: %q", raw)
+	}
+	return nil
+}
+
+// ValidateExtraAllowItem validates a single IPv4/IPv6 IP or CIDR entry (rejecting host bits, /0, < /8 for v4, and special ranges).
 func ValidateExtraAllowItem(item string) error {
 	s := strings.TrimSpace(item)
 	if s == "" {
@@ -242,16 +276,43 @@ func ValidateExtraAllowItem(item string) error {
 		if err != nil {
 			return fmt.Errorf("无效 CIDR: %q", s)
 		}
+		if pfx.Masked() != pfx {
+			return fmt.Errorf("CIDR 网段不能包含主机位 (%s 应为 %s): %q", s, pfx.Masked().String(), s)
+		}
 		if pfx.Bits() == 0 {
 			return fmt.Errorf("禁止使用 /0 全网放行: %q", s)
 		}
 		if pfx.Addr().Is4() && pfx.Bits() < 8 {
 			return fmt.Errorf("禁止使用小于 /8 的超大 IPv4 网段: %q", s)
 		}
+		if err := validateAllowAddr(pfx.Addr(), s); err != nil {
+			return err
+		}
+		for _, sp := range specialAllowCIDRs {
+			if pfx.Addr().Is4() == sp.Addr().Is4() && pfx.Overlaps(sp) {
+				return fmt.Errorf("禁止将特殊/保留网段 (%s) 加入 extra_allow: %q", sp.String(), s)
+			}
+		}
 		return nil
 	}
-	if _, err := netip.ParseAddr(s); err != nil {
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
 		return fmt.Errorf("无效 IP 地址: %q", s)
+	}
+	return validateAllowAddr(addr, s)
+}
+
+func validateAllowAddr(addr netip.Addr, raw string) error {
+	if addr.Is4In6() {
+		return fmt.Errorf("禁止使用 IPv4 映射 IPv6 地址: %q", raw)
+	}
+	if !addr.IsGlobalUnicast() {
+		return fmt.Errorf("禁止将非全局单播地址（回环/未指定/链路本地/组播）加入 extra_allow: %q", raw)
+	}
+	for _, sp := range specialAllowCIDRs {
+		if addr.Is4() == sp.Addr().Is4() && sp.Contains(addr) {
+			return fmt.Errorf("禁止将特殊/保留地址 (%s) 加入 extra_allow: %q", sp.String(), raw)
+		}
 	}
 	return nil
 }
@@ -318,7 +379,7 @@ func (c *Config) Validate() error {
 	if c.General.BaseURL == "" {
 		c.General.BaseURL = DefaultIPBaseURL
 	}
-	if err := ValidateHTTPSURL(c.General.BaseURL); err != nil {
+	if err := ValidateMetowolfBaseURL(c.General.BaseURL); err != nil {
 		return fmt.Errorf("general.base_url: %w", err)
 	}
 	if c.General.Proxy != "" {
@@ -397,8 +458,8 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("npm.include_prefix 无效（须以 / 开头且不含 .. 或空白）: %q", c.NPM.IncludePrefix)
 		}
 	}
-	if c.NPM.Container != "" && strings.ContainsAny(c.NPM.Container, " \t\r\n/;\"'$`") {
-		return fmt.Errorf("npm.container 包含非法字符: %q", c.NPM.Container)
+	if c.NPM.Container != "" && !containerNameRe.MatchString(c.NPM.Container) {
+		return fmt.Errorf("npm.container 名称格式无效（仅允许字母/数字开头及 _.-，最长 128 字符）: %q", c.NPM.Container)
 	}
 	if c.Cron.Enabled || strings.TrimSpace(c.Cron.Schedule) != "" {
 		if err := ValidateCronSchedule(c.Cron.Schedule); err != nil {

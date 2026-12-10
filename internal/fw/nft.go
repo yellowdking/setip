@@ -371,7 +371,6 @@ type TestIPResult struct {
 	Port     string   `json:"port,omitempty"`
 	Province string   `json:"province"`
 	InChina  bool     `json:"in_china"`
-	InCN     bool     `json:"in_cn"`
 	InLocal  bool     `json:"in_local"`
 	InExtra  bool     `json:"in_extra"`
 	Verdict  string   `json:"verdict"` // ALLOW | DROP
@@ -410,9 +409,6 @@ func SimulateIP(cfg *config.Config, cacheDir, ipStr, portStr string) (TestIPResu
 		ipInt, _ := geoip.ParseIPv4Uint32(addr.String())
 		if sp, _, err := geoip.LoadCIDRFile(filepath.Join(cacheDir, "china.txt"), true); err == nil {
 			res.InChina = geoip.ContainsIP(sp, ipInt)
-		}
-		if sp, _, err := geoip.LoadCIDRFile(filepath.Join(cacheDir, "cn.txt"), true); err == nil {
-			res.InCN = geoip.ContainsIP(sp, ipInt)
 		}
 		for _, p := range region.Provinces {
 			if sp, _, err := geoip.LoadCIDRFile(filepath.Join(cacheDir, p.Code+".txt"), true); err == nil {

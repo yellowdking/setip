@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yellowdking/setip/internal/config"
+	"github.com/yellowdking/setip/internal/region"
 )
 
 func TestLoadCIDRFileRejectsBogonsCanariesAndLeadingZeros(t *testing.T) {
@@ -77,13 +80,11 @@ func writeDatasetFiles(t *testing.T, files map[string]string) string {
 func TestDatasetValidationInvariantsAntiShrinkAndAntiExpansion(t *testing.T) {
 	gx1 := sampleLines(10, 20)
 	gd1 := sampleLines(20, 20)
-	cn1 := gx1 + gd1
-	china1 := cn1 + sampleLines(30, 5)
-	req := []string{"china.txt", "cn.txt", "450000.txt", "440000.txt"}
+	china1 := gx1 + gd1 + sampleLines(30, 5)
+	req := []string{"china.txt", "450000.txt", "440000.txt"}
 
 	dir1 := writeDatasetFiles(t, map[string]string{
 		"china.txt":  china1,
-		"cn.txt":     cn1,
 		"450000.txt": gx1,
 		"440000.txt": gd1,
 	})
@@ -98,7 +99,6 @@ func TestDatasetValidationInvariantsAntiShrinkAndAntiExpansion(t *testing.T) {
 	gxShrink := sampleLines(10, 5)
 	dirShrink := writeDatasetFiles(t, map[string]string{
 		"china.txt":  gxShrink + gd1,
-		"cn.txt":     gxShrink + gd1,
 		"450000.txt": gxShrink,
 		"440000.txt": gd1,
 	})
@@ -110,7 +110,6 @@ func TestDatasetValidationInvariantsAntiShrinkAndAntiExpansion(t *testing.T) {
 	gxSurge := gx1 + sampleLines(50, 25)
 	dirSurge := writeDatasetFiles(t, map[string]string{
 		"china.txt":  gxSurge + gd1 + sampleLines(30, 5),
-		"cn.txt":     gxSurge + gd1,
 		"450000.txt": gxSurge,
 		"440000.txt": gd1,
 	})
@@ -128,7 +127,6 @@ func TestDatasetValidationInvariantsAntiShrinkAndAntiExpansion(t *testing.T) {
 	// 5. Overlapping provinces rejected
 	dirOverlap := writeDatasetFiles(t, map[string]string{
 		"china.txt":  china1,
-		"cn.txt":     cn1,
 		"450000.txt": gx1,
 		"440000.txt": gx1, // overlaps gx
 	})
@@ -136,21 +134,19 @@ func TestDatasetValidationInvariantsAntiShrinkAndAntiExpansion(t *testing.T) {
 		t.Fatalf("expected overlapping provinces to be rejected")
 	}
 
-	// 6. cn.txt exceeding china.txt rejected
+	// 6. Province exceeding china.txt rejected
 	dirBadSubset := writeDatasetFiles(t, map[string]string{
 		"china.txt":  gx1 + gd1,
-		"cn.txt":     gx1 + gd1 + sampleLines(60, 5),
-		"450000.txt": gx1,
+		"450000.txt": gx1 + sampleLines(60, 5),
 		"440000.txt": gd1,
 	})
 	if _, err := ValidateDatasetDir(dirBadSubset, req, ValidateOptions{}); err == nil {
-		t.Fatalf("expected cn.txt exceeding china.txt to be rejected")
+		t.Fatalf("expected province exceeding china.txt to be rejected")
 	}
 
 	// 7. Canary poisoned province rejected
 	dirPoison := writeDatasetFiles(t, map[string]string{
 		"china.txt":  china1 + "8.8.8.0/24\n",
-		"cn.txt":     cn1 + "8.8.8.0/24\n",
 		"450000.txt": gx1 + "8.8.8.0/24\n",
 		"440000.txt": gd1,
 	})
@@ -160,15 +156,28 @@ func TestDatasetValidationInvariantsAntiShrinkAndAntiExpansion(t *testing.T) {
 }
 
 func TestSyncIPListsSingleSourceAndDegradedFallback(t *testing.T) {
+	// Default validator must reject foreign base_url
+	if _, err := SyncIPLists(context.Background(), t.TempDir(), []string{"china.txt"}, SyncOptions{
+		BaseURL: "https://mirror.example.com/iplist",
+	}); err == nil {
+		t.Fatalf("expected foreign base_url to be rejected")
+	}
+
 	origClientFn := newSyncHTTPClient
-	t.Cleanup(func() { newSyncHTTPClient = origClientFn })
+	origValidateFn := validateSyncBaseURL
+	validateSyncBaseURL = config.ValidateHTTPSURL
+	t.Cleanup(func() {
+		newSyncHTTPClient = origClientFn
+		validateSyncBaseURL = origValidateFn
+	})
 
 	gx := sampleLines(10, 10)
-	china := gx + sampleLines(20, 10)
+	gd := sampleLines(30, 10)
+	china := gx + gd + sampleLines(20, 10)
 	upFiles := map[string]string{
 		"/special/china.txt": china,
-		"/country/CN.txt":    china,
 		"/cncity/450000.txt": gx,
+		"/cncity/440000.txt": gd,
 	}
 
 	serveMode := "ok"
@@ -207,7 +216,7 @@ func TestSyncIPListsSingleSourceAndDegradedFallback(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(staleGen, "china.txt"), []byte("old"), 0o644)
 
 	dstDir := filepath.Join(root, "dst1")
-	req := []string{"china.txt", "cn.txt", "450000.txt"}
+	req := []string{"china.txt", "450000.txt", "440000.txt"}
 	res, err := SyncIPLists(context.Background(), dstDir, req, SyncOptions{
 		BaseURL:      srv.URL,
 		CacheDir:     cacheDir,
@@ -220,10 +229,24 @@ func TestSyncIPListsSingleSourceAndDegradedFallback(t *testing.T) {
 		t.Fatalf("expected stale .cache_gen directory to be pruned")
 	}
 
+	// Next sync with smaller req set must prune dropped files (440000.txt) from cache
+	reqSmaller := []string{"china.txt", "450000.txt"}
+	resSmaller, err := SyncIPLists(context.Background(), filepath.Join(root, "dstSmaller"), reqSmaller, SyncOptions{
+		BaseURL:      srv.URL,
+		CacheDir:     cacheDir,
+		ForceRefresh: true,
+	})
+	if err != nil || resSmaller.Degraded {
+		t.Fatalf("expected smaller-req sync to succeed, got res=%+v err=%v", resSmaller, err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "440000.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected cache to prune stale unrequested file 440000.txt")
+	}
+
 	// Poisoned upstream during refresh must degrade cleanly to verified cache
 	serveMode = "poison"
 	dstDir2 := filepath.Join(root, "dst2")
-	resDeg, err := SyncIPLists(context.Background(), dstDir2, req, SyncOptions{
+	resDeg, err := SyncIPLists(context.Background(), dstDir2, reqSmaller, SyncOptions{
 		BaseURL:      srv.URL,
 		CacheDir:     cacheDir,
 		ForceRefresh: true,
@@ -234,7 +257,7 @@ func TestSyncIPListsSingleSourceAndDegradedFallback(t *testing.T) {
 
 	// Offline + StrictRefresh must fail closed
 	serveMode = "down"
-	if _, err := SyncIPLists(context.Background(), filepath.Join(root, "dst3"), req, SyncOptions{
+	if _, err := SyncIPLists(context.Background(), filepath.Join(root, "dst3"), reqSmaller, SyncOptions{
 		BaseURL:       srv.URL,
 		CacheDir:      cacheDir,
 		ForceRefresh:  true,
@@ -242,4 +265,31 @@ func TestSyncIPListsSingleSourceAndDegradedFallback(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected StrictRefresh to reject fallback when upstream is down")
 	}
+}
+
+func TestLiveMetowolfAll32Regions(t *testing.T) {
+	if os.Getenv("SETIP_LIVE_METOWOLF_TEST") != "1" {
+		t.Skip("set SETIP_LIVE_METOWOLF_TEST=1 to run live metowolf 32-file check")
+	}
+	req := []string{"china.txt"}
+	for _, p := range region.Provinces {
+		req = append(req, p.Code+".txt")
+	}
+	if len(req) != 32 {
+		t.Fatalf("expected 32 required files, got %d", len(req))
+	}
+	root := t.TempDir()
+	res, err := SyncIPLists(context.Background(), filepath.Join(root, "dst"), req, SyncOptions{
+		BaseURL:       config.DefaultIPBaseURL,
+		CacheDir:      filepath.Join(root, "cache"),
+		ForceRefresh:  true,
+		StrictRefresh: true,
+	})
+	if err != nil {
+		t.Fatalf("live 32-file metowolf sync/validate failed: %v", err)
+	}
+	if res.Degraded || res.FromCache || res.DataHash == "" {
+		t.Fatalf("unexpected live sync result: %+v", res)
+	}
+	t.Logf("live metowolf 32-file verified OK: hash=%s", res.DataHash)
 }

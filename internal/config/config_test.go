@@ -217,6 +217,41 @@ func TestConfigValidationRejectsSchemaVersionAndFieldHoles(t *testing.T) {
 			toml:    "schema_version = 3\n[npm]\nenabled = true\nruntime = \"docker\"\ncontainer = \"\"\n",
 			wantSub: "npm.container",
 		},
+		{
+			name:    "foreign base_url rejected",
+			toml:    "schema_version = 3\n[general]\nbase_url = \"https://mirror.example.com/iplist/data\"\n",
+			wantSub: "metowolf",
+		},
+		{
+			name:    "base_url userinfo spoofing rejected",
+			toml:    "schema_version = 3\n[general]\nbase_url = \"https://metowolf.github.io@evil.com/data\"\n",
+			wantSub: "metowolf",
+		},
+		{
+			name:    "extra_allow CIDR host bits rejected",
+			toml:    "schema_version = 3\n[firewall]\nextra_allow = [\"1.2.3.4/24\"]\n",
+			wantSub: "主机位",
+		},
+		{
+			name:    "extra_allow loopback rejected",
+			toml:    "schema_version = 3\n[firewall]\nextra_allow = [\"127.0.0.1\"]\n",
+			wantSub: "extra_allow",
+		},
+		{
+			name:    "extra_allow multicast CIDR rejected",
+			toml:    "schema_version = 3\n[firewall]\nextra_allow = [\"224.0.0.0/4\"]\n",
+			wantSub: "extra_allow",
+		},
+		{
+			name:    "npm container whitelist rejects leading dot or symbol",
+			toml:    "schema_version = 3\n[npm]\ncontainer = \"-badname\"\n",
+			wantSub: "npm.container",
+		},
+		{
+			name:    "cn region rejected with china hint",
+			toml:    "schema_version = 3\n[[fw_rules]]\nregions = [\"cn\"]\nports = [\"443\"]\n",
+			wantSub: "china",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -228,5 +263,31 @@ func TestConfigValidationRejectsSchemaVersionAndFieldHoles(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %q", tc.wantSub, err.Error())
 			}
 		})
+	}
+}
+
+func TestMigrateDetailedWarningsAndDiscardedCount(t *testing.T) {
+	legacy := `
+BASE_URL="https://mirror.example.com/iplist/data"
+NPM_CF_REALIP="yes"
+garbage_line_without_eq
+RULES=(
+  "gx|443|on"
+  "malformed_no_pipe"
+)
+`
+	rep, err := ParseLegacyConfDetailed(legacy)
+	if err != nil {
+		t.Fatalf("ParseLegacyConfDetailed failed: %v", err)
+	}
+	if rep.Config.General.BaseURL != DefaultIPBaseURL {
+		t.Fatalf("expected foreign BASE_URL reset to %q, got %q", DefaultIPBaseURL, rep.Config.General.BaseURL)
+	}
+	if rep.Discarded != 4 || len(rep.Warnings) != 4 {
+		t.Fatalf("expected 4 discarded warnings, got discarded=%d warnings=%v", rep.Discarded, rep.Warnings)
+	}
+
+	if _, err := ParseLegacyConf("RULES=(\"cn|443|on\")\n"); err == nil || !strings.Contains(err.Error(), "china") {
+		t.Fatalf("expected cn rule in legacy conf to error suggesting china, got: %v", err)
 	}
 }

@@ -15,7 +15,7 @@ type Province struct {
 	Short string
 }
 
-// Provinces is the canonical ordered list of all 34 provincial divisions (matching GB/T 2260).
+// Provinces is the canonical ordered list of all 31 mainland provincial divisions (matching GB/T 2260).
 var Provinces = []Province{
 	{1, "110000", "北京", "bj"},
 	{2, "120000", "天津", "tj"},
@@ -48,16 +48,6 @@ var Provinces = []Province{
 	{29, "630000", "青海", "qh"},
 	{30, "640000", "宁夏", "nx"},
 	{31, "650000", "新疆", "xj"},
-	{32, "710000", "台湾", "tw"},
-	{33, "810000", "香港", "hk"},
-	{34, "820000", "澳门", "mo"},
-}
-
-// HKMOTWCodes contains Taiwan, Hong Kong, and Macau 6-digit codes.
-var HKMOTWCodes = map[string]bool{
-	"710000": true,
-	"810000": true,
-	"820000": true,
 }
 
 var (
@@ -88,24 +78,19 @@ func init() {
 	}
 	ShortToCode["china"] = "china"
 	ShortToName["china"] = "中国大陆"
-	ShortToCode["cn"] = "cn"
-	ShortToName["cn"] = "中国含港澳台"
 
 	NameToShort["中国大陆"] = "china"
 	NameToShort["中国内地"] = "china"
 	NameToShort["内地"] = "china"
 	NameToShort["大陆"] = "china"
 	NameToShort["全国"] = "china"
-	NameToShort["中国含港澳台"] = "cn"
-	NameToShort["全中国"] = "cn"
-	NameToShort["中国"] = "cn"
 }
 
 // IsReservedNPMName reports whether name collides with built-in region or special NPM conf stems.
 func IsReservedNPMName(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
 	switch low {
-	case "china", "cn", "allow", "cloudflare-realip":
+	case "china", "allow", "cloudflare-realip":
 		return true
 	}
 	if _, ok := ShortToCode[low]; ok {
@@ -117,17 +102,35 @@ func IsReservedNPMName(name string) bool {
 	return false
 }
 
-// ResolveToken normalizes a province short code, 6-digit code, index (1-34), Chinese name, or china/cn.
+// ResolveToken normalizes a province short code, 6-digit code, index (1-31), Chinese name, or china.
 func ResolveToken(tok string) (string, error) {
 	t := strings.TrimSpace(tok)
 	if t == "" {
 		return "", fmt.Errorf("未知的地区代码: %q", tok)
 	}
 	tl := strings.ToLower(t)
+	if tl == "cn" || t == "中国含港澳台" || t == "全中国" || t == "中国" {
+		return "", fmt.Errorf("已移除 cn 区域 (%q): 请改用 china 或省份组合", tok)
+	}
+	stripped := t
+	for _, suf := range provinceSuffixes {
+		if strings.HasSuffix(stripped, suf) {
+			stripped = strings.TrimSuffix(stripped, suf)
+			break
+		}
+	}
+	switch tl {
+	case "hk", "mo", "tw", "710000", "810000", "820000":
+		return "", fmt.Errorf("不支持地区 %q: 仅支持中国大陆 31 省及 china", tok)
+	}
+	switch stripped {
+	case "香港", "澳门", "台湾":
+		return "", fmt.Errorf("不支持地区 %q: 仅支持中国大陆 31 省及 china", tok)
+	}
 	if _, ok := ShortToCode[tl]; ok {
 		return tl, nil
 	}
-	if n, err := strconv.Atoi(tl); err == nil && n >= 1 && n <= 34 {
+	if n, err := strconv.Atoi(tl); err == nil && n >= 1 && n <= 31 {
 		if s, ok := NumToShort[n]; ok {
 			return s, nil
 		}
@@ -137,13 +140,6 @@ func ResolveToken(tok string) (string, error) {
 	}
 	if s, ok := NameToShort[t]; ok {
 		return s, nil
-	}
-	stripped := t
-	for _, suf := range provinceSuffixes {
-		if strings.HasSuffix(stripped, suf) {
-			stripped = strings.TrimSuffix(stripped, suf)
-			break
-		}
 	}
 	if stripped != "" {
 		if s, ok := NameToShort[stripped]; ok {
@@ -173,6 +169,15 @@ func ParseList(raw string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// FileKeyForShort returns the local cache filename (e.g. "450000.txt", "china.txt").
+func FileKeyForShort(short string) (string, error) {
+	code, ok := ShortToCode[short]
+	if !ok {
+		return "", fmt.Errorf("未知地区简码: %q", short)
+	}
+	return code + ".txt", nil
 }
 
 // EqualSets reports whether two region slices represent the same set (order-independent).
@@ -205,22 +210,10 @@ func FormatDisplay(shorts []string) string {
 	return strings.Join(parts, "+")
 }
 
-// FileKeyForShort returns the local cache filename (e.g. "450000.txt", "china.txt", "cn.txt").
-func FileKeyForShort(short string) (string, error) {
-	code, ok := ShortToCode[short]
-	if !ok {
-		return "", fmt.Errorf("未知地区简码: %q", short)
-	}
-	return code + ".txt", nil
-}
-
 // RemoteRelPath maps a local cache filename to its remote relative path.
 func RemoteRelPath(localName string) string {
-	switch localName {
-	case "china.txt":
+	if localName == "china.txt" {
 		return "special/china.txt"
-	case "cn.txt", "CN.txt":
-		return "country/CN.txt"
 	}
 	if len(localName) == 10 && strings.HasSuffix(localName, ".txt") {
 		code := localName[:6]

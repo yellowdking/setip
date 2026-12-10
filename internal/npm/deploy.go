@@ -36,6 +36,32 @@ func IsManagedConf(path string) bool {
 	return false
 }
 
+// isStaleManagedSymlink reports whether path is a symlink whose target is dangling or carries setip's managed header.
+func isStaleManagedSymlink(path string) bool {
+	lfi, err := os.Lstat(path)
+	if err != nil || lfi.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	tfi, sErr := os.Stat(path)
+	if sErr != nil {
+		return os.IsNotExist(sErr)
+	}
+	if !tfi.Mode().IsRegular() || tfi.Size() == 0 {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	lines := strings.SplitN(string(raw), "\n", 6)
+	for i := 0; i < len(lines) && i < 5; i++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), ManagedHeader) {
+			return true
+		}
+	}
+	return false
+}
+
 // GenerateConfs builds all managed Nginx allow/deny .conf files into genDir.
 // Returns the number of generated files.
 func GenerateConfs(cfg *config.Config, srcDir, genDir string) (int, error) {
@@ -83,9 +109,6 @@ func GenerateConfs(cfg *config.Config, srcDir, genDir string) (int, error) {
 	}
 
 	if err := writeRegionConf("china", []string{"china"}); err != nil {
-		return 0, err
-	}
-	if err := writeRegionConf("cn", []string{"cn"}); err != nil {
 		return 0, err
 	}
 	if cfg.NPM.AllProvinces {
@@ -173,6 +196,12 @@ func containerRunning(ctx context.Context, rt, name string) bool {
 	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
 
+var (
+	resolveRuntimeInst       = ResolveRuntimeInstance
+	testNginxInstFn          = testNginxInst
+	testAndReloadNginxInstFn = testAndReloadNginxInst
+)
+
 // DeployConfs atomically deploys managed .conf files from genDir to cfg.NPM.OutDir,
 // cleans up stale custom group .conf files (strip includes -> reload -> delete; never presets),
 // validates & reloads Nginx, and rolls back completely on any failure.
@@ -181,7 +210,7 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 	if reason := state.DestructiveTargetReason(cfg.NPM.OutDir); reason != "" {
 		return false, cleanRes, fmt.Errorf("NPM_OUT_DIR 路径不安全 (%s): %s", cfg.NPM.OutDir, reason)
 	}
-	rt, ct, nativeInst, err := ResolveRuntimeInstance(ctx, cfg)
+	rt, ct, nativeInst, err := resolveRuntimeInst(ctx, cfg)
 	if err != nil {
 		return false, cleanRes, err
 	}
@@ -227,6 +256,16 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 			continue
 		}
 		full := filepath.Join(cfg.NPM.OutDir, e.Name())
+		if lfi, lErr := os.Lstat(full); lErr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+			if _, conflict := newFiles[e.Name()]; conflict {
+				return false, cleanRes, fmt.Errorf("拒绝覆盖非受管同名符号链接: %s", full)
+			}
+			stem := strings.TrimSuffix(e.Name(), ".conf")
+			if !region.IsReservedNPMName(stem) && isStaleManagedSymlink(full) {
+				staleCustom = append(staleCustom, stem)
+			}
+			continue
+		}
 		if !IsManagedConf(full) {
 			if _, conflict := newFiles[e.Name()]; conflict {
 				return false, cleanRes, fmt.Errorf("拒绝覆盖非受管同名文件: %s", full)
@@ -258,7 +297,7 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 	}
 
 	if !changed && len(staleCustom) == 0 {
-		if err := testNginxInst(ctx, rt, ct, nativeInst); err != nil {
+		if err := testNginxInstFn(ctx, rt, ct, nativeInst); err != nil {
 			return false, cleanRes, err
 		}
 		return false, cleanRes, nil
@@ -296,7 +335,7 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 				return false, cleanRes, fmt.Errorf("部署 %s 失败（已回滚）: %w", name, err)
 			}
 		}
-		if err := testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix); err != nil {
+		if err := testAndReloadNginxInstFn(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix); err != nil {
 			if rbErr := rollback(); rbErr != nil {
 				return false, cleanRes, fmt.Errorf("Nginx 校验或重载失败 (%v)，且回滚失败: %v", err, rbErr)
 			}
@@ -311,7 +350,7 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 		if err != nil {
 			if changed {
 				rbErr := rollback()
-				relErr := testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix)
+				relErr := testAndReloadNginxInstFn(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix)
 				if rbErr != nil || relErr != nil {
 					return false, cr, fmt.Errorf("清理过期自定义组失败 (%v)，且回滚未完全成功 (files=%v, reload=%v)", err, rbErr, relErr)
 				}

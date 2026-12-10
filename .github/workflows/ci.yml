@@ -62,7 +62,7 @@ jobs:
           mkdir -p "$SETIP_DIR/cache"
 
           ./dist/setip-linux-amd64 fw add gx 443 --json
-          ./dist/setip-linux-amd64 pf add 40588 192.168.5.14 same both nas --json
+          ./dist/setip-linux-amd64 pf add 40588 192.168.5.14 same --proto both --label nas --json
           ./dist/setip-linux-amd64 npm add gx_gd gx,gd --json
           ./dist/setip-linux-amd64 status --json
 

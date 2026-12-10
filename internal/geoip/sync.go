@@ -80,7 +80,7 @@ func downloadBounded(ctx context.Context, client *http.Client, rawURL string, ma
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "setip/3.1")
+	req.Header.Set("User-Agent", "setip/3.2")
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -100,13 +100,24 @@ func downloadBounded(ctx context.Context, client *http.Client, rawURL string, ma
 	return os.WriteFile(dstPath, data, 0o644)
 }
 
-var newSyncHTTPClient = newHTTPSClient
+var (
+	newSyncHTTPClient   = newHTTPSClient
+	validateSyncBaseURL = config.ValidateMetowolfBaseURL
+)
 
 // SyncIPLists ensures all reqFiles exist in dstDir (preferring verified local cache unless ForceRefresh),
 // downloads from the configured HTTPS source (default metowolf), verifies invariants & delta guards,
 // and atomically swaps CacheDir. On network/validation error, falls back to local cache unless StrictRefresh.
 func SyncIPLists(ctx context.Context, dstDir string, reqFiles []string, opts SyncOptions) (SyncResult, error) {
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return SyncResult{}, err
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = config.DefaultIPBaseURL
+	}
+	if err := validateSyncBaseURL(baseURL); err != nil {
 		return SyncResult{}, err
 	}
 
@@ -121,10 +132,6 @@ func SyncIPLists(ctx context.Context, dstDir string, reqFiles []string, opts Syn
 	}
 
 	// 2. Single HTTPS upstream download
-	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
-	if baseURL == "" {
-		baseURL = config.DefaultIPBaseURL
-	}
 	client, err := newSyncHTTPClient(opts.Proxy, 45*time.Second)
 	if err != nil {
 		return SyncResult{}, err
@@ -261,23 +268,7 @@ func atomicSwapCacheDir(cacheDir, newSrcDir string, reqFiles []string) error {
 		}
 	}()
 
-	// Preserve unaffected cached .txt files from previous cache
-	reqSet := map[string]bool{}
-	for _, rf := range reqFiles {
-		reqSet[rf] = true
-	}
-	if entries, err := os.ReadDir(cacheDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".txt") && !reqSet[e.Name()] {
-				p := filepath.Join(cacheDir, e.Name())
-				if fi, lErr := os.Lstat(p); lErr == nil && fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
-					if b, err := os.ReadFile(p); err == nil {
-						_ = os.WriteFile(filepath.Join(genDir, e.Name()), b, 0o644)
-					}
-				}
-			}
-		}
-	}
+	// Cache retains only the active reqFiles set for this apply cycle.
 	if err := copyAllFromDir(newSrcDir, genDir, reqFiles); err != nil {
 		return err
 	}

@@ -634,3 +634,238 @@ func TestPFApplyRollsBackBothCompatAndNFTOnCompatFailure(t *testing.T) {
 		t.Fatalf("expected OK=false and PF.Applied=false, got %+v", rep)
 	}
 }
+
+func TestConfirmRejectsMalformedJSONAndInvalidPolicyHash(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	cfg := config.Default()
+	_ = cfg.Save(app.Paths.ConfigFile)
+
+	// 1. Corrupt non-JSON marker fails closed and preserves marker + state.json
+	if err := os.WriteFile(app.Paths.UnconfirmedFW, []byte("not-json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rc := app.Run(context.Background(), []string{"confirm", "--json"}); rc == 0 {
+		t.Fatalf("expected corrupt JSON marker to fail confirm")
+	}
+	if _, err := os.Stat(app.Paths.UnconfirmedFW); err != nil {
+		t.Fatalf("corrupt marker must not be deleted on failed confirm")
+	}
+
+	// 2. Non-64-hex ssh_policy_hash fails closed and preserves marker + state.json
+	badHashes := []string{
+		`{"ssh_policy_hash":""}`,
+		`{"ssh_policy_hash":"short-hash"}`,
+		`{"ssh_policy_hash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}`,
+	}
+	for _, raw := range badHashes {
+		outBuf.Reset()
+		_ = os.WriteFile(app.Paths.UnconfirmedFW, []byte(raw+"\n"), 0o600)
+		if rc := app.Run(context.Background(), []string{"confirm", "--json"}); rc == 0 {
+			t.Fatalf("expected invalid policy hash %s to fail confirm", raw)
+		}
+		if _, err := os.Stat(app.Paths.UnconfirmedFW); err != nil {
+			t.Fatalf("marker must be preserved when ssh_policy_hash is invalid (%s)", raw)
+		}
+		st, _ := state.LoadApplied(app.Paths.StateFile)
+		if st.SSHPolicyHash != "" {
+			t.Fatalf("state.json must not record invalid hash %q", st.SSHPolicyHash)
+		}
+	}
+
+	// 3. Valid 64-char lowercase hex hash succeeds and deletes marker
+	validHash := strings.Repeat("a1b2c3d4", 8)
+	outBuf.Reset()
+	_ = os.WriteFile(app.Paths.UnconfirmedFW, []byte(`{"ssh_policy_hash":"`+validHash+`"}`+"\n"), 0o600)
+	if rc := app.Run(context.Background(), []string{"confirm", "--json"}); rc != 0 {
+		t.Fatalf("expected valid hash confirm to succeed, rc=%d out=%s", rc, outBuf.String())
+	}
+	if _, err := os.Stat(app.Paths.UnconfirmedFW); !os.IsNotExist(err) {
+		t.Fatalf("expected marker removed after valid confirm")
+	}
+	st, _ := state.LoadApplied(app.Paths.StateFile)
+	if st.SSHPolicyHash != validHash {
+		t.Fatalf("expected persisted SSHPolicyHash=%q, got %q", validHash, st.SSHPolicyHash)
+	}
+}
+
+func TestApplyAbortsFWOnComputeSSHDataHashFailure(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	cfg := config.Default()
+	cfg.FWRules = []config.FWRule{{Regions: []string{"gx"}, Ports: []string{"22"}, Enabled: true}}
+	_ = cfg.Save(app.Paths.ConfigFile)
+
+	var capturedSrcDir string
+	app.ops.syncIPLists = func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error) {
+		capturedSrcDir = dstDir
+		_ = os.MkdirAll(dstDir, 0o755)
+		sample := "114.10.1.0/24\n114.10.3.0/24\n114.10.5.0/24\n114.10.7.0/24\n114.10.9.0/24\n"
+		for _, rf := range reqFiles {
+			_ = os.WriteFile(filepath.Join(dstDir, rf), []byte(sample), 0o644)
+		}
+		return geoip.SyncResult{DataHash: "datahash-v1"}, nil
+	}
+	// Simulate 450000.txt vanishing right before ComputeSSHDataHash runs
+	app.ops.detectSSHPorts = func() []int {
+		_ = os.Remove(filepath.Join(capturedSrcDir, "450000.txt"))
+		return []int{22}
+	}
+	nftCalled := false
+	app.ops.applyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		nftCalled = true
+		return nil
+	}
+
+	rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"})
+	if rc == 0 {
+		t.Fatalf("expected apply to fail when ComputeSSHDataHash errors")
+	}
+	if nftCalled {
+		t.Fatalf("applyNFT must NOT be called when ComputeSSHDataHash fails")
+	}
+	var rep ApplyReport
+	_ = json.Unmarshal(outBuf.Bytes(), &rep)
+	if rep.FW.Applied || !strings.Contains(rep.FW.Error, "哈希") {
+		t.Fatalf("expected FW aborted with hash error, got %+v", rep.FW)
+	}
+}
+
+func TestSyncBootAndSchedulerHashShortCircuit(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	cfg := config.Default()
+	cfg.FWRules = []config.FWRule{{Regions: []string{"gx"}, Ports: []string{"443"}, Enabled: true}}
+	_ = cfg.Save(app.Paths.ConfigFile)
+
+	bootCalls, schedCalls := 0, 0
+	app.ops.syncBoot = func(ctx context.Context, paths state.Paths, needBoot bool) error {
+		bootCalls++
+		return nil
+	}
+	app.ops.syncScheduler = func(ctx context.Context, cfg *config.Config, paths state.Paths) error {
+		schedCalls++
+		return nil
+	}
+
+	// First apply executes both
+	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"}); rc != 0 {
+		t.Fatalf("first apply failed: %s", outBuf.String())
+	}
+	if bootCalls != 1 || schedCalls != 1 {
+		t.Fatalf("expected boot=1 sched=1 after first apply, got %d, %d", bootCalls, schedCalls)
+	}
+
+	// Second apply short-circuits both when config hashes match
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"}); rc != 0 {
+		t.Fatalf("second apply failed: %s", outBuf.String())
+	}
+	if bootCalls != 1 || schedCalls != 1 {
+		t.Fatalf("expected boot & sched short-circuited on repeat apply, got %d, %d", bootCalls, schedCalls)
+	}
+
+	// Changing cron.schedule triggers only syncScheduler
+	cfg.Cron.Schedule = "0 5 * * 3"
+	_ = cfg.Save(app.Paths.ConfigFile)
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"}); rc != 0 {
+		t.Fatalf("apply after cron change failed: %s", outBuf.String())
+	}
+	if bootCalls != 1 || schedCalls != 2 {
+		t.Fatalf("expected only syncScheduler to re-run (boot=1, sched=2), got %d, %d", bootCalls, schedCalls)
+	}
+
+	// --force bypasses short-circuit and runs both
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--force", "--json"}); rc != 0 {
+		t.Fatalf("forced apply failed: %s", outBuf.String())
+	}
+	if bootCalls != 2 || schedCalls != 3 {
+		t.Fatalf("expected --force to run both (boot=2, sched=3), got %d, %d", bootCalls, schedCalls)
+	}
+}
+
+func TestDuplicateFWAndNPMAddAreIdempotentAndRejectCNHK(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+
+	// cn & hk rejected everywhere
+	for _, bad := range []string{"cn", "hk", "tw", "mo"} {
+		outBuf.Reset()
+		if rc := app.Run(context.Background(), []string{"fw", "add", bad, "443", "--json"}); rc == 0 {
+			t.Fatalf("expected fw add %s to fail", bad)
+		}
+	}
+
+	// FW add idempotent
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"fw", "add", "gx,gd", "443,8443", "--json"}); rc != 0 {
+		t.Fatalf("first fw add failed: %s", outBuf.String())
+	}
+	var m map[string]any
+	_ = json.Unmarshal(outBuf.Bytes(), &m)
+	if m["changed"] != true {
+		t.Fatalf("expected first fw add changed=true, got %+v", m)
+	}
+
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"fw", "add", "gd,gx", "8443,443", "--json"}); rc != 0 {
+		t.Fatalf("duplicate fw add failed: %s", outBuf.String())
+	}
+	_ = json.Unmarshal(outBuf.Bytes(), &m)
+	if m["changed"] != false {
+		t.Fatalf("expected duplicate fw add changed=false, got %+v", m)
+	}
+	cfg, _ := config.Load(app.Paths.ConfigFile)
+	if len(cfg.FWRules) != 1 {
+		t.Fatalf("expected duplicate fw add not to append second rule, got %d", len(cfg.FWRules))
+	}
+
+	// NPM add idempotent
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"npm", "add", "mygrp", "gx,gd", "--json"}); rc != 0 {
+		t.Fatalf("first npm add failed: %s", outBuf.String())
+	}
+	_ = json.Unmarshal(outBuf.Bytes(), &m)
+	if m["changed"] != true {
+		t.Fatalf("expected first npm add changed=true, got %+v", m)
+	}
+
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"npm", "add", "mygrp", "gd,gx", "--json"}); rc != 0 {
+		t.Fatalf("duplicate npm add failed: %s", outBuf.String())
+	}
+	_ = json.Unmarshal(outBuf.Bytes(), &m)
+	if m["changed"] != false {
+		t.Fatalf("expected duplicate npm add changed=false, got %+v", m)
+	}
+}
+
+func TestMigrateJSONReportsDiscardedWarningsAndRejectsCN(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	legacy := "BASE_URL=\"https://mirror.example.com/data\"\nOLD_UNUSED=\"abc\"\nRULES=(\"gx|443|on\")\n"
+	_ = os.WriteFile(app.Paths.LegacyConfFile, []byte(legacy), 0o600)
+
+	if rc := app.Run(context.Background(), []string{"migrate", "--json"}); rc != 0 {
+		t.Fatalf("migrate failed: %s", outBuf.String())
+	}
+	var m map[string]any
+	if err := json.Unmarshal(outBuf.Bytes(), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["discarded"] != float64(2) {
+		t.Fatalf("expected discarded=2, got %+v", m)
+	}
+	warns, _ := m["warnings"].([]any)
+	if len(warns) != 2 {
+		t.Fatalf("expected 2 warnings, got %+v", m["warnings"])
+	}
+	cfg, err := config.Load(app.Paths.ConfigFile)
+	if err != nil || cfg.General.BaseURL != config.DefaultIPBaseURL {
+		t.Fatalf("expected saved base_url reset to default, got %v err=%v", cfg, err)
+	}
+
+	// Legacy conf with cn must error suggesting china
+	_ = os.WriteFile(app.Paths.LegacyConfFile, []byte("RULES=(\"cn|443|on\")\n"), 0o600)
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"migrate", "--json"}); rc == 0 || !strings.Contains(outBuf.String(), "china") {
+		t.Fatalf("expected migrate of cn rule to fail with china hint, rc=%d out=%s", rc, outBuf.String())
+	}
+}

@@ -9,30 +9,57 @@ import (
 	"github.com/yellowdking/setip/internal/region"
 )
 
+// MigrateReport summarizes legacy config migration results including discarded items and warnings.
+type MigrateReport struct {
+	Config    *Config  `json:"config"`
+	Discarded int      `json:"discarded"`
+	Warnings  []string `json:"warnings,omitempty"`
+}
+
 // MigrateLegacyConf parses a v1/v2 shell-style geoip.conf (pure data, zero exec) into a v3 Config.
 func MigrateLegacyConf(path string) (*Config, error) {
-	fi, err := os.Lstat(path)
+	rep, err := MigrateLegacyConfDetailed(path)
 	if err != nil {
 		return nil, err
 	}
+	return rep.Config, nil
+}
+
+// MigrateLegacyConfDetailed parses a legacy geoip.conf file and returns discarded counts and warnings.
+func MigrateLegacyConfDetailed(path string) (MigrateReport, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return MigrateReport{}, err
+	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("旧配置文件路径非法: %s", path)
+		return MigrateReport{}, fmt.Errorf("旧配置文件路径非法: %s", path)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return MigrateReport{}, err
 	}
-	return ParseLegacyConf(string(raw))
+	return ParseLegacyConfDetailed(string(raw))
 }
 
 // ParseLegacyConf converts legacy geoip.conf text into a validated v3 Config.
 func ParseLegacyConf(text string) (*Config, error) {
+	rep, err := ParseLegacyConfDetailed(text)
+	if err != nil {
+		return nil, err
+	}
+	return rep.Config, nil
+}
+
+// ParseLegacyConfDetailed converts legacy geoip.conf text into a validated v3 Config with warnings.
+func ParseLegacyConfDetailed(text string) (MigrateReport, error) {
 	text = strings.TrimPrefix(text, "\ufeff")
 	cfg := Default()
+	rep := MigrateReport{Config: cfg}
 	inArr := ""
 	var rawRules, rawPFRules []string
 
-	for _, rawLine := range strings.Split(text, "\n") {
+	for idx, rawLine := range strings.Split(text, "\n") {
+		lineNo := idx + 1
 		s := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
 		if s == "" || strings.HasPrefix(s, "#") {
 			continue
@@ -79,6 +106,8 @@ func ParseLegacyConf(text string) (*Config, error) {
 		}
 		eq := strings.IndexByte(s, '=')
 		if eq <= 0 {
+			rep.Discarded++
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("第 %d 行: 已丢弃无法识别的配置行 %q", lineNo, s))
 			continue
 		}
 		k := strings.TrimSpace(s[:eq])
@@ -88,12 +117,17 @@ func ParseLegacyConf(text string) (*Config, error) {
 			cfg.General.Proxy = v
 		case "BASE_URL":
 			if v != "" {
-				cfg.General.BaseURL = v
+				if err := ValidateMetowolfBaseURL(v); err != nil {
+					rep.Discarded++
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("第 %d 行: 已丢弃非官方 BASE_URL=%q，重置为默认源 %s", lineNo, v, DefaultIPBaseURL))
+				} else {
+					cfg.General.BaseURL = v
+				}
 			}
 		case "ENABLE_NPM":
 			b, err := parseLegacyBool(k, v)
 			if err != nil {
-				return nil, err
+				return MigrateReport{}, err
 			}
 			cfg.NPM.Enabled = b
 		case "NPM_RUNTIME":
@@ -115,19 +149,19 @@ func ParseLegacyConf(text string) (*Config, error) {
 		case "NPM_ALL_PROVINCES":
 			b, err := parseLegacyBool(k, v)
 			if err != nil {
-				return nil, err
+				return MigrateReport{}, err
 			}
 			cfg.NPM.AllProvinces = b
 		case "ENABLE_FW":
 			b, err := parseLegacyBool(k, v)
 			if err != nil {
-				return nil, err
+				return MigrateReport{}, err
 			}
 			cfg.Firewall.Enabled = b
 		case "LOCAL_ALLOW":
 			b, err := parseLegacyBool(k, v)
 			if err != nil {
-				return nil, err
+				return MigrateReport{}, err
 			}
 			cfg.Firewall.LocalAllow = b
 		case "IPV6_MODE":
@@ -136,54 +170,59 @@ func ParseLegacyConf(text string) (*Config, error) {
 			}
 		case "EXTRA_ALLOW":
 			if v != "" {
-				rep := strings.NewReplacer(",", " ", "，", " ", ";", " ")
-				cfg.Firewall.ExtraAllow = strings.Fields(rep.Replace(v))
+				repSep := strings.NewReplacer(",", " ", "，", " ", ";", " ")
+				cfg.Firewall.ExtraAllow = strings.Fields(repSep.Replace(v))
 			}
 		case "ENABLE_SSH_ROLLBACK":
 			b, err := parseLegacyBool(k, v)
 			if err != nil {
-				return nil, err
+				return MigrateReport{}, err
 			}
 			cfg.Firewall.SSHRollback = b
 		case "SSH_ROLLBACK_TIMEOUT":
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				cfg.Firewall.SSHRollbackTimeout = n
 			} else {
-				return nil, fmt.Errorf("旧配置键 %s 值无效: %q（需为正整数）", k, v)
+				return MigrateReport{}, fmt.Errorf("旧配置键 %s 值无效: %q（需为正整数）", k, v)
 			}
 		case "ENABLE_PF":
 			b, err := parseLegacyBool(k, v)
 			if err != nil {
-				return nil, err
+				return MigrateReport{}, err
 			}
 			cfg.Forward.Enabled = b
 		case "PF_DNS_CRON":
 			b, err := parseLegacyBool(k, v)
 			if err != nil {
-				return nil, err
+				return MigrateReport{}, err
 			}
 			cfg.Forward.DNSCron = b
 		case "ENABLE_CRON":
 			b, err := parseLegacyBool(k, v)
 			if err != nil {
-				return nil, err
+				return MigrateReport{}, err
 			}
 			cfg.Cron.Enabled = b
 		case "CRON_SCHEDULE":
 			if v != "" {
 				cfg.Cron.Schedule = v
 			}
+		default:
+			rep.Discarded++
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("第 %d 行: 已丢弃不再支持的配置项 %s", lineNo, k))
 		}
 	}
 
 	for _, r := range rawRules {
 		parts := strings.Split(r, "|")
 		if len(parts) < 2 {
+			rep.Discarded++
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("已丢弃格式不完整的 RULES 条目 %q", r))
 			continue
 		}
 		regions, err := region.ParseList(parts[0])
 		if err != nil {
-			return nil, fmt.Errorf("迁移 RULES 失败 (%q): %w", r, err)
+			return MigrateReport{}, fmt.Errorf("迁移 RULES 失败 (%q): %w", r, err)
 		}
 		target := strings.TrimSpace(parts[1])
 		enabled := true
@@ -217,6 +256,8 @@ func ParseLegacyConf(text string) (*Config, error) {
 	for _, r := range rawPFRules {
 		parts := strings.Split(r, "|")
 		if len(parts) < 4 {
+			rep.Discarded++
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("已丢弃格式不完整的 PF_RULES 条目 %q", r))
 			continue
 		}
 		label := ""
@@ -238,9 +279,9 @@ func ParseLegacyConf(text string) (*Config, error) {
 	}
 
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return MigrateReport{}, err
 	}
-	return cfg, nil
+	return rep, nil
 }
 
 func parseLegacyBool(key, val string) (bool, error) {

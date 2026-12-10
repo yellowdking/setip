@@ -21,6 +21,8 @@ type AppliedState struct {
 	SSHPolicyHash   string `json:"ssh_policy_hash"`
 	FWCacheHash     string `json:"fw_cache_hash"`
 	NPMCacheHash    string `json:"npm_cache_hash"`
+	BootHash        string `json:"boot_hash"`
+	SchedulerHash   string `json:"scheduler_hash"`
 	AppliedDataHash string `json:"applied_data_hash"`
 	AppliedAt       string `json:"applied_at"`
 }
@@ -219,6 +221,36 @@ func ComputeModuleHash(cfg *config.Config, module string) string {
 	default:
 		return ""
 	}
+	b, _ := json.Marshal(payload)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// ComputeBootHash computes a deterministic SHA-256 over service/sysctl inputs affecting syncBoot.
+func ComputeBootHash(cfg *config.Config, rulesNFT, pfNFT, binPath string) string {
+	needBoot := (cfg.Firewall.Enabled && len(cfg.FWRules) > 0) || (cfg.Forward.Enabled && len(cfg.PFRules) > 0)
+	payload := struct {
+		NeedBoot  bool   `json:"need_boot"`
+		FWEnabled bool   `json:"fw_enabled"`
+		PFEnabled bool   `json:"pf_enabled"`
+		RulesNFT  string `json:"rules_nft"`
+		PFNFT     string `json:"pf_nft"`
+		BinPath   string `json:"bin_path"`
+	}{needBoot, cfg.Firewall.Enabled, cfg.Forward.Enabled, rulesNFT, pfNFT, binPath}
+	b, _ := json.Marshal(payload)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// ComputeSchedulerHash computes a deterministic SHA-256 over cron inputs affecting syncScheduler.
+func ComputeSchedulerHash(cfg *config.Config, binPath string) string {
+	payload := struct {
+		CronEnabled bool   `json:"cron_enabled"`
+		CronSched   string `json:"cron_schedule"`
+		PFEnabled   bool   `json:"pf_enabled"`
+		PFDNSCron   bool   `json:"pf_dns_cron"`
+		BinPath     string `json:"bin_path"`
+	}{cfg.Cron.Enabled, cfg.Cron.Schedule, cfg.Forward.Enabled, cfg.Forward.DNSCron, binPath}
 	b, _ := json.Marshal(payload)
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])

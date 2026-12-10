@@ -80,10 +80,6 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 
 	// Cross-file subset & pairwise disjoint-province invariants
 	chinaSpans, hasChina := loaded["china.txt"]
-	cnSpans, hasCN := loaded["cn.txt"]
-	if hasChina && hasCN && !IsSubset(cnSpans, chinaSpans) {
-		return "", fmt.Errorf("GeoIP 不变量校验失败: cn.txt 存在超出 china.txt 的网段")
-	}
 
 	var seenProvSpans []Span
 	for _, p := range region.Provinces {
@@ -92,13 +88,8 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 		if !ok {
 			continue
 		}
-		if !region.HKMOTWCodes[p.Code] {
-			if hasChina && !IsSubset(pSpans, chinaSpans) {
-				return "", fmt.Errorf("GeoIP 不变量校验失败: %s (%s) 存在超出 china.txt 的网段", fname, p.Short)
-			}
-			if hasCN && !IsSubset(pSpans, cnSpans) {
-				return "", fmt.Errorf("GeoIP 不变量校验失败: %s (%s) 存在超出 cn.txt 的网段", fname, p.Short)
-			}
+		if hasChina && !IsSubset(pSpans, chinaSpans) {
+			return "", fmt.Errorf("GeoIP 不变量校验失败: %s (%s) 存在超出 china.txt 的网段", fname, p.Short)
 		}
 		if OverlapsAny(pSpans, seenProvSpans) {
 			return "", fmt.Errorf("GeoIP 不变量校验失败: %s (%s) 与其他省份存在网段重叠", fname, p.Short)
@@ -113,7 +104,7 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 			newSpans := loaded[fname]
 			prevP := filepath.Join(opts.PrevCacheDir, fname)
 			if !fileIsRegular(prevP) {
-				if prevHasData && (fname == "china.txt" || fname == "cn.txt") {
+				if prevHasData && fname == "china.txt" {
 					return "", fmt.Errorf("本地缓存缺少基线文件 %s，无法建立防暴增/防骤降基线（如确认重初始化请清空缓存目录后重试）", fname)
 				}
 				continue
@@ -127,7 +118,7 @@ func ValidateDatasetDir(dir string, reqFiles []string, opts ValidateOptions) (st
 				continue
 			}
 			newIPs := CountIPs(newSpans)
-			isNat := fname == "china.txt" || fname == "cn.txt" || strings.EqualFold(fname, "cn.txt")
+			isNat := fname == "china.txt"
 			if !opts.AllowExpansion {
 				maxGrow := MaxProvinceExpandRatio
 				if isNat {

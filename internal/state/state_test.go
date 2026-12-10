@@ -22,6 +22,8 @@ func TestAtomicWriteFileSuccessAndAppliedState(t *testing.T) {
 	p := filepath.Join(dir, "state.json")
 	in := AppliedState{
 		FWHash:          "abc123",
+		BootHash:        "boot456",
+		SchedulerHash:   "sched789",
 		AppliedDataHash: "deadbeef0123",
 	}
 	if err := SaveApplied(p, in); err != nil {
@@ -31,7 +33,7 @@ func TestAtomicWriteFileSuccessAndAppliedState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadApplied failed: %v", err)
 	}
-	if got.FWHash != in.FWHash || got.AppliedDataHash != in.AppliedDataHash {
+	if got.FWHash != in.FWHash || got.BootHash != in.BootHash || got.SchedulerHash != in.SchedulerHash || got.AppliedDataHash != in.AppliedDataHash {
 		t.Fatalf("mismatch: got %+v want %+v", got, in)
 	}
 }
