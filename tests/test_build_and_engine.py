@@ -957,7 +957,26 @@ class TestEngineV140(unittest.TestCase):
     def test_v250_manifest_ed25519_disjoint_anti_expansion_iana_and_rfc6761(self) -> None:
         import base64
         import hashlib
-        import sync_ip_data
+
+        def _clamp(seed: bytes) -> tuple[int, bytes]:
+            h = hashlib.sha512(seed).digest()
+            a = int.from_bytes(h[:32], "little")
+            a &= (1 << 254) - 8
+            a |= 1 << 254
+            return a, h[32:]
+
+        def _pub_from_seed(seed: bytes) -> bytes:
+            a, _ = _clamp(seed)
+            return engine._ed_point_compress(engine._ed_point_mul(a, engine._ED_B))
+
+        def _sign(seed: bytes, msg: bytes) -> bytes:
+            a, prefix = _clamp(seed)
+            pub_b = engine._ed_point_compress(engine._ed_point_mul(a, engine._ED_B))
+            r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % engine._ED_L
+            r_enc = engine._ed_point_compress(engine._ed_point_mul(r, engine._ED_B))
+            k = int.from_bytes(hashlib.sha512(r_enc + pub_b + msg).digest(), "little") % engine._ED_L
+            s = (r + k * a) % engine._ED_L
+            return r_enc + s.to_bytes(32, "little")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -966,7 +985,7 @@ class TestEngineV140(unittest.TestCase):
 
             # 1) Signed manifest.json + SHA-256 + disjoint_provinces passes
             seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-            pub = sync_ip_data.ed25519_public_from_seed(seed)
+            pub = _pub_from_seed(seed)
             files_meta = {}
             for p_txt in sorted(cache.glob("*.txt")):
                 rel_key = engine._local_name_to_manifest_rel(p_txt.name)
@@ -997,7 +1016,7 @@ class TestEngineV140(unittest.TestCase):
             mf_path = cache / "manifest.json"
             sig_path = cache / "manifest.json.sig"
             mf_path.write_bytes(mf_bytes)
-            sig_raw = sync_ip_data.ed25519_sign(seed, mf_bytes)
+            sig_raw = _sign(seed, mf_bytes)
             sig_path.write_text(base64.b64encode(sig_raw).decode("ascii") + "\n", encoding="ascii")
 
             _run_engine_with_env(

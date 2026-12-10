@@ -265,27 +265,41 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 	}
 
 	// Atomic write all new/updated files
-	rollback := func() {
+	rollback := func() error {
+		var rbErrs []string
 		for name, orig := range backup {
-			_ = state.AtomicWriteFile(filepath.Join(cfg.NPM.OutDir, name), orig, 0o644)
+			if rErr := state.AtomicWriteFile(filepath.Join(cfg.NPM.OutDir, name), orig, 0o644); rErr != nil {
+				rbErrs = append(rbErrs, fmt.Sprintf("恢复 %s 失败: %v", name, rErr))
+			}
 		}
 		for name := range newFiles {
 			if _, existed := backup[name]; !existed {
-				_ = os.Remove(filepath.Join(cfg.NPM.OutDir, name))
+				p := filepath.Join(cfg.NPM.OutDir, name)
+				if rErr := os.Remove(p); rErr != nil && !os.IsNotExist(rErr) {
+					rbErrs = append(rbErrs, fmt.Sprintf("清理新增 %s 失败: %v", name, rErr))
+				}
 			}
 		}
+		if len(rbErrs) > 0 {
+			return fmt.Errorf("%s", strings.Join(rbErrs, "; "))
+		}
+		return nil
 	}
 
 	reloaded := false
 	if changed {
 		for name, data := range newFiles {
 			if err := state.AtomicWriteFile(filepath.Join(cfg.NPM.OutDir, name), data, 0o644); err != nil {
-				rollback()
+				if rbErr := rollback(); rbErr != nil {
+					return false, cleanRes, fmt.Errorf("部署 %s 失败 (%v)，且回滚失败: %v", name, err, rbErr)
+				}
 				return false, cleanRes, fmt.Errorf("部署 %s 失败（已回滚）: %w", name, err)
 			}
 		}
 		if err := testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix); err != nil {
-			rollback()
+			if rbErr := rollback(); rbErr != nil {
+				return false, cleanRes, fmt.Errorf("Nginx 校验或重载失败 (%v)，且回滚失败: %v", err, rbErr)
+			}
 			return false, cleanRes, fmt.Errorf("Nginx 校验或重载失败（已回滚）: %w", err)
 		}
 		reloaded = true
@@ -296,8 +310,12 @@ func DeployConfs(ctx context.Context, cfg *config.Config, genDir string) (bool, 
 		cr, err := RemoveCustomGroupConfs(ctx, cfg, staleCustom)
 		if err != nil {
 			if changed {
-				rollback()
-				_ = testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix)
+				rbErr := rollback()
+				relErr := testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix)
+				if rbErr != nil || relErr != nil {
+					return false, cr, fmt.Errorf("清理过期自定义组失败 (%v)，且回滚未完全成功 (files=%v, reload=%v)", err, rbErr, relErr)
+				}
+				return false, cr, fmt.Errorf("%w（已完整回滚配置变更）", err)
 			}
 			return false, cr, err
 		}

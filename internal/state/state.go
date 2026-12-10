@@ -15,14 +15,14 @@ import (
 
 // AppliedState is persisted atomically in /opt/geoip/state.json.
 type AppliedState struct {
-	FWHash        string `json:"fw_hash"`
-	PFHash        string `json:"pf_hash"`
-	NPMHash       string `json:"npm_hash"`
-	SSHPolicyHash string `json:"ssh_policy_hash"`
-	FWCacheHash   string `json:"fw_cache_hash"`
-	NPMCacheHash  string `json:"npm_cache_hash"`
-	AppliedDataTS string `json:"applied_data_ts"`
-	AppliedAt     string `json:"applied_at"`
+	FWHash          string `json:"fw_hash"`
+	PFHash          string `json:"pf_hash"`
+	NPMHash         string `json:"npm_hash"`
+	SSHPolicyHash   string `json:"ssh_policy_hash"`
+	FWCacheHash     string `json:"fw_cache_hash"`
+	NPMCacheHash    string `json:"npm_cache_hash"`
+	AppliedDataHash string `json:"applied_data_hash"`
+	AppliedAt       string `json:"applied_at"`
 }
 
 // Paths holds all resolved state paths under BaseDir (default /opt/geoip).
@@ -40,6 +40,8 @@ type Paths struct {
 	PausePFFile    string
 	UnconfirmedFW  string
 	PrevSnapFW     string
+	RollbackErrFW  string
+	WatchdogLog    string
 	LastGoodFW     string
 	LogFile        string
 	BinPath        string
@@ -65,6 +67,8 @@ func DefaultPaths() Paths {
 		PausePFFile:    filepath.Join(base, ".pause_pf"),
 		UnconfirmedFW:  filepath.Join(base, ".fw_unconfirmed"),
 		PrevSnapFW:     filepath.Join(base, ".fw_prev.nft"),
+		RollbackErrFW:  filepath.Join(base, ".fw_rollback_err"),
+		WatchdogLog:    filepath.Join(base, "watchdog.log"),
 		LastGoodFW:     filepath.Join(base, ".fw_last_good.json"),
 		LogFile:        filepath.Join(base, "update.log"),
 		BinPath:        envOr("SETIP_BIN_PATH", "/usr/local/bin/setip"),
@@ -158,14 +162,21 @@ func AtomicWriteFile(dst string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-// LoadApplied reads state.json; returns zero AppliedState if absent.
+// LoadApplied reads state.json (rejecting symlinks); returns zero AppliedState if absent.
 func LoadApplied(path string) (AppliedState, error) {
 	var st AppliedState
-	raw, err := os.ReadFile(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return st, nil
 		}
+		return st, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return st, fmt.Errorf("state.json 不能为符号链接或非常规文件: %s", path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
 		return st, err
 	}
 	if err := json.Unmarshal(raw, &st); err != nil {
@@ -218,7 +229,7 @@ type PauseState struct {
 	Until int64 `json:"until"` // -1 = indefinite, >0 = unix epoch
 }
 
-// IsPaused checks if a pause file is active (cleaning up expired/corrupt markers).
+// IsPaused reports whether a valid, unexpired pause marker exists without mutating disk state.
 func IsPaused(path string) bool {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -226,17 +237,12 @@ func IsPaused(path string) bool {
 	}
 	var ps PauseState
 	if err := json.Unmarshal(raw, &ps); err != nil {
-		_ = os.Remove(path)
 		return false
 	}
 	if ps.Until == -1 {
 		return true
 	}
-	if ps.Until > 0 && time.Now().Unix() < ps.Until {
-		return true
-	}
-	_ = os.Remove(path)
-	return false
+	return ps.Until > 0 && time.Now().Unix() < ps.Until
 }
 
 // ReadPause reads a pause marker without deleting it.

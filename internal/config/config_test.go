@@ -197,6 +197,26 @@ func TestConfigValidationRejectsSchemaVersionAndFieldHoles(t *testing.T) {
 			toml:    "schema_version = 3\n[cron]\nenabled = false\nschedule = \"not-a-cron\"\n",
 			wantSub: "cron.schedule",
 		},
+		{
+			name:    "empty host base_url with port",
+			toml:    "schema_version = 3\n[general]\nbase_url = \"https://:443/data\"\n",
+			wantSub: "general.base_url",
+		},
+		{
+			name:    "empty host proxy with port",
+			toml:    "schema_version = 3\n[general]\nproxy = \"http://:8080\"\n",
+			wantSub: "general.proxy",
+		},
+		{
+			name:    "npm enabled with empty include_prefix",
+			toml:    "schema_version = 3\n[npm]\nenabled = true\ninclude_prefix = \"\"\n",
+			wantSub: "npm.include_prefix",
+		},
+		{
+			name:    "npm enabled docker with empty container",
+			toml:    "schema_version = 3\n[npm]\nenabled = true\nruntime = \"docker\"\ncontainer = \"\"\n",
+			wantSub: "npm.container",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

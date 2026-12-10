@@ -34,7 +34,7 @@ jobs:
           go vet ./...
           go test -race -count=1 -v ./...
 
-      - name: Python sync_ip_data tests
+      - name: Python tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
       - name: Verify install.sh syntax

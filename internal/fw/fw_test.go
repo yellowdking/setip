@@ -83,7 +83,7 @@ func TestSimulateIP(t *testing.T) {
 	}
 }
 
-func TestSSHWatchdogPreservesMarkerOnRollbackFailure(t *testing.T) {
+func TestSSHWatchdogPreservesMarkerLogsAndWritesRollbackErr(t *testing.T) {
 	origApply := watchdogApplyNFT
 	origClear := watchdogClearNFT
 	t.Cleanup(func() {
@@ -95,14 +95,19 @@ func TestSSHWatchdogPreservesMarkerOnRollbackFailure(t *testing.T) {
 	unconf := filepath.Join(dir, ".fw_unconfirmed")
 	prevSnap := filepath.Join(dir, ".fw_prev.nft")
 	rulesNFT := filepath.Join(dir, "fw-rules.nft")
+	logFile := filepath.Join(dir, "watchdog.log")
+	rbErrFile := filepath.Join(dir, ".fw_rollback_err")
 
-	// 1. hadPrevTable=true and ApplyNFTAtomic fails -> error returned AND marker + snap preserved
-	_ = os.WriteFile(unconf, []byte(`{"armed":true}`), 0o600)
+	markerRaw := []byte(`{"armed":true,"nonce":"gen1"}`)
+	tok := MarkerContentHash(markerRaw)
+
+	// 1. hadPrevTable=true and ApplyNFTAtomic fails -> error returned, marker + snap + rollbackErrFile + logFile persisted
+	_ = os.WriteFile(unconf, markerRaw, 0o600)
 	_ = os.WriteFile(prevSnap, []byte("table inet setip_geoip {}\n"), 0o600)
 	watchdogApplyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
 		return errors.New("nft failed")
 	}
-	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, true, 5*time.Millisecond); err == nil {
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, tok, true, 5*time.Millisecond); err == nil {
 		t.Fatalf("expected watchdog to return error when rollback ApplyNFT fails")
 	}
 	if _, err := os.Stat(unconf); err != nil {
@@ -111,10 +116,16 @@ func TestSSHWatchdogPreservesMarkerOnRollbackFailure(t *testing.T) {
 	if _, err := os.Stat(prevSnap); err != nil {
 		t.Fatalf("prev snapshot must be preserved on rollback failure: %v", err)
 	}
+	if b, err := os.ReadFile(rbErrFile); err != nil || !strings.Contains(string(b), "nft failed") {
+		t.Fatalf("rollback error file missing reason: %v %q", err, string(b))
+	}
+	if lb, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(lb), "nft failed") {
+		t.Fatalf("watchdog log missing rollback failure: %v %q", err, string(lb))
+	}
 
 	// 2. hadPrevTable=true and prevSnap missing -> error returned AND marker preserved
 	_ = os.Remove(prevSnap)
-	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, true, 5*time.Millisecond); err == nil {
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, tok, true, 5*time.Millisecond); err == nil {
 		t.Fatalf("expected watchdog to return error when prevSnap is missing")
 	}
 	if _, err := os.Stat(unconf); err != nil {
@@ -125,19 +136,19 @@ func TestSSHWatchdogPreservesMarkerOnRollbackFailure(t *testing.T) {
 	watchdogClearNFT = func(ctx context.Context, family, name string, offlineFiles ...string) error {
 		return errors.New("nft delete failed")
 	}
-	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, false, 5*time.Millisecond); err == nil {
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, tok, false, 5*time.Millisecond); err == nil {
 		t.Fatalf("expected watchdog to return error when rollback ClearNFT fails")
 	}
 	if _, err := os.Stat(unconf); err != nil {
 		t.Fatalf("unconfirmed marker must be preserved on clear failure: %v", err)
 	}
 
-	// 4. Rollback succeeds -> returns nil AND cleans up marker & prevSnap
+	// 4. Rollback succeeds -> returns nil AND cleans up marker, prevSnap, and rollbackErrFile
 	_ = os.WriteFile(prevSnap, []byte("table inet setip_geoip {}\n"), 0o600)
 	watchdogApplyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
 		return nil
 	}
-	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, true, 5*time.Millisecond); err != nil {
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, tok, true, 5*time.Millisecond); err != nil {
 		t.Fatalf("expected watchdog rollback to succeed, got %v", err)
 	}
 	if _, err := os.Stat(unconf); !os.IsNotExist(err) {
@@ -145,5 +156,81 @@ func TestSSHWatchdogPreservesMarkerOnRollbackFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(prevSnap); !os.IsNotExist(err) {
 		t.Fatalf("expected prev snapshot to be removed after successful rollback")
+	}
+	if _, err := os.Stat(rbErrFile); !os.IsNotExist(err) {
+		t.Fatalf("expected rollbackErrFile to be cleared after successful rollback")
+	}
+}
+
+func TestSSHWatchdogGenerationMismatchSkipsRollback(t *testing.T) {
+	origClear := watchdogClearNFT
+	origApply := watchdogApplyNFT
+	t.Cleanup(func() {
+		watchdogClearNFT = origClear
+		watchdogApplyNFT = origApply
+	})
+
+	rolledBack := false
+	watchdogClearNFT = func(ctx context.Context, family, name string, offlineFiles ...string) error {
+		rolledBack = true
+		return nil
+	}
+	watchdogApplyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		rolledBack = true
+		return nil
+	}
+
+	dir := t.TempDir()
+	unconf := filepath.Join(dir, ".fw_unconfirmed")
+	prevSnap := filepath.Join(dir, ".fw_prev.nft")
+	rulesNFT := filepath.Join(dir, "fw-rules.nft")
+	logFile := filepath.Join(dir, "watchdog.log")
+	rbErrFile := filepath.Join(dir, ".fw_rollback_err")
+
+	gen1Tok := MarkerContentHash([]byte(`{"nonce":"gen1"}`))
+	gen2Raw := []byte(`{"nonce":"gen2"}`)
+	_ = os.WriteFile(unconf, gen2Raw, 0o600)
+	_ = os.WriteFile(prevSnap, []byte("table inet setip_geoip {}\n"), 0o600)
+
+	if err := RunSSHWatchdogDuration(context.Background(), unconf, prevSnap, rulesNFT, logFile, rbErrFile, gen1Tok, true, 5*time.Millisecond); err != nil {
+		t.Fatalf("generation mismatch should exit nil cleanly, got: %v", err)
+	}
+	if rolledBack {
+		t.Fatalf("stale watchdog must NOT roll back newer generation marker")
+	}
+	if _, err := os.Stat(unconf); err != nil {
+		t.Fatalf("newer generation marker must NOT be removed by stale watchdog: %v", err)
+	}
+	if _, err := os.Stat(prevSnap); err != nil {
+		t.Fatalf("newer generation prevSnap must NOT be removed by stale watchdog: %v", err)
+	}
+	if lb, err := os.ReadFile(logFile); err != nil || !strings.Contains(string(lb), "generation mismatch") {
+		t.Fatalf("expected generation mismatch logged to watchdog.log, got %v %q", err, string(lb))
+	}
+}
+
+func TestComputeSSHPolicyHashChangesWithData(t *testing.T) {
+	srcDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(srcDir, "450000.txt"), []byte("114.10.1.0/24\n"), 0o644)
+
+	cfg := config.Default()
+	cfg.FWRules = []config.FWRule{{Regions: []string{"gx"}, Ports: []string{"22"}, Enabled: true}}
+	ports := []int{22}
+
+	dh1, err := ComputeSSHDataHash(cfg, ports, srcDir)
+	if err != nil || dh1 == "" {
+		t.Fatalf("ComputeSSHDataHash failed: %q err=%v", dh1, err)
+	}
+	h1 := ComputeSSHPolicyHash(cfg, ports, dh1)
+
+	// Change only GeoIP list content while keeping config.toml identical
+	_ = os.WriteFile(filepath.Join(srcDir, "450000.txt"), []byte("114.10.1.0/24\n114.10.2.0/24\n"), 0o644)
+	dh2, err := ComputeSSHDataHash(cfg, ports, srcDir)
+	if err != nil || dh2 == "" || dh2 == dh1 {
+		t.Fatalf("expected ComputeSSHDataHash to change with list data: dh1=%q dh2=%q err=%v", dh1, dh2, err)
+	}
+	h2 := ComputeSSHPolicyHash(cfg, ports, dh2)
+	if h2 == h1 {
+		t.Fatalf("expected ComputeSSHPolicyHash to change when only list data changes")
 	}
 }

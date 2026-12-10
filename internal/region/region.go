@@ -214,8 +214,8 @@ func FileKeyForShort(short string) (string, error) {
 	return code + ".txt", nil
 }
 
-// ManifestRelPath maps a local cache filename to its manifest.json relative key.
-func ManifestRelPath(localName string) string {
+// RemoteRelPath maps a local cache filename to its remote relative path.
+func RemoteRelPath(localName string) string {
 	switch localName {
 	case "china.txt":
 		return "special/china.txt"

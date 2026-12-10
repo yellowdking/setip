@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.0.1"
+const Version = "3.1.0"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -41,12 +43,12 @@ type appOps struct {
 	syncBoot         func(ctx context.Context, paths state.Paths, needBoot bool) error
 	syncScheduler    func(ctx context.Context, cfg *config.Config, paths state.Paths) error
 	detectSSHPorts   func() []int
-	spawnWatchdog    func(timeoutSec int, hadPrev bool) error
+	spawnWatchdog    func(timeoutSec int, hadPrev bool, token string) error
 	spawnPauseResume func(target string, until int64) error
 	now              func() time.Time
 }
 
-func defaultAppOps() appOps {
+func defaultAppOps(paths state.Paths) appOps {
 	return appOps{
 		syncIPLists:      geoip.SyncIPLists,
 		applyNFT:         fw.ApplyNFTAtomic,
@@ -64,31 +66,51 @@ func defaultAppOps() appOps {
 		syncBoot:         sys.SyncBootService,
 		syncScheduler:    sys.SyncScheduler,
 		detectSSHPorts:   fw.DetectSSHPorts,
-		spawnWatchdog: func(timeoutSec int, hadPrev bool) error {
+		spawnWatchdog: func(timeoutSec int, hadPrev bool, token string) error {
 			hp := "0"
 			if hadPrev {
 				hp = "1"
 			}
-			return spawnDetachedSelf([]string{"_ssh-watchdog", "--timeout", strconv.Itoa(timeoutSec), "--had-prev", hp})
+			return spawnDetachedSelf([]string{
+				"_ssh-watchdog",
+				"--timeout", strconv.Itoa(timeoutSec),
+				"--had-prev", hp,
+				"--token", token,
+			}, paths.WatchdogLog)
 		},
 		spawnPauseResume: func(target string, until int64) error {
-			return spawnDetachedSelf([]string{"_pause-resume", "--target", target, "--until", strconv.FormatInt(until, 10)})
+			return spawnDetachedSelf([]string{
+				"_pause-resume",
+				"--target", target,
+				"--until", strconv.FormatInt(until, 10),
+			}, paths.WatchdogLog)
 		},
 		now: time.Now,
 	}
 }
 
-func spawnDetachedSelf(args []string) error {
+func spawnDetachedSelf(args []string, logPath string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("定位当前可执行文件失败: %w", err)
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
+	var logFile *os.File
+	if strings.TrimSpace(logPath) != "" {
+		_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			logFile = f
+			cmd.Stdout = f
+			cmd.Stderr = f
+		}
+	}
 	configureDetached(cmd)
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	if logFile != nil {
+		_ = logFile.Close()
+	}
+	if err != nil {
 		return fmt.Errorf("启动后台守护进程失败: %w", err)
 	}
 	_ = cmd.Process.Release()
@@ -98,6 +120,7 @@ func spawnDetachedSelf(args []string) error {
 // App coordinates CLI operations with explicit Paths and strong typing.
 type App struct {
 	Paths  state.Paths
+	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
 	ops    appOps
@@ -105,12 +128,21 @@ type App struct {
 
 // NewApp creates an App with default paths.
 func NewApp() *App {
+	paths := state.DefaultPaths()
 	return &App{
-		Paths:  state.DefaultPaths(),
+		Paths:  paths,
+		Stdin:  os.Stdin,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
-		ops:    defaultAppOps(),
+		ops:    defaultAppOps(paths),
 	}
+}
+
+func (a *App) stdin() io.Reader {
+	if a.Stdin != nil {
+		return a.Stdin
+	}
+	return os.Stdin
 }
 
 func (a *App) stdout() io.Writer {
@@ -128,7 +160,7 @@ func (a *App) stderr() io.Writer {
 }
 
 func (a *App) getOps() appOps {
-	d := defaultAppOps()
+	d := defaultAppOps(a.Paths)
 	o := a.ops
 	if o.syncIPLists == nil {
 		o.syncIPLists = d.syncIPLists
@@ -196,7 +228,7 @@ func (a *App) printJSON(v any) {
 }
 
 func (a *App) loadOrInitConfig() (*config.Config, error) {
-	if _, err := os.Stat(a.Paths.ConfigFile); err == nil {
+	if _, err := os.Lstat(a.Paths.ConfigFile); err == nil {
 		return config.Load(a.Paths.ConfigFile)
 	}
 	return config.Default(), nil
@@ -223,7 +255,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "confirm":
 		return a.cmdConfirm(args[1:])
 	case "pf-refresh":
-		return a.cmdPFRefresh(ctx)
+		return a.cmdApply(ctx, append([]string{"--pf"}, args[1:]...), false)
 	case "status":
 		return a.cmdStatus(ctx, args[1:])
 	case "doctor":
@@ -247,7 +279,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "_pause-resume":
 		return a.cmdPauseResumeInternal(ctx, args[1:])
 	default:
-		fmt.Fprintf(a.stderr(), "[ERR] 未知命令: %s（使用 setip --help 查看用法）\n", args[0])
+		a.failOut(hasFlag(args[1:], "--json"), fmt.Sprintf("未知命令: %s（使用 setip --help 查看用法）", args[0]))
 		return 1
 	}
 }
@@ -257,20 +289,20 @@ func (a *App) printHelp() {
 
 用法:
   setip                                       进入交互菜单
-  setip apply [--fw|--pf|--npm] [--refresh] [--strict-refresh] [--allow-unsigned] [--force] [--json]
+  setip apply [--fw|--pf|--npm] [--refresh] [--strict-refresh] [--force] [--json]
   setip update [--strict-refresh] [--json]    联网更新 IP 库并同步规则
   setip confirm [--json]                      确认涉及 SSH 端口的防火墙变更
-  setip pf-refresh                            刷新端口转发域名解析
+  setip pf-refresh [--json]                   刷新端口转发域名解析
   setip status [--json]                       查看当前状态
   setip doctor [--json]                       系统与转发体检
   setip test <IP> [端口] [--json]             离线模拟测试 IP 放行结果
-  setip fw <list|add|del> ...                 管理端口地区限制
-  setip pf <list|add|del> ...                 管理端口转发
-  setip npm <list|add|del> ...                管理 NPM 地区组
-  setip pause [fw|pf|all] [--minutes N]       临时暂停规则
-  setip resume [fw|pf|all]                    恢复暂停规则
-  setip migrate [--from path]                 迁移旧版 geoip.conf 至 config.toml
-  setip uninstall --yes                       完全卸载
+  setip fw <list|add|edit|del|toggle> ...     管理端口地区限制
+  setip pf <list|add|edit|del|toggle> ...     管理端口转发
+  setip npm <list|add|edit|del|toggle> ...    管理 NPM 地区组
+  setip pause [fw|pf|all] [--minutes N] [--json]
+  setip resume [fw|pf|all] [--json]
+  setip migrate [--from path] [--json]        迁移旧版 geoip.conf 至 config.toml
+  setip uninstall --yes [--json]              完全卸载
   setip --version                             显示版本
 `, Version)
 }
@@ -285,6 +317,7 @@ type ModuleApplyStatus struct {
 	Reloaded     bool   `json:"reloaded,omitempty"`
 	RemovedConfs int    `json:"removed_confs,omitempty"`
 	Unconfirmed  bool   `json:"unconfirmed,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // ApplyReport is the structured result returned by applyInternal.
@@ -293,8 +326,8 @@ type ApplyReport struct {
 	FW             ModuleApplyStatus `json:"fw"`
 	PF             ModuleApplyStatus `json:"pf"`
 	NPM            ModuleApplyStatus `json:"npm"`
-	CacheFallback  bool              `json:"cache_fallback,omitempty"`
-	FallbackReason string            `json:"fallback_reason,omitempty"`
+	Degraded       bool              `json:"degraded,omitempty"`
+	DegradedReason string            `json:"degraded_reason,omitempty"`
 	Error          string            `json:"error,omitempty"`
 }
 
@@ -304,32 +337,44 @@ type applyOptions struct {
 	DoNPM          bool
 	Refresh        bool
 	StrictRefresh  bool
-	AllowUnsigned  bool
 	AllowExpansion bool
 	AllowShrink    bool
 	Force          bool
+	IgnorePauseFW  bool
+	IgnorePausePF  bool
 	Quiet          bool
 }
 
 func (a *App) cmdMigrate(args []string) int {
+	jsonOut := hasFlag(args, "--json")
+	if err := rejectUnknownFlags(args, map[string]bool{"--json": true}, map[string]bool{"--from": true}); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	src := a.Paths.LegacyConfFile
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--from" && i+1 < len(args) {
-			src = args[i+1]
-			i++
-		}
+	if v, ok := flagValExplicit(args, "--from"); ok {
+		src = v
 	}
 	cfg, err := config.MigrateLegacyConf(src)
 	if err != nil {
-		fmt.Fprintf(a.stderr(), "[ERR] 迁移失败: %v\n", err)
+		a.failOut(jsonOut, fmt.Sprintf("迁移失败: %v", err))
 		return 1
 	}
 	if err := cfg.Save(a.Paths.ConfigFile); err != nil {
-		fmt.Fprintf(a.stderr(), "[ERR] 保存新配置失败: %v\n", err)
+		a.failOut(jsonOut, fmt.Sprintf("保存新配置失败: %v", err))
 		return 1
 	}
-	fmt.Fprintf(a.stdout(), "[OK] 已迁移 %s -> %s（防火墙 %d 条，转发 %d 条，NPM 组 %d 个）\n",
-		src, a.Paths.ConfigFile, len(cfg.FWRules), len(cfg.PFRules), len(cfg.NPMGroups))
+	if jsonOut {
+		a.printJSON(map[string]any{
+			"ok":         true,
+			"fw_count":   len(cfg.FWRules),
+			"pf_count":   len(cfg.PFRules),
+			"npm_groups": len(cfg.NPMGroups),
+		})
+	} else {
+		fmt.Fprintf(a.stdout(), "[OK] 已迁移 %s -> %s（防火墙 %d 条，转发 %d 条，NPM 组 %d 个）\n",
+			src, a.Paths.ConfigFile, len(cfg.FWRules), len(cfg.PFRules), len(cfg.NPMGroups))
+	}
 	return 0
 }
 
@@ -355,8 +400,6 @@ func (a *App) cmdApply(ctx context.Context, args []string, isUpdate bool) int {
 			opts.StrictRefresh = true
 		case "--cache":
 			opts.Refresh = false
-		case "--allow-unsigned":
-			opts.AllowUnsigned = true
 		case "--allow-expansion":
 			opts.AllowExpansion = true
 		case "--allow-shrink":
@@ -381,6 +424,14 @@ func (a *App) cmdApply(ctx context.Context, args []string, isUpdate bool) int {
 	return rc
 }
 
+func randomHexNonce(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err == nil {
+		return hex.EncodeToString(b)
+	}
+	return strconv.FormatInt(time.Now().UnixNano(), 16)
+}
+
 func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport, int) {
 	ops := a.getOps()
 	report := ApplyReport{
@@ -388,7 +439,7 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 		PF:  ModuleApplyStatus{Requested: opts.DoPF},
 		NPM: ModuleApplyStatus{Requested: opts.DoNPM},
 	}
-	fail := func(msg string) (ApplyReport, int) {
+	failEarly := func(msg string) (ApplyReport, int) {
 		report.OK = false
 		report.Error = msg
 		if !opts.Quiet {
@@ -399,23 +450,66 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 
 	lock, err := state.AcquireLock(a.Paths.LockFile, false, 30*time.Second)
 	if err != nil {
-		return fail(err.Error())
+		return failEarly(err.Error())
 	}
 	defer lock.Release()
 
 	cfg, err := a.loadOrInitConfig()
 	if err != nil {
-		return fail(fmt.Sprintf("加载配置失败: %v", err))
+		return failEarly(fmt.Sprintf("加载配置失败: %v", err))
 	}
 	st, err := state.LoadApplied(a.Paths.StateFile)
 	if err != nil {
-		return fail(fmt.Sprintf("加载状态失败: %v", err))
+		return failEarly(fmt.Sprintf("加载状态失败: %v", err))
 	}
 
-	// Determine required IP list files
+	// Determine skip states BEFORE checking or syncing IP lists
+	runFW := false
+	if opts.DoFW {
+		if !opts.Force && !opts.IgnorePauseFW && state.IsPaused(a.Paths.PauseFWFile) {
+			report.FW.Skipped = true
+			report.FW.SkipReason = "paused"
+			if !opts.Quiet {
+				fmt.Fprintln(a.stderr(), "[WARN] 防火墙处于暂停状态，已跳过（加 --force 可覆盖）")
+			}
+		} else if !opts.Force && state.IsFWUnconfirmed(a.Paths.UnconfirmedFW) {
+			report.FW.Skipped = true
+			report.FW.SkipReason = "unconfirmed"
+			if !opts.Quiet {
+				fmt.Fprintln(a.stderr(), "[WARN] 检测到未确认回滚标记，已跳过重载防火墙（请先运行 setip confirm 或加 --force）")
+			}
+		} else {
+			runFW = true
+		}
+	}
+
+	runPF := false
+	if opts.DoPF {
+		if !opts.Force && !opts.IgnorePausePF && state.IsPaused(a.Paths.PausePFFile) {
+			report.PF.Skipped = true
+			report.PF.SkipReason = "paused"
+			if !opts.Quiet {
+				fmt.Fprintln(a.stderr(), "[WARN] 端口转发处于暂停状态，已跳过（加 --force 可覆盖）")
+			}
+		} else {
+			runPF = true
+		}
+	}
+
+	runNPM := false
+	if opts.DoNPM {
+		if !cfg.NPM.Enabled {
+			report.NPM.Skipped = true
+			report.NPM.SkipReason = "disabled"
+		} else {
+			runNPM = true
+		}
+	}
+
+	// Determine required IP list files ONLY for modules that will actually execute
 	reqSet := map[string]bool{}
 	needLists := false
-	if opts.DoFW && cfg.Firewall.Enabled {
+	if runFW && cfg.Firewall.Enabled {
 		for _, r := range cfg.FWRules {
 			if r.Enabled {
 				needLists = true
@@ -429,7 +523,7 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 			}
 		}
 	}
-	if opts.DoNPM && cfg.NPM.Enabled {
+	if runNPM {
 		needLists = true
 		if cfg.NPM.AllProvinces {
 			for _, p := range region.Provinces {
@@ -451,11 +545,11 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 
 	workDir, err := os.MkdirTemp("", "setip-work-*")
 	if err != nil {
-		return fail(fmt.Sprintf("创建临时目录失败: %v", err))
+		return failEarly(fmt.Sprintf("创建临时目录失败: %v", err))
 	}
 	defer os.RemoveAll(workDir)
 	srcDir := filepath.Join(workDir, "src")
-	pendingDataTS := ""
+	pendingDataHash := ""
 
 	if needLists {
 		reqSet["china.txt"] = true
@@ -471,89 +565,124 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 			CacheDir:       a.Paths.CacheDir,
 			ForceRefresh:   opts.Refresh,
 			StrictRefresh:  opts.StrictRefresh,
-			AllowUnsigned:  opts.AllowUnsigned,
 			AllowExpansion: opts.AllowExpansion,
 			AllowShrink:    opts.AllowShrink,
-			AppliedDataTS:  st.AppliedDataTS,
-			PubKeyHex:      geoip.BuiltinDataPubKeyHex,
 		})
 		if err != nil {
-			return fail(fmt.Sprintf("IP 名单同步失败: %v", err))
+			return failEarly(fmt.Sprintf("IP 名单同步失败: %v", err))
 		}
-		pendingDataTS = res.ManifestTS
-		if res.CacheFallback {
-			report.CacheFallback = true
-			report.FallbackReason = res.FallbackReason
+		pendingDataHash = res.DataHash
+		if res.Degraded {
+			report.Degraded = true
+			report.DegradedReason = res.DegradedReason
 			if !opts.Quiet {
-				fmt.Fprintf(a.stderr(), "[WARN] 联网刷新失败，已回退本地缓存: %s\n", res.FallbackReason)
+				fmt.Fprintf(a.stderr(), "[WARN] 联网更新失败，已降级使用本地缓存: %s\n", res.DegradedReason)
 			}
 		}
 	}
 
 	dataApplied := false
+	var moduleErrs []string
+	recordModErr := func(mod *ModuleApplyStatus, msg string) {
+		mod.Error = msg
+		moduleErrs = append(moduleErrs, msg)
+		if !opts.Quiet {
+			fmt.Fprintf(a.stderr(), "[ERR] %s\n", msg)
+		}
+	}
 
 	// 1. Firewall
-	if opts.DoFW {
-		if !opts.Force && state.IsPaused(a.Paths.PauseFWFile) {
-			report.FW.Skipped = true
-			report.FW.SkipReason = "paused"
-			if !opts.Quiet {
-				fmt.Fprintln(a.stderr(), "[WARN] 防火墙处于暂停状态，已跳过（加 --force 可覆盖）")
+	if runFW {
+		nftText, cnt, err := fw.GenerateFWRuleset(cfg, srcDir)
+		if err != nil {
+			recordModErr(&report.FW, fmt.Sprintf("生成防火墙规则失败: %v", err))
+		} else if cnt > 0 {
+			sshPorts := ops.detectSSHPorts()
+			sshAffected := fw.FWRulesAffectSSH(cfg, sshPorts)
+			sshDataHash, _ := fw.ComputeSSHDataHash(cfg, sshPorts, srcDir)
+			if sshDataHash == "" {
+				sshDataHash = pendingDataHash
 			}
-		} else if !opts.Force && state.IsFWUnconfirmed(a.Paths.UnconfirmedFW) {
-			report.FW.Skipped = true
-			report.FW.SkipReason = "unconfirmed"
-			if !opts.Quiet {
-				fmt.Fprintln(a.stderr(), "[WARN] 检测到未确认回滚标记，已跳过重载防火墙（请先运行 setip confirm 或加 --force）")
-			}
-		} else {
-			nftText, cnt, err := fw.GenerateFWRuleset(cfg, srcDir)
-			if err != nil {
-				return fail(fmt.Sprintf("生成防火墙规则失败: %v", err))
-			}
-			if cnt > 0 {
-				sshPorts := ops.detectSSHPorts()
-				sshAffected := fw.FWRulesAffectSSH(cfg, sshPorts)
-				sshHash := fw.ComputeSSHPolicyHash(cfg, sshPorts)
-				armWatchdog := cfg.Firewall.SSHRollback && sshAffected && sshHash != st.SSHPolicyHash && !opts.Force
+			sshHash := fw.ComputeSSHPolicyHash(cfg, sshPorts, sshDataHash)
+			armWatchdog := cfg.Firewall.SSHRollback && sshAffected && sshHash != st.SSHPolicyHash && !opts.Force
 
-				if armWatchdog {
-					prevSnap, hadPrev, err := ops.snapshotNFT(ctx, "inet", fw.FWTable, a.Paths.RulesNFT)
-					if err != nil {
-						return fail(fmt.Sprintf("SSH 回滚保护快照失败: %v", err))
+			fwErr := false
+			var prevSnap string
+			var hadPrev bool
+			var prevPersist []byte
+			var prevPersistExisted bool
+			var markerToken string
+
+			if armWatchdog {
+				var sErr error
+				prevSnap, hadPrev, sErr = ops.snapshotNFT(ctx, "inet", fw.FWTable, a.Paths.RulesNFT)
+				if sErr != nil {
+					recordModErr(&report.FW, fmt.Sprintf("SSH 回滚保护快照失败: %v", sErr))
+					fwErr = true
+				} else {
+					if rawP, rErr := os.ReadFile(a.Paths.RulesNFT); rErr == nil {
+						prevPersist = rawP
+						prevPersistExisted = true
 					}
 					if hadPrev {
-						if err := state.AtomicWriteFile(a.Paths.PrevSnapFW, []byte(prevSnap), 0o600); err != nil {
-							return fail(fmt.Sprintf("保存旧防火墙快照失败: %v", err))
+						if wErr := state.AtomicWriteFile(a.Paths.PrevSnapFW, []byte(prevSnap), 0o600); wErr != nil {
+							recordModErr(&report.FW, fmt.Sprintf("保存旧防火墙快照失败: %v", wErr))
+							fwErr = true
 						}
 					} else {
 						_ = os.Remove(a.Paths.PrevSnapFW)
 					}
-					marker, _ := json.Marshal(map[string]any{
+				}
+				if !fwErr {
+					markerBytes, _ := json.Marshal(map[string]any{
 						"ssh_policy_hash": sshHash,
-						"armed_at":        ops.now().UTC().Format(time.RFC3339),
+						"data_hash":       sshDataHash,
+						"armed_at":        ops.now().UTC().Format(time.RFC3339Nano),
 						"timeout_sec":     cfg.Firewall.SSHRollbackTimeout,
 						"had_prev":        hadPrev,
+						"nonce":           randomHexNonce(8),
 					})
-					if err := state.AtomicWriteFile(a.Paths.UnconfirmedFW, append(marker, '\n'), 0o600); err != nil {
+					markerBytes = append(markerBytes, '\n')
+					markerToken = fw.MarkerContentHash(markerBytes)
+					if wErr := state.AtomicWriteFile(a.Paths.UnconfirmedFW, markerBytes, 0o600); wErr != nil {
 						_ = os.Remove(a.Paths.PrevSnapFW)
-						return fail(fmt.Sprintf("写入未确认回滚标记失败: %v", err))
-					}
-					if err := ops.spawnWatchdog(cfg.Firewall.SSHRollbackTimeout, hadPrev); err != nil {
-						_ = os.Remove(a.Paths.UnconfirmedFW)
-						_ = os.Remove(a.Paths.PrevSnapFW)
-						return fail(fmt.Sprintf("启动 SSH 自动回滚保护失败: %v", err))
+						recordModErr(&report.FW, fmt.Sprintf("写入未确认回滚标记失败: %v", wErr))
+						fwErr = true
 					}
 				}
+			}
 
-				if err := ops.applyNFT(ctx, "inet", fw.FWTable, nftText, a.Paths.RulesNFT); err != nil {
+			if !fwErr {
+				if aErr := ops.applyNFT(ctx, "inet", fw.FWTable, nftText, a.Paths.RulesNFT); aErr != nil {
 					if armWatchdog {
 						_ = os.Remove(a.Paths.UnconfirmedFW)
 						_ = os.Remove(a.Paths.PrevSnapFW)
 					}
-					return fail(err.Error())
+					recordModErr(&report.FW, aErr.Error())
+					fwErr = true
 				}
+			}
+
+			if !fwErr && armWatchdog {
+				// Spawn watchdog strictly AFTER applyNFT succeeds
+				if wErr := ops.spawnWatchdog(cfg.Firewall.SSHRollbackTimeout, hadPrev, markerToken); wErr != nil {
+					rbErr := ops.rollbackNFT(ctx, "inet", fw.FWTable, prevSnap, hadPrev, a.Paths.RulesNFT, prevPersist, prevPersistExisted)
+					if rbErr != nil {
+						errText := fmt.Sprintf("启动 SSH 自动回滚保护失败 (%v)，且回滚防火墙失败: %v", wErr, rbErr)
+						_ = state.AtomicWriteFile(a.Paths.RollbackErrFW, []byte(errText+"\n"), 0o600)
+						recordModErr(&report.FW, errText)
+					} else {
+						_ = os.Remove(a.Paths.UnconfirmedFW)
+						_ = os.Remove(a.Paths.PrevSnapFW)
+						recordModErr(&report.FW, fmt.Sprintf("启动 SSH 自动回滚保护失败（已回滚防火墙）: %v", wErr))
+					}
+					fwErr = true
+				}
+			}
+
+			if !fwErr {
 				_ = os.Remove(a.Paths.PauseFWFile)
+				_ = os.Remove(a.Paths.RollbackErrFW)
 				if armWatchdog {
 					report.FW.Unconfirmed = true
 					if !opts.Quiet {
@@ -569,132 +698,127 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 				dataApplied = true
 				report.FW.Applied = true
 				report.FW.Count = cnt
+				st.FWHash = state.ComputeModuleHash(cfg, "fw")
 				if !opts.Quiet {
 					fmt.Fprintf(a.stdout(), "[OK] 防火墙规则已生效（%d 条）\n", cnt)
 				}
+			}
+		} else {
+			if cErr := ops.clearNFT(ctx, "inet", fw.FWTable, a.Paths.RulesNFT); cErr != nil {
+				recordModErr(&report.FW, cErr.Error())
 			} else {
-				if err := ops.clearNFT(ctx, "inet", fw.FWTable, a.Paths.RulesNFT); err != nil {
-					return fail(err.Error())
-				}
 				_ = os.Remove(a.Paths.PauseFWFile)
 				_ = os.Remove(a.Paths.UnconfirmedFW)
 				_ = os.Remove(a.Paths.PrevSnapFW)
+				_ = os.Remove(a.Paths.RollbackErrFW)
 				st.SSHPolicyHash = ""
 				report.FW.Applied = true
 				report.FW.Count = 0
+				st.FWHash = state.ComputeModuleHash(cfg, "fw")
 				if !opts.Quiet {
 					fmt.Fprintln(a.stdout(), "[OK] 防火墙已清空")
 				}
 			}
-			st.FWHash = state.ComputeModuleHash(cfg, "fw")
 		}
 	}
 
 	// 2. Port Forwarding
-	if opts.DoPF {
-		if !opts.Force && state.IsPaused(a.Paths.PausePFFile) {
-			report.PF.Skipped = true
-			report.PF.SkipReason = "paused"
-			if !opts.Quiet {
-				fmt.Fprintln(a.stderr(), "[WARN] 端口转发处于暂停状态，已跳过（加 --force 可覆盖）")
-			}
+	if runPF {
+		resolved, _, staleUDP, err := ops.resolvePFTargets(ctx, cfg, a.Paths.PFDNSState)
+		if err != nil {
+			recordModErr(&report.PF, fmt.Sprintf("端口转发域名解析失败: %v", err))
 		} else {
-			resolved, _, staleUDP, err := ops.resolvePFTargets(ctx, cfg, a.Paths.PFDNSState)
-			if err != nil {
-				return fail(fmt.Sprintf("端口转发域名解析失败: %v", err))
-			}
 			pfText, cnt, err := fw.GeneratePFRuleset(cfg, resolved)
 			if err != nil {
-				return fail(fmt.Sprintf("生成端口转发规则失败: %v", err))
-			}
-			if cnt > 0 {
-				prevPFSnap, pfExisted, err := ops.snapshotNFT(ctx, "ip", fw.PFTable, a.Paths.PFNFT)
-				if err != nil {
-					return fail(fmt.Sprintf("端口转发回滚快照失败: %v", err))
-				}
-				prevPFBytes, prevPFReadErr := os.ReadFile(a.Paths.PFNFT)
-				prevPFFileExisted := prevPFReadErr == nil
-
-				compatSnap := ops.captureCompat(ctx, a.Paths.SysctlDir)
-				if err := ops.applyNFT(ctx, "ip", fw.PFTable, pfText, a.Paths.PFNFT); err != nil {
-					return fail(err.Error())
-				}
-				if err := ops.enableCompat(ctx, a.Paths.SysctlDir); err != nil {
-					rbCompatErr := ops.rollbackCompat(ctx, a.Paths.SysctlDir, compatSnap)
-					rbNFTErr := ops.rollbackNFT(ctx, "ip", fw.PFTable, prevPFSnap, pfExisted, a.Paths.PFNFT, prevPFBytes, prevPFFileExisted)
-					if rbCompatErr != nil || rbNFTErr != nil {
-						return fail(fmt.Sprintf("启用内核转发兼容失败 (%v)，且回滚未完全成功 (compat=%v, nft=%v)", err, rbCompatErr, rbNFTErr))
+				recordModErr(&report.PF, fmt.Sprintf("生成端口转发规则失败: %v", err))
+			} else if cnt > 0 {
+				prevPFSnap, pfExisted, snapErr := ops.snapshotNFT(ctx, "ip", fw.PFTable, a.Paths.PFNFT)
+				if snapErr != nil {
+					recordModErr(&report.PF, fmt.Sprintf("端口转发回滚快照失败: %v", snapErr))
+				} else {
+					prevPFBytes, prevPFReadErr := os.ReadFile(a.Paths.PFNFT)
+					prevPFFileExisted := prevPFReadErr == nil
+					compatSnap := ops.captureCompat(ctx, a.Paths.SysctlDir)
+					if aErr := ops.applyNFT(ctx, "ip", fw.PFTable, pfText, a.Paths.PFNFT); aErr != nil {
+						recordModErr(&report.PF, aErr.Error())
+					} else if cErr := ops.enableCompat(ctx, a.Paths.SysctlDir); cErr != nil {
+						rbCompatErr := ops.rollbackCompat(ctx, a.Paths.SysctlDir, compatSnap)
+						rbNFTErr := ops.rollbackNFT(ctx, "ip", fw.PFTable, prevPFSnap, pfExisted, a.Paths.PFNFT, prevPFBytes, prevPFFileExisted)
+						if rbCompatErr != nil || rbNFTErr != nil {
+							recordModErr(&report.PF, fmt.Sprintf("启用内核转发兼容失败 (%v)，且回滚未完全成功 (compat=%v, nft=%v)", cErr, rbCompatErr, rbNFTErr))
+						} else {
+							recordModErr(&report.PF, fmt.Sprintf("启用内核转发兼容失败（已完整回滚转发规则与兼容配置）: %v", cErr))
+						}
+					} else {
+						ops.cleanupStaleUDP(ctx, staleUDP)
+						_ = os.Remove(a.Paths.PausePFFile)
+						report.PF.Applied = true
+						report.PF.Count = cnt
+						st.PFHash = state.ComputeModuleHash(cfg, "pf")
+						if !opts.Quiet {
+							fmt.Fprintf(a.stdout(), "[OK] 端口转发已生效（%d 条）\n", cnt)
+						}
 					}
-					return fail(fmt.Sprintf("启用内核转发兼容失败（已完整回滚转发规则与兼容配置）: %v", err))
-				}
-				ops.cleanupStaleUDP(ctx, staleUDP)
-				_ = os.Remove(a.Paths.PausePFFile)
-				report.PF.Applied = true
-				report.PF.Count = cnt
-				if !opts.Quiet {
-					fmt.Fprintf(a.stdout(), "[OK] 端口转发已生效（%d 条）\n", cnt)
 				}
 			} else {
-				if err := ops.clearNFT(ctx, "ip", fw.PFTable, a.Paths.PFNFT, a.Paths.PFDNSState); err != nil {
-					return fail(err.Error())
-				}
-				if err := ops.disableCompat(ctx, a.Paths.SysctlDir); err != nil && !opts.Quiet {
-					fmt.Fprintf(a.stderr(), "[WARN] 清理内核转发兼容规则失败: %v\n", err)
-				}
-				_ = os.Remove(a.Paths.PausePFFile)
-				report.PF.Applied = true
-				report.PF.Count = 0
-				if !opts.Quiet {
-					fmt.Fprintln(a.stdout(), "[OK] 端口转发已清空")
+				if cErr := ops.clearNFT(ctx, "ip", fw.PFTable, a.Paths.PFNFT, a.Paths.PFDNSState); cErr != nil {
+					recordModErr(&report.PF, cErr.Error())
+				} else {
+					if dErr := ops.disableCompat(ctx, a.Paths.SysctlDir); dErr != nil && !opts.Quiet {
+						fmt.Fprintf(a.stderr(), "[WARN] 清理内核转发兼容规则失败: %v\n", dErr)
+					}
+					_ = os.Remove(a.Paths.PausePFFile)
+					report.PF.Applied = true
+					report.PF.Count = 0
+					st.PFHash = state.ComputeModuleHash(cfg, "pf")
+					if !opts.Quiet {
+						fmt.Fprintln(a.stdout(), "[OK] 端口转发已清空")
+					}
 				}
 			}
-			st.PFHash = state.ComputeModuleHash(cfg, "pf")
 		}
 	}
 
 	// 3. NPM
-	if opts.DoNPM {
-		if !cfg.NPM.Enabled {
-			report.NPM.Skipped = true
-			report.NPM.SkipReason = "disabled"
+	if runNPM {
+		genDir := filepath.Join(workDir, "npm")
+		cnt, err := npm.GenerateConfs(cfg, srcDir, genDir)
+		if err != nil {
+			recordModErr(&report.NPM, fmt.Sprintf("生成 NPM 规则失败: %v", err))
 		} else {
-			genDir := filepath.Join(workDir, "npm")
-			cnt, err := npm.GenerateConfs(cfg, srcDir, genDir)
-			if err != nil {
-				return fail(fmt.Sprintf("生成 NPM 规则失败: %v", err))
-			}
 			reloaded, cleanRes, err := ops.deployNPM(ctx, cfg, genDir)
 			if err != nil {
-				return fail(fmt.Sprintf("部署 NPM 规则失败: %v", err))
-			}
-			if cnt > 0 {
-				dataApplied = true
-			}
-			st.NPMHash = state.ComputeModuleHash(cfg, "npm")
-			report.NPM.Applied = true
-			report.NPM.Count = cnt
-			report.NPM.Reloaded = reloaded
-			report.NPM.RemovedConfs = len(cleanRes.RemovedConfs)
-			if !opts.Quiet {
-				if reloaded {
-					if len(cleanRes.RemovedConfs) > 0 {
-						fmt.Fprintf(a.stdout(), "[OK] NPM 规则已重载生效（%d 个文件，已清理 %d 个过期自定义组）\n", cnt, len(cleanRes.RemovedConfs))
+				recordModErr(&report.NPM, fmt.Sprintf("部署 NPM 规则失败: %v", err))
+			} else {
+				if cnt > 0 {
+					dataApplied = true
+				}
+				st.NPMHash = state.ComputeModuleHash(cfg, "npm")
+				report.NPM.Applied = true
+				report.NPM.Count = cnt
+				report.NPM.Reloaded = reloaded
+				report.NPM.RemovedConfs = len(cleanRes.RemovedConfs)
+				if !opts.Quiet {
+					if reloaded {
+						if len(cleanRes.RemovedConfs) > 0 {
+							fmt.Fprintf(a.stdout(), "[OK] NPM 规则已重载生效（%d 个文件，已清理 %d 个过期自定义组）\n", cnt, len(cleanRes.RemovedConfs))
+						} else {
+							fmt.Fprintf(a.stdout(), "[OK] NPM 规则已重载生效（%d 个文件）\n", cnt)
+						}
 					} else {
-						fmt.Fprintf(a.stdout(), "[OK] NPM 规则已重载生效（%d 个文件）\n", cnt)
+						fmt.Fprintf(a.stdout(), "[OK] NPM 规则无变更（%d 个文件）\n", cnt)
 					}
-				} else {
-					fmt.Fprintf(a.stdout(), "[OK] NPM 规则无变更（%d 个文件）\n", cnt)
 				}
 			}
 		}
 	}
 
-	// Commit AppliedDataTS ONLY when FW or NPM actually applied IP lists
-	if dataApplied && pendingDataTS != "" {
-		st.AppliedDataTS = pendingDataTS
+	// Commit AppliedDataHash ONLY when FW or NPM actually applied IP lists
+	if dataApplied && pendingDataHash != "" {
+		st.AppliedDataHash = pendingDataHash
 	}
 	if err := state.SaveApplied(a.Paths.StateFile, st); err != nil {
-		return fail(fmt.Sprintf("保存应用状态失败: %v", err))
+		return failEarly(fmt.Sprintf("保存应用状态失败: %v", err))
 	}
 
 	needBoot := (cfg.Firewall.Enabled && len(cfg.FWRules) > 0) || (cfg.Forward.Enabled && len(cfg.PFRules) > 0)
@@ -702,12 +826,12 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 		fmt.Fprintf(a.stderr(), "[WARN] 同步开机服务失败: %v\n", err)
 	}
 	if err := ops.syncScheduler(ctx, cfg, a.Paths); err != nil {
-		return fail(fmt.Sprintf("同步定时任务失败: %v", err))
+		return failEarly(fmt.Sprintf("同步定时任务失败: %v", err))
 	}
 
-	if report.CacheFallback {
+	if len(moduleErrs) > 0 {
 		report.OK = false
-		report.Error = "联网刷新失败，已回退本地缓存: " + report.FallbackReason
+		report.Error = strings.Join(moduleErrs, "; ")
 		return report, 1
 	}
 
@@ -717,6 +841,10 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 
 func (a *App) cmdConfirm(args []string) int {
 	jsonOut := hasFlag(args, "--json")
+	if err := rejectUnknownFlags(args, map[string]bool{"--json": true}, nil); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	lock, err := state.AcquireLock(a.Paths.LockFile, false, 30*time.Second)
 	if err != nil {
 		a.failOut(jsonOut, err.Error())
@@ -724,35 +852,73 @@ func (a *App) cmdConfirm(args []string) int {
 	}
 	defer lock.Release()
 
-	hadUnconfirmed := state.IsFWUnconfirmed(a.Paths.UnconfirmedFW)
-	if err := os.Remove(a.Paths.UnconfirmedFW); err != nil && !os.IsNotExist(err) {
-		a.failOut(jsonOut, fmt.Sprintf("清理未确认标记失败: %v", err))
-		return 1
-	}
-	_ = os.Remove(a.Paths.PrevSnapFW)
-
+	// Step 1: Load and validate config BEFORE inspecting or deleting markers
 	cfg, err := a.loadOrInitConfig()
 	if err != nil {
-		a.failOut(jsonOut, err.Error())
+		a.failOut(jsonOut, fmt.Sprintf("配置无效，拒绝确认: %v", err))
 		return 1
 	}
+
+	// Step 2: Check whether an unconfirmed marker exists; if not, report without touching state.json
+	rawMarker, err := os.ReadFile(a.Paths.UnconfirmedFW)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if jsonOut {
+				a.printJSON(map[string]any{"ok": true, "confirmed": false})
+			} else {
+				fmt.Fprintln(a.stdout(), "[OK] 当前无待确认的防火墙变更")
+			}
+			return 0
+		}
+		a.failOut(jsonOut, fmt.Sprintf("读取未确认标记失败: %v", err))
+		return 1
+	}
+	if strings.TrimSpace(string(rawMarker)) == "" {
+		_ = os.Remove(a.Paths.UnconfirmedFW)
+		if jsonOut {
+			a.printJSON(map[string]any{"ok": true, "confirmed": false})
+		} else {
+			fmt.Fprintln(a.stdout(), "[OK] 当前无待确认的防火墙变更")
+		}
+		return 0
+	}
+
+	// Step 3: Persist ssh_policy_hash from marker (or validated config fallback) BEFORE deleting marker
+	var markerDoc struct {
+		SSHPolicyHash string `json:"ssh_policy_hash"`
+	}
+	_ = json.Unmarshal(rawMarker, &markerDoc)
+	policyHash := strings.TrimSpace(markerDoc.SSHPolicyHash)
+	if policyHash == "" {
+		ops := a.getOps()
+		sshPorts := ops.detectSSHPorts()
+		dataHash, _ := fw.ComputeSSHDataHash(cfg, sshPorts, a.Paths.CacheDir)
+		policyHash = fw.ComputeSSHPolicyHash(cfg, sshPorts, dataHash)
+	}
+
 	st, err := state.LoadApplied(a.Paths.StateFile)
 	if err != nil {
 		a.failOut(jsonOut, err.Error())
 		return 1
 	}
-	ops := a.getOps()
-	st.SSHPolicyHash = fw.ComputeSSHPolicyHash(cfg, ops.detectSSHPorts())
+	st.SSHPolicyHash = policyHash
 	if err := state.SaveApplied(a.Paths.StateFile, st); err != nil {
 		a.failOut(jsonOut, err.Error())
 		return 1
 	}
+
+	// Step 4: Remove markers ONLY after state.json has safely recorded confirmation
+	if err := os.Remove(a.Paths.UnconfirmedFW); err != nil && !os.IsNotExist(err) {
+		a.failOut(jsonOut, fmt.Sprintf("清理未确认标记失败: %v", err))
+		return 1
+	}
+	_ = os.Remove(a.Paths.PrevSnapFW)
+	_ = os.Remove(a.Paths.RollbackErrFW)
+
 	if jsonOut {
-		a.printJSON(map[string]any{"ok": true, "confirmed": hadUnconfirmed})
-	} else if hadUnconfirmed {
-		fmt.Fprintln(a.stdout(), "[OK] 已确认防火墙变更，自动回滚已取消")
+		a.printJSON(map[string]any{"ok": true, "confirmed": true})
 	} else {
-		fmt.Fprintln(a.stdout(), "[OK] 当前无待确认的防火墙变更")
+		fmt.Fprintln(a.stdout(), "[OK] 已确认防火墙变更，自动回滚已取消")
 	}
 	return 0
 }
@@ -765,7 +931,8 @@ func (a *App) cmdSSHWatchdogInternal(ctx context.Context, args []string) int {
 		}
 	}
 	hadPrev := flagVal(args, "--had-prev", "0") == "1"
-	if err := fw.RunSSHWatchdog(ctx, a.Paths.UnconfirmedFW, a.Paths.PrevSnapFW, a.Paths.RulesNFT, hadPrev, timeoutSec); err != nil {
+	token := flagVal(args, "--token", "")
+	if err := fw.RunSSHWatchdog(ctx, a.Paths.UnconfirmedFW, a.Paths.PrevSnapFW, a.Paths.RulesNFT, a.Paths.WatchdogLog, a.Paths.RollbackErrFW, token, hadPrev, timeoutSec); err != nil {
 		fmt.Fprintf(a.stderr(), "[ERR] %v\n", err)
 		return 1
 	}
@@ -799,29 +966,38 @@ func (a *App) cmdPauseResumeInternal(ctx context.Context, args []string) int {
 	opts := applyOptions{Quiet: true}
 	if target == "fw" || target == "all" {
 		if ps, exists := state.ReadPause(a.Paths.PauseFWFile); exists && ps.Until == until {
-			_ = os.Remove(a.Paths.PauseFWFile)
 			opts.DoFW = true
+			opts.IgnorePauseFW = true
 		}
 	}
 	if target == "pf" || target == "all" {
 		if ps, exists := state.ReadPause(a.Paths.PausePFFile); exists && ps.Until == until {
-			_ = os.Remove(a.Paths.PausePFFile)
 			opts.DoPF = true
+			opts.IgnorePausePF = true
 		}
 	}
 	if !opts.DoFW && !opts.DoPF {
 		return 0
 	}
-	_, rc := a.applyInternal(ctx, opts)
+	// applyInternal deletes each pause marker ONLY after that module successfully applies
+	rep, rc := a.applyInternal(ctx, opts)
+	if a.Paths.WatchdogLog != "" {
+		_ = os.MkdirAll(filepath.Dir(a.Paths.WatchdogLog), 0o755)
+		if f, oErr := os.OpenFile(a.Paths.WatchdogLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); oErr == nil {
+			b, _ := json.Marshal(rep)
+			_, _ = fmt.Fprintf(f, "%s _pause-resume target=%s rc=%d report=%s\n", time.Now().UTC().Format(time.RFC3339), target, rc, string(b))
+			_ = f.Close()
+		}
+	}
 	return rc
-}
-
-func (a *App) cmdPFRefresh(ctx context.Context) int {
-	return a.cmdApply(ctx, []string{"--pf"}, false)
 }
 
 func (a *App) cmdStatus(ctx context.Context, args []string) int {
 	jsonOut := hasFlag(args, "--json")
+	if err := rejectUnknownFlags(args, map[string]bool{"--json": true}, nil); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	cfg, err := a.loadOrInitConfig()
 	if err != nil {
 		if jsonOut {
@@ -839,20 +1015,47 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 	pfDirty := state.ComputeModuleHash(cfg, "pf") != st.PFHash
 	npmDirty := state.ComputeModuleHash(cfg, "npm") != st.NPMHash
 	fwUnconfirmed := state.IsFWUnconfirmed(a.Paths.UnconfirmedFW)
+	rollbackErr := ""
+	if b, rErr := os.ReadFile(a.Paths.RollbackErrFW); rErr == nil {
+		rollbackErr = strings.TrimSpace(string(b))
+	}
+
+	fwRules := cfg.FWRules
+	if fwRules == nil {
+		fwRules = []config.FWRule{}
+	}
+	pfRules := cfg.PFRules
+	if pfRules == nil {
+		pfRules = []config.PFRule{}
+	}
+	npmGroups := cfg.NPMGroups
+	if npmGroups == nil {
+		npmGroups = []config.NPMGroup{}
+	}
 
 	if jsonOut {
+		fwMod := map[string]any{
+			"enabled":      cfg.Firewall.Enabled,
+			"table_loaded": fwLoaded,
+			"dirty":        fwDirty,
+			"paused":       state.IsPaused(a.Paths.PauseFWFile),
+			"unconfirmed":  fwUnconfirmed,
+		}
+		if rollbackErr != "" {
+			fwMod["rollback_error"] = rollbackErr
+		}
 		a.printJSON(map[string]any{
-			"ok":              true,
-			"version":         Version,
-			"applied_data_ts": st.AppliedDataTS,
+			"ok":                true,
+			"version":           Version,
+			"applied_data_hash": st.AppliedDataHash,
 			"modules": map[string]any{
-				"fw":  map[string]any{"enabled": cfg.Firewall.Enabled, "table_loaded": fwLoaded, "dirty": fwDirty, "paused": state.IsPaused(a.Paths.PauseFWFile), "unconfirmed": fwUnconfirmed},
+				"fw":  fwMod,
 				"pf":  map[string]any{"enabled": cfg.Forward.Enabled, "table_loaded": pfLoaded, "dirty": pfDirty, "paused": state.IsPaused(a.Paths.PausePFFile)},
 				"npm": map[string]any{"enabled": cfg.NPM.Enabled, "dirty": npmDirty, "runtime": cfg.NPM.Runtime},
 			},
-			"fw_rules":   cfg.FWRules,
-			"pf_rules":   cfg.PFRules,
-			"npm_groups": cfg.NPMGroups,
+			"fw_rules":   fwRules,
+			"pf_rules":   pfRules,
+			"npm_groups": npmGroups,
 		})
 		return 0
 	}
@@ -864,8 +1067,15 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 	if fwUnconfirmed {
 		fmt.Fprintln(a.stdout(), "  待确认: 防火墙存在未确认 SSH 回滚保护")
 	}
-	if st.AppliedDataTS != "" {
-		fmt.Fprintf(a.stdout(), "  IP 数据基线: %s\n", st.AppliedDataTS)
+	if rollbackErr != "" {
+		fmt.Fprintf(a.stdout(), "  回滚异常: %s\n", rollbackErr)
+	}
+	if st.AppliedDataHash != "" {
+		shortH := st.AppliedDataHash
+		if len(shortH) > 12 {
+			shortH = shortH[:12]
+		}
+		fmt.Fprintf(a.stdout(), "  IP 数据指纹: %s\n", shortH)
 	}
 	return 0
 }
@@ -888,6 +1098,10 @@ func modBadge(enabled, loaded, dirty, paused bool) string {
 
 func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 	jsonOut := hasFlag(args, "--json")
+	if err := rejectUnknownFlags(args, map[string]bool{"--json": true}, nil); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	cfg, err := a.loadOrInitConfig()
 	type check struct {
 		ID     string `json:"id"`
@@ -895,11 +1109,11 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 		Title  string `json:"title"`
 		Detail string `json:"detail"`
 	}
-	var checks []check
+	checks := []check{}
 	if err != nil {
 		checks = append(checks, check{"config", "critical", "配置文件", err.Error()})
 		if jsonOut {
-			a.printJSON(map[string]any{"ok": false, "checks": checks})
+			a.printJSON(map[string]any{"ok": false, "checks": checks, "probes": []any{}})
 		} else {
 			fmt.Fprintf(a.stderr(), "[ERR] 配置文件异常: %v\n", err)
 		}
@@ -917,7 +1131,7 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 		Status     string `json:"status"`
 		LatencyMs  int64  `json:"latency_ms"`
 	}
-	var probes []probe
+	probes := []probe{}
 	ops := a.getOps()
 	resolved, _, _, _ := ops.resolvePFTargets(ctx, cfg, a.Paths.PFDNSState)
 	for i, r := range cfg.PFRules {
@@ -960,6 +1174,10 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 
 func (a *App) cmdTest(args []string) int {
 	jsonOut := hasFlag(args, "--json")
+	if err := rejectUnknownFlags(args, map[string]bool{"--json": true}, nil); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	pos := positionalArgs(args)
 	if len(pos) < 1 {
 		a.failOut(jsonOut, "用法: setip test <IP> [端口] [--json]")
@@ -994,14 +1212,48 @@ func (a *App) cmdTest(args []string) int {
 	return 0
 }
 
+func (a *App) mutationOut(jsonOut bool, ok bool, action string, changed, applied bool, skipReason, errMsg string, extra map[string]any, textMsg string) int {
+	if jsonOut {
+		out := map[string]any{
+			"ok":      ok,
+			"action":  action,
+			"changed": changed,
+			"applied": applied,
+		}
+		if skipReason != "" {
+			out["skipped"] = true
+			out["skip_reason"] = skipReason
+		}
+		if errMsg != "" {
+			out["error"] = errMsg
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		a.printJSON(out)
+	} else if !ok {
+		fmt.Fprintf(a.stderr(), "[ERR] %s\n", errMsg)
+	} else {
+		fmt.Fprintln(a.stdout(), textMsg)
+	}
+	if ok {
+		return 0
+	}
+	return 1
+}
+
 func (a *App) cmdFW(ctx context.Context, args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(a.stderr(), "[ERR] 用法: setip fw <list|add|del> ...")
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		a.failOut(hasFlag(args, "--json"), "用法: setip fw <list|add|edit|del|toggle> ...")
 		return 1
 	}
 	sub := args[0]
 	rest := args[1:]
 	jsonOut := hasFlag(rest, "--json")
+	if err := rejectUnknownFlags(rest, map[string]bool{"--json": true, "--apply": true}, nil); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	doApply := hasFlag(rest, "--apply")
 	pos := positionalArgs(rest)
 
@@ -1018,10 +1270,32 @@ func (a *App) cmdFW(ctx context.Context, args []string) int {
 		return 1
 	}
 
+	applySingleFW := func(action string, textMsg string) int {
+		applied := false
+		skipReason := ""
+		var extra map[string]any
+		if doApply {
+			rep, rc := a.applyInternal(ctx, applyOptions{DoFW: true, Quiet: jsonOut})
+			if rep.Degraded {
+				extra = map[string]any{"degraded": true, "degraded_reason": rep.DegradedReason}
+			}
+			if rc != 0 {
+				return a.mutationOut(jsonOut, false, action, true, rep.FW.Applied, rep.FW.SkipReason, "配置已保存但应用失败: "+rep.Error, extra, "")
+			}
+			applied = rep.FW.Applied
+			skipReason = rep.FW.SkipReason
+		}
+		return a.mutationOut(jsonOut, true, action, true, applied, skipReason, "", extra, textMsg)
+	}
+
 	switch sub {
 	case "list":
 		if jsonOut {
-			a.printJSON(map[string]any{"ok": true, "rules": cfg.FWRules})
+			rules := cfg.FWRules
+			if rules == nil {
+				rules = []config.FWRule{}
+			}
+			a.printJSON(map[string]any{"ok": true, "rules": rules})
 			return 0
 		}
 		for i, r := range cfg.FWRules {
@@ -1033,17 +1307,10 @@ func (a *App) cmdFW(ctx context.Context, args []string) int {
 			a.failOut(jsonOut, "用法: setip fw add <地区> <端口> [--apply] [--json]")
 			return 1
 		}
-		regs, err := region.ParseList(pos[0])
+		regs, ports, err := parseFWInputs(pos[0], pos[1])
 		if err != nil {
 			a.failOut(jsonOut, err.Error())
 			return 1
-		}
-		ports := strings.Fields(strings.ReplaceAll(pos[1], ",", " "))
-		for _, p := range ports {
-			if _, _, err := config.ValidatePortOrRange(p); err != nil {
-				a.failOut(jsonOut, err.Error())
-				return 1
-			}
 		}
 		cfg.FWRules = append(cfg.FWRules, config.FWRule{Regions: regs, Ports: ports, Enabled: true})
 		cfg.Firewall.Enabled = true
@@ -1052,28 +1319,52 @@ func (a *App) cmdFW(ctx context.Context, args []string) int {
 			return 1
 		}
 		lock.Release()
-		applied := false
-		skipReason := ""
-		if doApply {
-			rep, rc := a.applyInternal(ctx, applyOptions{DoFW: true, Quiet: jsonOut})
-			if rc != 0 {
-				a.failOut(jsonOut, "配置已保存但应用失败: "+rep.Error)
-				return 1
-			}
-			applied = rep.FW.Applied
-			skipReason = rep.FW.SkipReason
+		return applySingleFW("add", fmt.Sprintf("[OK] 已添加端口限制: %s -> %s", region.FormatDisplay(regs), strings.Join(ports, ",")))
+	case "edit":
+		if len(pos) < 3 {
+			a.failOut(jsonOut, "用法: setip fw edit <序号> <地区> <端口> [--apply] [--json]")
+			return 1
 		}
-		if jsonOut {
-			out := map[string]any{"ok": true, "action": "add", "changed": true, "applied": applied}
-			if skipReason != "" {
-				out["skipped"] = true
-				out["skip_reason"] = skipReason
-			}
-			a.printJSON(out)
-		} else {
-			fmt.Fprintf(a.stdout(), "[OK] 已添加端口限制: %s -> %s\n", region.FormatDisplay(regs), strings.Join(ports, ","))
+		idx, err := strconv.Atoi(pos[0])
+		if err != nil || idx < 1 || idx > len(cfg.FWRules) {
+			a.failOut(jsonOut, "无效序号")
+			return 1
 		}
-		return 0
+		regs, ports, err := parseFWInputs(pos[1], pos[2])
+		if err != nil {
+			a.failOut(jsonOut, err.Error())
+			return 1
+		}
+		cfg.FWRules[idx-1].Regions = regs
+		cfg.FWRules[idx-1].Ports = ports
+		if err := cfg.Save(a.Paths.ConfigFile); err != nil {
+			a.failOut(jsonOut, err.Error())
+			return 1
+		}
+		lock.Release()
+		return applySingleFW("edit", fmt.Sprintf("[OK] 已修改第 %d 条端口限制: %s -> %s", idx, region.FormatDisplay(regs), strings.Join(ports, ",")))
+	case "toggle":
+		if len(pos) < 1 {
+			a.failOut(jsonOut, "用法: setip fw toggle <序号> [--apply] [--json]")
+			return 1
+		}
+		idx, err := strconv.Atoi(pos[0])
+		if err != nil || idx < 1 || idx > len(cfg.FWRules) {
+			a.failOut(jsonOut, "无效序号")
+			return 1
+		}
+		cfg.FWRules[idx-1].Enabled = !cfg.FWRules[idx-1].Enabled
+		newEnabled := cfg.FWRules[idx-1].Enabled
+		if err := cfg.Save(a.Paths.ConfigFile); err != nil {
+			a.failOut(jsonOut, err.Error())
+			return 1
+		}
+		lock.Release()
+		stLabel := "停用"
+		if newEnabled {
+			stLabel = "启用"
+		}
+		return applySingleFW("toggle", fmt.Sprintf("[OK] 第 %d 条端口限制已%s", idx, stLabel))
 	case "del":
 		if len(pos) < 1 {
 			a.failOut(jsonOut, "用法: setip fw del <序号> [--apply] [--json]")
@@ -1090,44 +1381,47 @@ func (a *App) cmdFW(ctx context.Context, args []string) int {
 			return 1
 		}
 		lock.Release()
-		applied := false
-		skipReason := ""
-		if doApply {
-			rep, rc := a.applyInternal(ctx, applyOptions{DoFW: true, Quiet: jsonOut})
-			if rc != 0 {
-				a.failOut(jsonOut, "配置已保存但应用失败: "+rep.Error)
-				return 1
-			}
-			applied = rep.FW.Applied
-			skipReason = rep.FW.SkipReason
-		}
-		if jsonOut {
-			out := map[string]any{"ok": true, "action": "del", "changed": true, "applied": applied}
-			if skipReason != "" {
-				out["skipped"] = true
-				out["skip_reason"] = skipReason
-			}
-			a.printJSON(out)
-		} else {
-			fmt.Fprintf(a.stdout(), "[OK] 已删除第 %d 条端口限制\n", idx)
-		}
-		return 0
+		return applySingleFW("del", fmt.Sprintf("[OK] 已删除第 %d 条端口限制", idx))
 	default:
 		a.failOut(jsonOut, "未知 fw 子命令: "+sub)
 		return 1
 	}
 }
 
+func parseFWInputs(regionStr, portStr string) ([]string, []string, error) {
+	regs, err := region.ParseList(regionStr)
+	if err != nil {
+		return nil, nil, err
+	}
+	ports := strings.Fields(strings.ReplaceAll(portStr, ",", " "))
+	if len(ports) == 0 {
+		return nil, nil, fmt.Errorf("端口不能为空")
+	}
+	for _, p := range ports {
+		if _, _, err := config.ValidatePortOrRange(p); err != nil {
+			return nil, nil, err
+		}
+	}
+	return regs, ports, nil
+}
+
 func (a *App) cmdPF(ctx context.Context, args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(a.stderr(), "[ERR] 用法: setip pf <list|add|del> ...")
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		a.failOut(hasFlag(args, "--json"), "用法: setip pf <list|add|edit|del|toggle> ...")
 		return 1
 	}
 	sub := args[0]
 	rest := args[1:]
 	jsonOut := hasFlag(rest, "--json")
+	if err := rejectUnknownFlags(rest, map[string]bool{"--json": true, "--apply": true}, map[string]bool{"--proto": true, "--label": true, "--geoip": true}); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	doApply := hasFlag(rest, "--apply")
-	proto := flagVal(rest, "--proto", "tcp")
+	proto, protoExplicit := flagValExplicit(rest, "--proto")
+	if !protoExplicit {
+		proto = "tcp"
+	}
 	label, labelExplicit := flagValExplicit(rest, "--label")
 	geoipStr, _ := flagValExplicit(rest, "--geoip")
 	pos := positionalArgs(rest)
@@ -1148,7 +1442,11 @@ func (a *App) cmdPF(ctx context.Context, args []string) int {
 	switch sub {
 	case "list":
 		if jsonOut {
-			a.printJSON(map[string]any{"ok": true, "rules": cfg.PFRules})
+			rules := cfg.PFRules
+			if rules == nil {
+				rules = []config.PFRule{}
+			}
+			a.printJSON(map[string]any{"ok": true, "rules": rules})
 			return 0
 		}
 		for i, r := range cfg.PFRules {
@@ -1168,7 +1466,6 @@ func (a *App) cmdPF(ctx context.Context, args []string) int {
 		if !labelExplicit {
 			label = "pf_" + lp
 		}
-		// Check idempotent hit
 		hitIdx := -1
 		for i, r := range cfg.PFRules {
 			if r.Enabled && r.ListenPort == lp && strings.EqualFold(r.TargetHost, th) && r.TargetPort == tp && r.Proto == proto {
@@ -1199,7 +1496,6 @@ func (a *App) cmdPF(ctx context.Context, args []string) int {
 				a.failOut(jsonOut, err.Error())
 				return 1
 			}
-			// Check existing FW rule on same port
 			foundPort := false
 			for _, r := range cfg.FWRules {
 				for _, p := range r.Ports {
@@ -1228,11 +1524,15 @@ func (a *App) cmdPF(ctx context.Context, args []string) int {
 		lock.Release()
 		applied := false
 		skipReason := ""
+		extra := map[string]any{"lport": lp, "thost": th, "tport": tp, "proto": proto, "label": effLabel}
 		if doApply {
 			rep, rc := a.applyInternal(ctx, applyOptions{DoPF: true, DoFW: fwChanged, Quiet: jsonOut})
+			if rep.Degraded {
+				extra["degraded"] = true
+				extra["degraded_reason"] = rep.DegradedReason
+			}
 			if rc != 0 {
-				a.failOut(jsonOut, "配置已保存但应用失败: "+rep.Error)
-				return 1
+				return a.mutationOut(jsonOut, false, "add", changed, false, rep.PF.SkipReason, "配置已保存但应用失败: "+rep.Error, extra, "")
 			}
 			applied = rep.PF.Applied && (!fwChanged || rep.FW.Applied)
 			if rep.PF.SkipReason != "" {
@@ -1241,17 +1541,85 @@ func (a *App) cmdPF(ctx context.Context, args []string) int {
 				skipReason = rep.FW.SkipReason
 			}
 		}
-		if jsonOut {
-			out := map[string]any{"ok": true, "action": "add", "changed": changed, "applied": applied, "lport": lp, "thost": th, "tport": tp, "proto": proto, "label": effLabel}
-			if skipReason != "" {
-				out["skipped"] = true
-				out["skip_reason"] = skipReason
-			}
-			a.printJSON(out)
-		} else {
-			fmt.Fprintf(a.stdout(), "[OK] 端口转发: %s/%s -> %s:%s [%s]\n", lp, proto, th, tp, effLabel)
+		return a.mutationOut(jsonOut, true, "add", changed, applied, skipReason, "", extra,
+			fmt.Sprintf("[OK] 端口转发: %s/%s -> %s:%s [%s]", lp, proto, th, tp, effLabel))
+	case "edit":
+		if len(pos) < 3 {
+			a.failOut(jsonOut, "用法: setip pf edit <序号> <监听端口> <目标主机> [目标端口] [--proto tcp|udp|both] [--label 备注] [--apply] [--json]")
+			return 1
 		}
-		return 0
+		idx, err := strconv.Atoi(pos[0])
+		if err != nil || idx < 1 || idx > len(cfg.PFRules) {
+			a.failOut(jsonOut, "无效序号")
+			return 1
+		}
+		cur := cfg.PFRules[idx-1]
+		lp, th := pos[1], pos[2]
+		tp := lp
+		if len(pos) >= 4 {
+			tp = pos[3]
+		}
+		effProto := cur.Proto
+		if protoExplicit {
+			effProto = proto
+		}
+		effLabel := cur.Label
+		if labelExplicit {
+			effLabel = label
+		}
+		cfg.PFRules[idx-1] = config.PFRule{
+			ListenPort: lp, TargetHost: th, TargetPort: tp, Proto: effProto, Label: effLabel, Enabled: cur.Enabled,
+		}
+		if err := cfg.Save(a.Paths.ConfigFile); err != nil {
+			a.failOut(jsonOut, err.Error())
+			return 1
+		}
+		lock.Release()
+		applied := false
+		skipReason := ""
+		if doApply {
+			rep, rc := a.applyInternal(ctx, applyOptions{DoPF: true, Quiet: jsonOut})
+			if rc != 0 {
+				return a.mutationOut(jsonOut, false, "edit", true, rep.PF.Applied, rep.PF.SkipReason, "配置已保存但应用失败: "+rep.Error, nil, "")
+			}
+			applied = rep.PF.Applied
+			skipReason = rep.PF.SkipReason
+		}
+		return a.mutationOut(jsonOut, true, "edit", true, applied, skipReason, "", nil,
+			fmt.Sprintf("[OK] 已修改第 %d 条转发规则: %s/%s -> %s:%s", idx, lp, effProto, th, tp))
+	case "toggle":
+		if len(pos) < 1 {
+			a.failOut(jsonOut, "用法: setip pf toggle <序号> [--apply] [--json]")
+			return 1
+		}
+		idx, err := strconv.Atoi(pos[0])
+		if err != nil || idx < 1 || idx > len(cfg.PFRules) {
+			a.failOut(jsonOut, "无效序号")
+			return 1
+		}
+		cfg.PFRules[idx-1].Enabled = !cfg.PFRules[idx-1].Enabled
+		newEnabled := cfg.PFRules[idx-1].Enabled
+		if err := cfg.Save(a.Paths.ConfigFile); err != nil {
+			a.failOut(jsonOut, err.Error())
+			return 1
+		}
+		lock.Release()
+		applied := false
+		skipReason := ""
+		if doApply {
+			rep, rc := a.applyInternal(ctx, applyOptions{DoPF: true, Quiet: jsonOut})
+			if rc != 0 {
+				return a.mutationOut(jsonOut, false, "toggle", true, rep.PF.Applied, rep.PF.SkipReason, "配置已保存但应用失败: "+rep.Error, nil, "")
+			}
+			applied = rep.PF.Applied
+			skipReason = rep.PF.SkipReason
+		}
+		stLabel := "停用"
+		if newEnabled {
+			stLabel = "启用"
+		}
+		return a.mutationOut(jsonOut, true, "toggle", true, applied, skipReason, "", nil,
+			fmt.Sprintf("[OK] 第 %d 条转发规则已%s", idx, stLabel))
 	case "del":
 		if len(pos) < 1 {
 			a.failOut(jsonOut, "用法: setip pf del <序号> [--apply] [--json]")
@@ -1273,37 +1641,43 @@ func (a *App) cmdPF(ctx context.Context, args []string) int {
 		if doApply {
 			rep, rc := a.applyInternal(ctx, applyOptions{DoPF: true, Quiet: jsonOut})
 			if rc != 0 {
-				a.failOut(jsonOut, "配置已保存但应用失败: "+rep.Error)
-				return 1
+				return a.mutationOut(jsonOut, false, "del", true, rep.PF.Applied, rep.PF.SkipReason, "配置已保存但应用失败: "+rep.Error, nil, "")
 			}
 			applied = rep.PF.Applied
 			skipReason = rep.PF.SkipReason
 		}
-		if jsonOut {
-			out := map[string]any{"ok": true, "action": "del", "changed": true, "applied": applied}
-			if skipReason != "" {
-				out["skipped"] = true
-				out["skip_reason"] = skipReason
-			}
-			a.printJSON(out)
-		} else {
-			fmt.Fprintf(a.stdout(), "[OK] 已删除第 %d 条转发规则\n", idx)
-		}
-		return 0
+		return a.mutationOut(jsonOut, true, "del", true, applied, skipReason, "", nil,
+			fmt.Sprintf("[OK] 已删除第 %d 条转发规则", idx))
 	default:
 		a.failOut(jsonOut, "未知 pf 子命令: "+sub)
 		return 1
 	}
 }
 
+func resolveNPMGroupIndex(groups []config.NPMGroup, target string) int {
+	if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(groups) {
+		return idx - 1
+	}
+	for i, g := range groups {
+		if strings.EqualFold(g.Name, target) {
+			return i
+		}
+	}
+	return -1
+}
+
 func (a *App) cmdNPM(ctx context.Context, args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(a.stderr(), "[ERR] 用法: setip npm <list|add|del> ...")
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		a.failOut(hasFlag(args, "--json"), "用法: setip npm <list|add|edit|del|toggle> ...")
 		return 1
 	}
 	sub := args[0]
 	rest := args[1:]
 	jsonOut := hasFlag(rest, "--json")
+	if err := rejectUnknownFlags(rest, map[string]bool{"--json": true, "--apply": true}, nil); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	doApply := hasFlag(rest, "--apply")
 	pos := positionalArgs(rest)
 
@@ -1320,10 +1694,35 @@ func (a *App) cmdNPM(ctx context.Context, args []string) int {
 		return 1
 	}
 
+	applySingleNPM := func(action string, extra map[string]any, textMsg string) int {
+		applied := false
+		skipReason := ""
+		if doApply {
+			rep, rc := a.applyInternal(ctx, applyOptions{DoNPM: true, Quiet: jsonOut})
+			if rep.Degraded {
+				if extra == nil {
+					extra = map[string]any{}
+				}
+				extra["degraded"] = true
+				extra["degraded_reason"] = rep.DegradedReason
+			}
+			if rc != 0 {
+				return a.mutationOut(jsonOut, false, action, true, rep.NPM.Applied, rep.NPM.SkipReason, "配置已保存但应用失败: "+rep.Error, extra, "")
+			}
+			applied = rep.NPM.Applied
+			skipReason = rep.NPM.SkipReason
+		}
+		return a.mutationOut(jsonOut, true, action, true, applied, skipReason, "", extra, textMsg)
+	}
+
 	switch sub {
 	case "list":
 		if jsonOut {
-			a.printJSON(map[string]any{"ok": true, "groups": cfg.NPMGroups})
+			groups := cfg.NPMGroups
+			if groups == nil {
+				groups = []config.NPMGroup{}
+			}
+			a.printJSON(map[string]any{"ok": true, "groups": groups})
 			return 0
 		}
 		for i, g := range cfg.NPMGroups {
@@ -1362,81 +1761,99 @@ func (a *App) cmdNPM(ctx context.Context, args []string) int {
 			return 1
 		}
 		lock.Release()
-		applied := false
-		skipReason := ""
-		if doApply {
-			rep, rc := a.applyInternal(ctx, applyOptions{DoNPM: true, Quiet: jsonOut})
-			if rc != 0 {
-				a.failOut(jsonOut, "配置已保存但应用失败: "+rep.Error)
-				return 1
-			}
-			applied = rep.NPM.Applied
-			skipReason = rep.NPM.SkipReason
+		return applySingleNPM("add", map[string]any{"group": name}, fmt.Sprintf("[OK] 已保存 NPM 组: %s.conf -> %s", name, region.FormatDisplay(regs)))
+	case "edit":
+		if len(pos) < 2 {
+			a.failOut(jsonOut, "用法: setip npm edit <组名|序号> <地区> [--apply] [--json]")
+			return 1
 		}
-		if jsonOut {
-			out := map[string]any{"ok": true, "action": "add", "changed": true, "applied": applied, "group": name}
-			if skipReason != "" {
-				out["skipped"] = true
-				out["skip_reason"] = skipReason
-			}
-			a.printJSON(out)
-		} else {
-			fmt.Fprintf(a.stdout(), "[OK] 已保存 NPM 组: %s.conf -> %s\n", name, region.FormatDisplay(regs))
+		idx := resolveNPMGroupIndex(cfg.NPMGroups, pos[0])
+		if idx < 0 {
+			a.failOut(jsonOut, "未找到组: "+pos[0])
+			return 1
 		}
-		return 0
+		regs, err := region.ParseList(pos[1])
+		if err != nil {
+			a.failOut(jsonOut, err.Error())
+			return 1
+		}
+		cfg.NPMGroups[idx].Regions = regs
+		name := cfg.NPMGroups[idx].Name
+		if err := cfg.Save(a.Paths.ConfigFile); err != nil {
+			a.failOut(jsonOut, err.Error())
+			return 1
+		}
+		lock.Release()
+		return applySingleNPM("edit", map[string]any{"group": name}, fmt.Sprintf("[OK] 已修改 NPM 组: %s.conf -> %s", name, region.FormatDisplay(regs)))
+	case "toggle":
+		if len(pos) < 1 {
+			a.failOut(jsonOut, "用法: setip npm toggle <组名|序号> [--apply] [--json]")
+			return 1
+		}
+		idx := resolveNPMGroupIndex(cfg.NPMGroups, pos[0])
+		if idx < 0 {
+			a.failOut(jsonOut, "未找到组: "+pos[0])
+			return 1
+		}
+		cfg.NPMGroups[idx].Enabled = !cfg.NPMGroups[idx].Enabled
+		name := cfg.NPMGroups[idx].Name
+		newEnabled := cfg.NPMGroups[idx].Enabled
+		if err := cfg.Save(a.Paths.ConfigFile); err != nil {
+			a.failOut(jsonOut, err.Error())
+			return 1
+		}
+		lock.Release()
+		stLabel := "停用"
+		if newEnabled {
+			stLabel = "启用"
+		}
+		return applySingleNPM("toggle", map[string]any{"group": name, "enabled": newEnabled}, fmt.Sprintf("[OK] NPM 组 %s 已%s", name, stLabel))
 	case "del":
 		if len(pos) < 1 {
-			a.failOut(jsonOut, "用法: setip npm del <组名> [--apply] [--json]")
+			a.failOut(jsonOut, "用法: setip npm del <组名|序号> [--apply] [--json]")
 			return 1
 		}
-		target := pos[0]
-		idx := -1
-		for i, g := range cfg.NPMGroups {
-			if strings.EqualFold(g.Name, target) {
-				idx = i
-				break
-			}
-		}
+		idx := resolveNPMGroupIndex(cfg.NPMGroups, pos[0])
 		if idx < 0 {
-			a.failOut(jsonOut, "未找到组: "+target)
+			a.failOut(jsonOut, "未找到组: "+pos[0])
 			return 1
 		}
+		name := cfg.NPMGroups[idx].Name
 		cfg.NPMGroups = append(cfg.NPMGroups[:idx], cfg.NPMGroups[idx+1:]...)
 		if err := cfg.Save(a.Paths.ConfigFile); err != nil {
 			a.failOut(jsonOut, err.Error())
 			return 1
 		}
 		lock.Release()
-		applied := false
-		skipReason := ""
-		if doApply {
-			rep, rc := a.applyInternal(ctx, applyOptions{DoNPM: true, Quiet: jsonOut})
-			if rc != 0 {
-				a.failOut(jsonOut, "配置已保存但应用失败: "+rep.Error)
-				return 1
-			}
-			applied = rep.NPM.Applied
-			skipReason = rep.NPM.SkipReason
-		}
-		if jsonOut {
-			out := map[string]any{"ok": true, "action": "del", "changed": true, "applied": applied}
-			if skipReason != "" {
-				out["skipped"] = true
-				out["skip_reason"] = skipReason
-			}
-			a.printJSON(out)
-		} else {
-			fmt.Fprintf(a.stdout(), "[OK] 已删除 NPM 组: %s\n", target)
-		}
-		return 0
+		return applySingleNPM("del", map[string]any{"group": name}, fmt.Sprintf("[OK] 已删除 NPM 组: %s", name))
 	default:
 		a.failOut(jsonOut, "未知 npm 子命令: "+sub)
 		return 1
 	}
 }
 
+type PauseModuleStatus struct {
+	Requested bool   `json:"requested"`
+	Paused    bool   `json:"paused"`
+	Error     string `json:"error,omitempty"`
+}
+
+type PauseReport struct {
+	OK      bool              `json:"ok"`
+	Target  string            `json:"target"`
+	Minutes int               `json:"minutes"`
+	Until   int64             `json:"until"`
+	FW      PauseModuleStatus `json:"fw"`
+	PF      PauseModuleStatus `json:"pf"`
+	Error   string            `json:"error,omitempty"`
+}
+
 func (a *App) cmdPause(ctx context.Context, args []string) int {
 	jsonOut := hasFlag(args, "--json")
+	if err := rejectUnknownFlags(args, map[string]bool{"--json": true}, map[string]bool{"--minutes": true}); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	target := "all"
 	mins := 0
 	if pos := positionalArgs(args); len(pos) > 0 {
@@ -1468,34 +1885,66 @@ func (a *App) cmdPause(ctx context.Context, args []string) int {
 		until = ops.now().Add(time.Duration(mins) * time.Minute).Unix()
 	}
 
-	if target == "fw" || target == "all" {
+	rep := PauseReport{
+		Target:  target,
+		Minutes: mins,
+		Until:   until,
+		FW:      PauseModuleStatus{Requested: target == "fw" || target == "all"},
+		PF:      PauseModuleStatus{Requested: target == "pf" || target == "all"},
+	}
+	var errs []string
+
+	if rep.FW.Requested {
 		if err := ops.clearNFT(ctx, "inet", fw.FWTable); err != nil {
-			a.failOut(jsonOut, fmt.Sprintf("暂停防火墙失败: %v", err))
-			return 1
-		}
-		if err := state.WritePauseUntil(a.Paths.PauseFWFile, until); err != nil {
-			a.failOut(jsonOut, fmt.Sprintf("写入防火墙暂停标记失败: %v", err))
-			return 1
+			rep.FW.Error = fmt.Sprintf("暂停防火墙失败: %v", err)
+			errs = append(errs, rep.FW.Error)
+		} else if err := state.WritePauseUntil(a.Paths.PauseFWFile, until); err != nil {
+			rep.FW.Error = fmt.Sprintf("写入防火墙暂停标记失败: %v", err)
+			errs = append(errs, rep.FW.Error)
+		} else {
+			rep.FW.Paused = true
 		}
 	}
-	if target == "pf" || target == "all" {
+	if rep.PF.Requested {
 		if err := ops.clearNFT(ctx, "ip", fw.PFTable); err != nil {
-			a.failOut(jsonOut, fmt.Sprintf("暂停端口转发失败: %v", err))
-			return 1
-		}
-		if err := state.WritePauseUntil(a.Paths.PausePFFile, until); err != nil {
-			a.failOut(jsonOut, fmt.Sprintf("写入端口转发暂停标记失败: %v", err))
-			return 1
-		}
-	}
-	if mins > 0 {
-		if err := ops.spawnPauseResume(target, until); err != nil {
-			a.failOut(jsonOut, fmt.Sprintf("已暂停但启动到期自动恢复守护失败: %v", err))
-			return 1
+			rep.PF.Error = fmt.Sprintf("暂停端口转发失败: %v", err)
+			errs = append(errs, rep.PF.Error)
+		} else if err := state.WritePauseUntil(a.Paths.PausePFFile, until); err != nil {
+			rep.PF.Error = fmt.Sprintf("写入端口转发暂停标记失败: %v", err)
+			errs = append(errs, rep.PF.Error)
+		} else {
+			rep.PF.Paused = true
 		}
 	}
+
+	if mins > 0 && (rep.FW.Paused || rep.PF.Paused) {
+		schedTarget := ""
+		if rep.FW.Paused && rep.PF.Paused {
+			schedTarget = "all"
+		} else if rep.FW.Paused {
+			schedTarget = "fw"
+		} else {
+			schedTarget = "pf"
+		}
+		if err := ops.spawnPauseResume(schedTarget, until); err != nil {
+			errs = append(errs, fmt.Sprintf("已暂停但启动到期自动恢复守护失败: %v", err))
+		}
+	}
+
+	if len(errs) > 0 {
+		rep.OK = false
+		rep.Error = strings.Join(errs, "; ")
+		if jsonOut {
+			a.printJSON(rep)
+		} else {
+			fmt.Fprintf(a.stderr(), "[ERR] %s\n", rep.Error)
+		}
+		return 1
+	}
+
+	rep.OK = true
 	if jsonOut {
-		a.printJSON(map[string]any{"ok": true, "target": target, "minutes": mins, "until": until})
+		a.printJSON(rep)
 	} else if mins > 0 {
 		fmt.Fprintf(a.stdout(), "[OK] 已暂停: %s（%d 分钟后自动恢复）\n", target, mins)
 	} else {
@@ -1506,6 +1955,10 @@ func (a *App) cmdPause(ctx context.Context, args []string) int {
 
 func (a *App) cmdResume(ctx context.Context, args []string) int {
 	jsonOut := hasFlag(args, "--json")
+	if err := rejectUnknownFlags(args, map[string]bool{"--json": true}, nil); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	target := "all"
 	if pos := positionalArgs(args); len(pos) > 0 {
 		target = pos[0]
@@ -1516,19 +1969,14 @@ func (a *App) cmdResume(ctx context.Context, args []string) int {
 	}
 	opts := applyOptions{Quiet: jsonOut}
 	if target == "fw" || target == "all" {
-		if err := os.Remove(a.Paths.PauseFWFile); err != nil && !os.IsNotExist(err) {
-			a.failOut(jsonOut, fmt.Sprintf("移除防火墙暂停标记失败: %v", err))
-			return 1
-		}
 		opts.DoFW = true
+		opts.IgnorePauseFW = true
 	}
 	if target == "pf" || target == "all" {
-		if err := os.Remove(a.Paths.PausePFFile); err != nil && !os.IsNotExist(err) {
-			a.failOut(jsonOut, fmt.Sprintf("移除端口转发暂停标记失败: %v", err))
-			return 1
-		}
 		opts.DoPF = true
+		opts.IgnorePausePF = true
 	}
+	// applyInternal deletes each pause marker ONLY after that module succeeds
 	rep, rc := a.applyInternal(ctx, opts)
 	if jsonOut {
 		a.printJSON(rep)
@@ -1537,12 +1985,17 @@ func (a *App) cmdResume(ctx context.Context, args []string) int {
 }
 
 func (a *App) cmdUninstall(ctx context.Context, args []string) int {
+	jsonOut := hasFlag(args, "--json")
+	if err := rejectUnknownFlags(args, map[string]bool{"--yes": true, "--json": true}, nil); err != nil {
+		a.failOut(jsonOut, err.Error())
+		return 1
+	}
 	if !hasFlag(args, "--yes") {
-		fmt.Fprintln(a.stderr(), "[ERR] 非交互卸载必须显式传入 --yes")
+		a.failOut(jsonOut, "非交互卸载必须显式传入 --yes")
 		return 1
 	}
 	if reason := state.DestructiveTargetReason(a.Paths.BaseDir); reason != "" {
-		fmt.Fprintf(a.stderr(), "[ERR] 拒绝删除受保护目录 %s (%s)\n", a.Paths.BaseDir, reason)
+		a.failOut(jsonOut, fmt.Sprintf("拒绝删除受保护目录 %s (%s)", a.Paths.BaseDir, reason))
 		return 1
 	}
 	ops := a.getOps()
@@ -1554,7 +2007,11 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) int {
 	if state.DestructiveTargetReason(a.Paths.BinPath) == "" {
 		_ = os.Remove(a.Paths.BinPath)
 	}
-	fmt.Fprintln(a.stdout(), "[OK] setip 已完全卸载")
+	if jsonOut {
+		a.printJSON(map[string]any{"ok": true})
+	} else {
+		fmt.Fprintln(a.stdout(), "[OK] setip 已完全卸载")
+	}
 	return 0
 }
 
@@ -1564,6 +2021,34 @@ func (a *App) failOut(jsonOut bool, msg string) {
 	} else {
 		fmt.Fprintf(a.stderr(), "[ERR] %s\n", msg)
 	}
+}
+
+func rejectUnknownFlags(args []string, allowedBool, allowedVal map[string]bool) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		if eq := strings.IndexByte(a, '='); eq > 0 {
+			flagName := a[:eq]
+			if allowedVal[flagName] {
+				continue
+			}
+			return fmt.Errorf("未知参数: %s", a)
+		}
+		if allowedBool[a] {
+			continue
+		}
+		if allowedVal[a] {
+			if i+1 >= len(args) {
+				return fmt.Errorf("参数 %s 缺少值", a)
+			}
+			i++
+			continue
+		}
+		return fmt.Errorf("未知参数: %s", a)
+	}
+	return nil
 }
 
 func hasFlag(args []string, flag string) bool {
@@ -1599,7 +2084,7 @@ func positionalArgs(args []string) []string {
 	var out []string
 	valueFlags := map[string]bool{
 		"--proto": true, "--label": true, "--geoip": true, "--minutes": true, "--from": true,
-		"--timeout": true, "--had-prev": true, "--target": true, "--until": true,
+		"--timeout": true, "--had-prev": true, "--target": true, "--until": true, "--token": true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]

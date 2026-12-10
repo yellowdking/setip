@@ -4,17 +4,26 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"os"
 	"strings"
 )
 
-// RunInteractive runs the minimalist 6-item interactive menu.
+func readMenuLine(r *bufio.Reader) (string, bool) {
+	line, err := r.ReadString('\n')
+	trimmed := strings.TrimSpace(line)
+	if err != nil && trimmed == "" {
+		return "", false
+	}
+	return trimmed, true
+}
+
+// RunInteractive runs the interactive management menu with single-domain apply support.
 func (a *App) RunInteractive(ctx context.Context) int {
-	reader := bufio.NewReader(os.Stdin)
+	reader := bufio.NewReader(a.stdin())
+	out := a.stdout()
 	for {
-		fmt.Printf("\nsetip v%s\n", Version)
+		fmt.Fprintf(out, "\nsetip v%s\n", Version)
 		_ = a.cmdStatus(ctx, nil)
-		fmt.Println(`
+		fmt.Fprintln(out, `
   1) 端口限制
   2) 端口转发
   3) NPM 规则
@@ -22,36 +31,319 @@ func (a *App) RunInteractive(ctx context.Context) int {
   5) 应用与更新
   6) 系统维护
   0) 退出`)
-		fmt.Print("请选择 [0-6]: ")
-		line, err := reader.ReadString('\n')
-		if err != nil {
+		fmt.Fprint(out, "请选择 [0-6]: ")
+		choice, ok := readMenuLine(reader)
+		if !ok {
 			return 0
 		}
-		switch strings.TrimSpace(line) {
+		switch choice {
 		case "0", "q":
 			return 0
 		case "1":
-			_ = a.cmdFW(ctx, []string{"list"})
+			a.menuFW(ctx, reader)
 		case "2":
-			_ = a.cmdPF(ctx, []string{"list"})
+			a.menuPF(ctx, reader)
 		case "3":
-			_ = a.cmdNPM(ctx, []string{"list"})
+			a.menuNPM(ctx, reader)
 		case "4":
-			fmt.Print("测试 IP (回车跳过): ")
-			ipLine, _ := reader.ReadString('\n')
-			if ip := strings.TrimSpace(ipLine); ip != "" {
-				_ = a.cmdTest([]string{ip})
+			fmt.Fprint(out, "测试 IP (回车跳过): ")
+			ip, ok := readMenuLine(reader)
+			if !ok {
+				return 0
+			}
+			if ip != "" {
+				fmt.Fprint(out, "端口 (回车跳过): ")
+				port, ok := readMenuLine(reader)
+				if !ok {
+					return 0
+				}
+				if port != "" {
+					_ = a.cmdTest([]string{ip, port})
+				} else {
+					_ = a.cmdTest([]string{ip})
+				}
 			} else {
 				_ = a.cmdDoctor(ctx, nil)
 			}
 		case "5":
-			_ = a.cmdApply(ctx, nil, false)
+			a.menuApply(ctx, reader)
 		case "6":
-			fmt.Print("输入 migrate 迁移旧配置，或回车返回: ")
-			op, _ := reader.ReadString('\n')
-			if strings.TrimSpace(op) == "migrate" {
-				_ = a.cmdMigrate(nil)
-			}
+			a.menuMaintain(ctx, reader)
 		}
+	}
+}
+
+func (a *App) menuFW(ctx context.Context, r *bufio.Reader) {
+	out := a.stdout()
+	for {
+		fmt.Fprintln(out, "\n--- 端口限制 ---")
+		_ = a.cmdFW(ctx, []string{"list"})
+		fmt.Fprintln(out, "  1) 新增  2) 修改  3) 删除  4) 启停  5) 应用  0) 返回")
+		fmt.Fprint(out, "请选择 [0-5]: ")
+		c, ok := readMenuLine(r)
+		if !ok || c == "0" || c == "q" {
+			return
+		}
+		switch c {
+		case "1":
+			fmt.Fprint(out, "地区 (如 gx,gd 或 china): ")
+			reg, ok := readMenuLine(r)
+			if !ok || reg == "" {
+				continue
+			}
+			fmt.Fprint(out, "端口 (如 443 或 8000-8010): ")
+			port, ok := readMenuLine(r)
+			if !ok || port == "" {
+				continue
+			}
+			_ = a.cmdFW(ctx, []string{"add", reg, port, "--apply"})
+		case "2":
+			fmt.Fprint(out, "规则序号: ")
+			idx, ok := readMenuLine(r)
+			if !ok || idx == "" {
+				continue
+			}
+			fmt.Fprint(out, "新地区: ")
+			reg, ok := readMenuLine(r)
+			if !ok || reg == "" {
+				continue
+			}
+			fmt.Fprint(out, "新端口: ")
+			port, ok := readMenuLine(r)
+			if !ok || port == "" {
+				continue
+			}
+			_ = a.cmdFW(ctx, []string{"edit", idx, reg, port, "--apply"})
+		case "3":
+			fmt.Fprint(out, "删除序号: ")
+			idx, ok := readMenuLine(r)
+			if !ok || idx == "" {
+				continue
+			}
+			_ = a.cmdFW(ctx, []string{"del", idx, "--apply"})
+		case "4":
+			fmt.Fprint(out, "启停序号: ")
+			idx, ok := readMenuLine(r)
+			if !ok || idx == "" {
+				continue
+			}
+			_ = a.cmdFW(ctx, []string{"toggle", idx, "--apply"})
+		case "5":
+			_ = a.cmdApply(ctx, []string{"--fw"}, false)
+		}
+	}
+}
+
+func (a *App) menuPF(ctx context.Context, r *bufio.Reader) {
+	out := a.stdout()
+	for {
+		fmt.Fprintln(out, "\n--- 端口转发 ---")
+		_ = a.cmdPF(ctx, []string{"list"})
+		fmt.Fprintln(out, "  1) 新增  2) 修改  3) 删除  4) 启停  5) 应用  0) 返回")
+		fmt.Fprint(out, "请选择 [0-5]: ")
+		c, ok := readMenuLine(r)
+		if !ok || c == "0" || c == "q" {
+			return
+		}
+		switch c {
+		case "1":
+			fmt.Fprint(out, "监听端口: ")
+			lp, ok := readMenuLine(r)
+			if !ok || lp == "" {
+				continue
+			}
+			fmt.Fprint(out, "目标主机: ")
+			th, ok := readMenuLine(r)
+			if !ok || th == "" {
+				continue
+			}
+			fmt.Fprint(out, "目标端口 (回车同监听端口): ")
+			tp, ok := readMenuLine(r)
+			if !ok {
+				return
+			}
+			if tp == "" {
+				tp = lp
+			}
+			fmt.Fprint(out, "协议 [tcp/udp/both，默认 tcp]: ")
+			proto, ok := readMenuLine(r)
+			if !ok {
+				return
+			}
+			args := []string{"add", lp, th, tp}
+			if proto != "" {
+				args = append(args, "--proto", proto)
+			}
+			args = append(args, "--apply")
+			_ = a.cmdPF(ctx, args)
+		case "2":
+			fmt.Fprint(out, "规则序号: ")
+			idx, ok := readMenuLine(r)
+			if !ok || idx == "" {
+				continue
+			}
+			fmt.Fprint(out, "新监听端口: ")
+			lp, ok := readMenuLine(r)
+			if !ok || lp == "" {
+				continue
+			}
+			fmt.Fprint(out, "新目标主机: ")
+			th, ok := readMenuLine(r)
+			if !ok || th == "" {
+				continue
+			}
+			fmt.Fprint(out, "新目标端口 (回车同监听端口): ")
+			tp, ok := readMenuLine(r)
+			if !ok {
+				return
+			}
+			if tp == "" {
+				tp = lp
+			}
+			fmt.Fprint(out, "协议 [tcp/udp/both，回车不变]: ")
+			proto, ok := readMenuLine(r)
+			if !ok {
+				return
+			}
+			args := []string{"edit", idx, lp, th, tp}
+			if proto != "" {
+				args = append(args, "--proto", proto)
+			}
+			args = append(args, "--apply")
+			_ = a.cmdPF(ctx, args)
+		case "3":
+			fmt.Fprint(out, "删除序号: ")
+			idx, ok := readMenuLine(r)
+			if !ok || idx == "" {
+				continue
+			}
+			_ = a.cmdPF(ctx, []string{"del", idx, "--apply"})
+		case "4":
+			fmt.Fprint(out, "启停序号: ")
+			idx, ok := readMenuLine(r)
+			if !ok || idx == "" {
+				continue
+			}
+			_ = a.cmdPF(ctx, []string{"toggle", idx, "--apply"})
+		case "5":
+			_ = a.cmdApply(ctx, []string{"--pf"}, false)
+		}
+	}
+}
+
+func (a *App) menuNPM(ctx context.Context, r *bufio.Reader) {
+	out := a.stdout()
+	for {
+		fmt.Fprintln(out, "\n--- NPM 规则 ---")
+		_ = a.cmdNPM(ctx, []string{"list"})
+		fmt.Fprintln(out, "  1) 新增  2) 修改  3) 删除  4) 启停  5) 应用  0) 返回")
+		fmt.Fprint(out, "请选择 [0-5]: ")
+		c, ok := readMenuLine(r)
+		if !ok || c == "0" || c == "q" {
+			return
+		}
+		switch c {
+		case "1":
+			fmt.Fprint(out, "组名: ")
+			name, ok := readMenuLine(r)
+			if !ok || name == "" {
+				continue
+			}
+			fmt.Fprint(out, "地区: ")
+			reg, ok := readMenuLine(r)
+			if !ok || reg == "" {
+				continue
+			}
+			_ = a.cmdNPM(ctx, []string{"add", name, reg, "--apply"})
+		case "2":
+			fmt.Fprint(out, "组名或序号: ")
+			target, ok := readMenuLine(r)
+			if !ok || target == "" {
+				continue
+			}
+			fmt.Fprint(out, "新地区: ")
+			reg, ok := readMenuLine(r)
+			if !ok || reg == "" {
+				continue
+			}
+			_ = a.cmdNPM(ctx, []string{"edit", target, reg, "--apply"})
+		case "3":
+			fmt.Fprint(out, "删除组名或序号: ")
+			target, ok := readMenuLine(r)
+			if !ok || target == "" {
+				continue
+			}
+			_ = a.cmdNPM(ctx, []string{"del", target, "--apply"})
+		case "4":
+			fmt.Fprint(out, "启停组名或序号: ")
+			target, ok := readMenuLine(r)
+			if !ok || target == "" {
+				continue
+			}
+			_ = a.cmdNPM(ctx, []string{"toggle", target, "--apply"})
+		case "5":
+			_ = a.cmdApply(ctx, []string{"--npm"}, false)
+		}
+	}
+}
+
+func (a *App) menuApply(ctx context.Context, r *bufio.Reader) {
+	out := a.stdout()
+	fmt.Fprintln(out, "\n  1) 应用全部  2) 联网更新  3) 确认 SSH 变更  0) 返回")
+	fmt.Fprint(out, "请选择 [0-3]: ")
+	c, ok := readMenuLine(r)
+	if !ok {
+		return
+	}
+	switch c {
+	case "1":
+		_ = a.cmdApply(ctx, nil, false)
+	case "2":
+		_ = a.cmdApply(ctx, nil, true)
+	case "3":
+		_ = a.cmdConfirm(nil)
+	}
+}
+
+func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) {
+	out := a.stdout()
+	fmt.Fprintln(out, "\n  1) 暂停  2) 恢复  3) 迁移旧配置  0) 返回")
+	fmt.Fprint(out, "请选择 [0-3]: ")
+	c, ok := readMenuLine(r)
+	if !ok {
+		return
+	}
+	switch c {
+	case "1":
+		fmt.Fprint(out, "目标 [fw/pf/all，默认 all]: ")
+		t, ok := readMenuLine(r)
+		if !ok {
+			return
+		}
+		if t == "" {
+			t = "all"
+		}
+		fmt.Fprint(out, "分钟数 (回车永久暂停): ")
+		mins, ok := readMenuLine(r)
+		if !ok {
+			return
+		}
+		args := []string{t}
+		if mins != "" {
+			args = append(args, "--minutes", mins)
+		}
+		_ = a.cmdPause(ctx, args)
+	case "2":
+		fmt.Fprint(out, "目标 [fw/pf/all，默认 all]: ")
+		t, ok := readMenuLine(r)
+		if !ok {
+			return
+		}
+		if t == "" {
+			t = "all"
+		}
+		_ = a.cmdResume(ctx, []string{t})
+	case "3":
+		_ = a.cmdMigrate(nil)
 	}
 }

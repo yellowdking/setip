@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -24,26 +25,22 @@ type SyncOptions struct {
 	CacheDir       string
 	ForceRefresh   bool
 	StrictRefresh  bool
-	AllowUnsigned  bool
 	AllowExpansion bool
 	AllowShrink    bool
-	AppliedDataTS  string
-	PubKeyHex      string
 }
 
-// SyncResult reports the verified source directory and new manifest timestamp (if any).
+// SyncResult reports the verified dataset hash and whether it degraded to local cache.
 type SyncResult struct {
-	ManifestTS     string
+	DataHash       string
 	FromCache      bool
-	CacheFallback  bool
-	FallbackReason string
-	MirrorUsed     string
+	Degraded       bool
+	DegradedReason string
 }
 
-// RemoteURLForFile maps local filename to mirror URL path.
+// RemoteURLForFile maps local filename to upstream URL path.
 func RemoteURLForFile(baseURL, localName string) string {
 	b := strings.TrimRight(baseURL, "/")
-	if rel := region.ManifestRelPath(localName); rel != "" {
+	if rel := region.RemoteRelPath(localName); rel != "" {
 		return b + "/" + rel
 	}
 	return b + "/" + localName
@@ -83,7 +80,7 @@ func downloadBounded(ctx context.Context, client *http.Client, rawURL string, ma
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "setip/3.0")
+	req.Header.Set("User-Agent", "setip/3.1")
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -103,96 +100,32 @@ func downloadBounded(ctx context.Context, client *http.Client, rawURL string, ma
 	return os.WriteFile(dstPath, data, 0o644)
 }
 
-// ProbeMirror selects the first healthy HTTPS mirror (strictly signed ip-data mirrors by default).
-// Deliberately omits PrevAppliedDataTS so a slightly lagging CDN mirror is not misclassified as dead.
-func ProbeMirror(ctx context.Context, opts SyncOptions) string {
-	base := strings.TrimRight(opts.BaseURL, "/")
-	if base == "" {
-		base = config.DefaultIPBaseURL
-	}
-	candidates := []string{base}
-	if base == config.DefaultIPBaseURL {
-		candidates = append(candidates,
-			"https://cdn.jsdelivr.net/gh/"+config.DefaultRepo+"@ip-data",
-			"https://fastly.jsdelivr.net/gh/"+config.DefaultRepo+"@ip-data",
-		)
-		if opts.AllowUnsigned {
-			candidates = append(candidates,
-				"https://metowolf.github.io/iplist/data",
-				"https://cdn.jsdelivr.net/gh/metowolf/iplist@master/data",
-			)
-		}
-	}
-	if len(candidates) <= 1 {
-		return base
-	}
-	client, err := newHTTPSClient(opts.Proxy, 12*time.Second)
-	if err != nil {
-		return base
-	}
-	probeDir, err := os.MkdirTemp("", "setip-probe-*")
-	if err != nil {
-		return base
-	}
-	defer os.RemoveAll(probeDir)
-
-	probeFiles := []string{"china.txt", "cn.txt", "450000.txt"}
-	for _, cand := range candidates {
-		ok := true
-		for _, pf := range probeFiles {
-			if err := downloadBounded(ctx, client, RemoteURLForFile(cand, pf), MaxFileBytes, filepath.Join(probeDir, pf)); err != nil {
-				ok = false
-				break
-			}
-		}
-		if !ok {
-			continue
-		}
-		_ = os.Remove(filepath.Join(probeDir, "manifest.json"))
-		_ = os.Remove(filepath.Join(probeDir, "manifest.json.sig"))
-		if err := downloadBounded(ctx, client, cand+"/manifest.json", MaxManifestBytes, filepath.Join(probeDir, "manifest.json")); err == nil {
-			_ = downloadBounded(ctx, client, cand+"/manifest.json.sig", 4096, filepath.Join(probeDir, "manifest.json.sig"))
-		}
-		_, err := ValidateDatasetDir(probeDir, probeFiles, ValidateOptions{
-			RequireSig: !opts.AllowUnsigned,
-			PubKeyHex:  opts.PubKeyHex,
-		})
-		if err == nil {
-			return cand
-		}
-	}
-	return base
-}
+var newSyncHTTPClient = newHTTPSClient
 
 // SyncIPLists ensures all reqFiles exist in dstDir (preferring verified local cache unless ForceRefresh),
-// downloads missing/refreshed files in parallel, verifies signatures/hashes/invariants, and atomically swaps CacheDir.
+// downloads from the configured HTTPS source (default metowolf), verifies invariants & delta guards,
+// and atomically swaps CacheDir. On network/validation error, falls back to local cache unless StrictRefresh.
 func SyncIPLists(ctx context.Context, dstDir string, reqFiles []string, opts SyncOptions) (SyncResult, error) {
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return SyncResult{}, err
 	}
-	valOpts := ValidateOptions{
-		RequireSig:        !opts.AllowUnsigned,
-		PubKeyHex:         opts.PubKeyHex,
-		PrevAppliedDataTS: opts.AppliedDataTS,
-		AllowExpansion:    opts.AllowExpansion,
-		AllowShrink:       opts.AllowShrink,
-	}
 
-	// 1. Prefer verified local cache when not force-refreshing
+	// 1. Prefer verified local cache when not refreshing
 	if !opts.ForceRefresh && opts.CacheDir != "" {
 		if copyAllFromDir(opts.CacheDir, dstDir, reqFiles) == nil {
-			cOpts := valOpts
-			cOpts.AllowStaleManifest = true
-			if ts, err := ValidateDatasetDir(dstDir, reqFiles, cOpts); err == nil {
-				return SyncResult{ManifestTS: ts, FromCache: true}, nil
+			if h, err := ValidateDatasetDir(dstDir, reqFiles, ValidateOptions{}); err == nil {
+				return SyncResult{DataHash: h, FromCache: true}, nil
 			}
 		}
 		cleanDirTxts(dstDir)
 	}
 
-	// 2. Download from best healthy mirror
-	mirror := ProbeMirror(ctx, opts)
-	client, err := newHTTPSClient(opts.Proxy, 45*time.Second)
+	// 2. Single HTTPS upstream download
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = config.DefaultIPBaseURL
+	}
+	client, err := newSyncHTTPClient(opts.Proxy, 45*time.Second)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -202,17 +135,17 @@ func SyncIPLists(ctx context.Context, dstDir string, reqFiles []string, opts Syn
 	}
 	defer os.RemoveAll(dlDir)
 
-	if err := downloadBatch(ctx, client, mirror, reqFiles, dlDir); err != nil {
-		return fallbackToCache(dstDir, reqFiles, opts, valOpts, err)
-	}
-	if err := downloadBounded(ctx, client, mirror+"/manifest.json", MaxManifestBytes, filepath.Join(dlDir, "manifest.json")); err == nil {
-		_ = downloadBounded(ctx, client, mirror+"/manifest.json.sig", 4096, filepath.Join(dlDir, "manifest.json.sig"))
+	if err := downloadBatch(ctx, client, baseURL, reqFiles, dlDir); err != nil {
+		return fallbackToCache(dstDir, reqFiles, opts, err)
 	}
 
-	valOpts.PrevCacheDir = opts.CacheDir
-	newTS, err := ValidateDatasetDir(dlDir, reqFiles, valOpts)
+	newHash, err := ValidateDatasetDir(dlDir, reqFiles, ValidateOptions{
+		PrevCacheDir:   opts.CacheDir,
+		AllowExpansion: opts.AllowExpansion,
+		AllowShrink:    opts.AllowShrink,
+	})
 	if err != nil {
-		return fallbackToCache(dstDir, reqFiles, opts, valOpts, err)
+		return fallbackToCache(dstDir, reqFiles, opts, err)
 	}
 
 	// 3. Atomic whole-set cache directory symlink swap
@@ -224,10 +157,10 @@ func SyncIPLists(ctx context.Context, dstDir string, reqFiles []string, opts Syn
 	if err := copyAllFromDir(dlDir, dstDir, reqFiles); err != nil {
 		return SyncResult{}, err
 	}
-	return SyncResult{ManifestTS: newTS, FromCache: false, MirrorUsed: mirror}, nil
+	return SyncResult{DataHash: newHash, FromCache: false}, nil
 }
 
-func downloadBatch(ctx context.Context, client *http.Client, mirror string, files []string, dlDir string) error {
+func downloadBatch(ctx context.Context, client *http.Client, baseURL string, files []string, dlDir string) error {
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -238,7 +171,7 @@ func downloadBatch(ctx context.Context, client *http.Client, mirror string, file
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			u := RemoteURLForFile(mirror, name)
+			u := RemoteURLForFile(baseURL, name)
 			dst := filepath.Join(dlDir, name)
 			var lastErr error
 			for attempt := 0; attempt < 2; attempt++ {
@@ -257,7 +190,7 @@ func downloadBatch(ctx context.Context, client *http.Client, mirror string, file
 	return firstErr
 }
 
-func fallbackToCache(dstDir string, reqFiles []string, opts SyncOptions, valOpts ValidateOptions, dlErr error) (SyncResult, error) {
+func fallbackToCache(dstDir string, reqFiles []string, opts SyncOptions, dlErr error) (SyncResult, error) {
 	if opts.ForceRefresh && opts.StrictRefresh {
 		return SyncResult{}, fmt.Errorf("严格刷新模式禁止回退旧缓存: %w", dlErr)
 	}
@@ -268,35 +201,35 @@ func fallbackToCache(dstDir string, reqFiles []string, opts SyncOptions, valOpts
 	if err := copyAllFromDir(opts.CacheDir, dstDir, reqFiles); err != nil {
 		return SyncResult{}, fmt.Errorf("下载失败 (%v) 且本地缓存不完整 (%w)", dlErr, err)
 	}
-	fbOpts := valOpts
-	fbOpts.PrevCacheDir = ""
-	fbOpts.AllowStaleManifest = true
-	ts, err := ValidateDatasetDir(dstDir, reqFiles, fbOpts)
+	h, err := ValidateDatasetDir(dstDir, reqFiles, ValidateOptions{})
 	if err != nil {
 		cleanDirTxts(dstDir)
 		return SyncResult{}, fmt.Errorf("下载失败 (%v) 且本地缓存未通过校验 (%w)", dlErr, err)
 	}
 	return SyncResult{
-		ManifestTS:     ts,
+		DataHash:       h,
 		FromCache:      true,
-		CacheFallback:  true,
-		FallbackReason: dlErr.Error(),
+		Degraded:       true,
+		DegradedReason: dlErr.Error(),
 	}, nil
 }
 
 func copyAllFromDir(srcDir, dstDir string, reqFiles []string) error {
 	for _, rf := range reqFiles {
-		b, err := os.ReadFile(filepath.Join(srcDir, rf))
+		srcPath := filepath.Join(srcDir, rf)
+		fi, err := os.Lstat(srcPath)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("缓存文件不能为符号链接或非常规文件: %s", srcPath)
+		}
+		b, err := os.ReadFile(srcPath)
 		if err != nil {
 			return err
 		}
 		if err := os.WriteFile(filepath.Join(dstDir, rf), b, 0o644); err != nil {
 			return err
-		}
-	}
-	for _, meta := range []string{"manifest.json", "manifest.json.sig"} {
-		if b, err := os.ReadFile(filepath.Join(srcDir, meta)); err == nil {
-			_ = os.WriteFile(filepath.Join(dstDir, meta), b, 0o644)
 		}
 	}
 	return nil
@@ -305,7 +238,7 @@ func copyAllFromDir(srcDir, dstDir string, reqFiles []string) error {
 func cleanDirTxts(dir string) {
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".txt") || e.Name() == "manifest.json" || e.Name() == "manifest.json.sig" {
+		if strings.HasSuffix(e.Name(), ".txt") {
 			_ = os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
@@ -336,8 +269,11 @@ func atomicSwapCacheDir(cacheDir, newSrcDir string, reqFiles []string) error {
 	if entries, err := os.ReadDir(cacheDir); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() && strings.HasSuffix(e.Name(), ".txt") && !reqSet[e.Name()] {
-				if b, err := os.ReadFile(filepath.Join(cacheDir, e.Name())); err == nil {
-					_ = os.WriteFile(filepath.Join(genDir, e.Name()), b, 0o644)
+				p := filepath.Join(cacheDir, e.Name())
+				if fi, lErr := os.Lstat(p); lErr == nil && fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+					if b, err := os.ReadFile(p); err == nil {
+						_ = os.WriteFile(filepath.Join(genDir, e.Name()), b, 0o644)
+					}
 				}
 			}
 		}
@@ -346,22 +282,38 @@ func atomicSwapCacheDir(cacheDir, newSrcDir string, reqFiles []string) error {
 		return err
 	}
 
-	// Single-syscall symlink swap when cacheDir is already a symlink
 	fi, statErr := os.Lstat(cacheDir)
+	activeBase := filepath.Base(genDir)
 	tmpLink := filepath.Join(parent, fmt.Sprintf(".cache_link.%d", time.Now().UnixNano()))
-	if err := os.Symlink(filepath.Base(genDir), tmpLink); err != nil {
-		return err
+	if symErr := os.Symlink(activeBase, tmpLink); symErr != nil {
+		if runtime.GOOS != "windows" {
+			return symErr
+		}
+		// Windows unprivileged fallback: direct directory rename swap for local unit tests
+		if statErr == nil {
+			oldDir := filepath.Join(parent, fmt.Sprintf(".cache_old.%d", time.Now().UnixNano()))
+			if err := os.Rename(cacheDir, oldDir); err != nil {
+				return err
+			}
+			if err := os.Rename(genDir, cacheDir); err != nil {
+				_ = os.Rename(oldDir, cacheDir)
+				return err
+			}
+			_ = os.RemoveAll(oldDir)
+		} else if err := os.Rename(genDir, cacheDir); err != nil {
+			return err
+		}
+		ok = true
+		pruneStaleCacheDirs(parent, activeBase)
+		return nil
 	}
 	if statErr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		oldTarget, _ := os.Readlink(cacheDir)
 		if err := os.Rename(tmpLink, cacheDir); err != nil {
 			_ = os.Remove(tmpLink)
 			return err
 		}
 		ok = true
-		if strings.HasPrefix(oldTarget, ".cache_gen.") {
-			_ = os.RemoveAll(filepath.Join(parent, oldTarget))
-		}
+		pruneStaleCacheDirs(parent, activeBase)
 		return nil
 	}
 	if statErr == nil && fi.IsDir() {
@@ -377,6 +329,7 @@ func atomicSwapCacheDir(cacheDir, newSrcDir string, reqFiles []string) error {
 		}
 		ok = true
 		_ = os.RemoveAll(oldDir)
+		pruneStaleCacheDirs(parent, activeBase)
 		return nil
 	}
 	if err := os.Rename(tmpLink, cacheDir); err != nil {
@@ -384,5 +337,21 @@ func atomicSwapCacheDir(cacheDir, newSrcDir string, reqFiles []string) error {
 		return err
 	}
 	ok = true
+	pruneStaleCacheDirs(parent, activeBase)
 	return nil
+}
+
+func pruneStaleCacheDirs(parent, keepGenBase string) {
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".cache_gen.") && name != keepGenBase {
+			_ = os.RemoveAll(filepath.Join(parent, name))
+		} else if strings.HasPrefix(name, ".cache_link.") {
+			_ = os.Remove(filepath.Join(parent, name))
+		}
+	}
 }

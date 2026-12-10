@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,7 +15,7 @@ import (
 
 const (
 	DefaultRepo        = "yellowdking/setip"
-	DefaultIPBaseURL   = "https://raw.githubusercontent.com/yellowdking/setip/ip-data"
+	DefaultIPBaseURL   = "https://metowolf.github.io/iplist/data"
 	DefaultCron        = "30 4 * * 2"
 	DefaultSSHTimeout  = 60
 	DefaultNPMOutDir   = "/opt/npm/data/geoip"
@@ -210,22 +211,22 @@ func ValidateNPMGroupName(name string) error {
 	return nil
 }
 
-// ValidateHTTPSURL ensures a URL is strictly https:// without control/quote chars.
-func ValidateHTTPSURL(u string) error {
-	if !strings.HasPrefix(u, "https://") {
-		return fmt.Errorf("必须使用 https:// 地址: %q", u)
+// ValidateHTTPSURL ensures a URL is strictly https:// with a valid hostname and no control/quote chars.
+func ValidateHTTPSURL(raw string) error {
+	if !strings.HasPrefix(raw, "https://") {
+		return fmt.Errorf("必须使用 https:// 地址: %q", raw)
 	}
-	for _, r := range u {
+	for _, r := range raw {
 		if r <= 0x20 || r == 0x7f || r == '"' || r == '\'' {
-			return fmt.Errorf("URL 包含非法字符: %q", u)
+			return fmt.Errorf("URL 包含非法字符: %q", raw)
 		}
 	}
-	hostPart := strings.TrimPrefix(u, "https://")
-	if idx := strings.IndexByte(hostPart, '/'); idx >= 0 {
-		hostPart = hostPart[:idx]
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("URL 格式无效: %w", err)
 	}
-	if hostPart == "" {
-		return fmt.Errorf("URL 缺少主机名: %q", u)
+	if u.Scheme != "https" || strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("URL 缺少有效主机名: %q", raw)
 	}
 	return nil
 }
@@ -338,8 +339,25 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("general.proxy 协议无效（仅支持 http/https/socks5/socks5h）: %q", c.General.Proxy)
 		}
-		if strings.TrimSpace(rest) == "" {
-			return fmt.Errorf("general.proxy 缺少主机地址: %q", c.General.Proxy)
+		hostPart := rest
+		if at := strings.LastIndexByte(hostPart, '@'); at >= 0 {
+			hostPart = hostPart[at+1:]
+		}
+		if slash := strings.IndexByte(hostPart, '/'); slash >= 0 {
+			hostPart = hostPart[:slash]
+		}
+		hostOnly := hostPart
+		if strings.HasPrefix(hostPart, "[") {
+			if rb := strings.IndexByte(hostPart, ']'); rb > 1 {
+				hostOnly = hostPart[1:rb]
+			} else {
+				hostOnly = ""
+			}
+		} else if colon := strings.LastIndexByte(hostPart, ':'); colon >= 0 {
+			hostOnly = hostPart[:colon]
+		}
+		if strings.TrimSpace(hostOnly) == "" || strings.ContainsAny(hostPart, " \t\r\n") {
+			return fmt.Errorf("general.proxy 缺少有效主机地址: %q", c.General.Proxy)
 		}
 	}
 	switch c.Firewall.IPv6Mode {
@@ -362,6 +380,12 @@ func (c *Config) Validate() error {
 	}
 	if c.NPM.Enabled && strings.TrimSpace(c.NPM.OutDir) == "" {
 		return fmt.Errorf("npm.out_dir 不能为空")
+	}
+	if c.NPM.Enabled && strings.TrimSpace(c.NPM.IncludePrefix) == "" {
+		return fmt.Errorf("npm.include_prefix 不能为空")
+	}
+	if c.NPM.Enabled && (c.NPM.Runtime == "docker" || c.NPM.Runtime == "podman") && strings.TrimSpace(c.NPM.Container) == "" {
+		return fmt.Errorf("npm.container 在容器模式下不能为空")
 	}
 	if c.NPM.OutDir != "" {
 		if !strings.HasPrefix(c.NPM.OutDir, "/") || strings.Contains(c.NPM.OutDir, "..") || strings.ContainsAny(c.NPM.OutDir, " \t\r\n;\"'") {

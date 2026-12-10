@@ -30,23 +30,56 @@ type NativeInstance struct {
 	PID    int
 }
 
+var discoverNginxMasters = discoverRunningNginxMasters
+
+func pathWithinDir(child, dir string) bool {
+	c := filepath.Clean(child)
+	d := filepath.Clean(dir)
+	if d == "" || d == "/" || d == "." {
+		return false
+	}
+	rel, err := filepath.Rel(d, c)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // ResolveNativeInstance locates a running native nginx master process matching outDir.
-// Returns an error if no matching running master process is found.
+// Returns an error if no unique matching running master process is found.
 func ResolveNativeInstance(ctx context.Context, outDir string) (NativeInstance, error) {
-	instances := discoverRunningNginxMasters()
+	instances := discoverNginxMasters()
 	if len(instances) == 0 {
 		return NativeInstance{}, fmt.Errorf("未检测到运行中的本机 Nginx 主进程")
 	}
-	wantBT := strings.HasPrefix(outDir, "/www/server/")
-	want1Panel := strings.HasPrefix(outDir, "/opt/1panel/")
+	cleanOut := filepath.Clean(outDir)
+	wantBT := strings.HasPrefix(cleanOut, "/www/server/")
+	want1Panel := strings.HasPrefix(cleanOut, "/opt/1panel/")
 
+	var matched []NativeInstance
 	for _, inst := range instances {
-		if wantBT && strings.Contains(inst.Bin, "/www/server/") {
-			return inst, nil
+		switch {
+		case wantBT:
+			if strings.Contains(inst.Bin, "/www/server/") || strings.Contains(inst.Conf, "/www/server/") || strings.Contains(inst.Prefix, "/www/server/") {
+				matched = append(matched, inst)
+			}
+		case want1Panel:
+			if strings.Contains(inst.Bin, "openresty") || strings.Contains(inst.Conf, "/opt/1panel/") || strings.Contains(inst.Prefix, "/opt/1panel/") {
+				matched = append(matched, inst)
+			}
+		default:
+			if pathWithinDir(cleanOut, inst.Prefix) ||
+				(inst.Conf != "" && pathWithinDir(cleanOut, filepath.Dir(inst.Conf))) ||
+				(strings.HasPrefix(cleanOut, "/etc/nginx/") && (strings.HasPrefix(inst.Conf, "/etc/nginx/") || filepath.Clean(inst.Prefix) == "/etc/nginx")) {
+				matched = append(matched, inst)
+			}
 		}
-		if want1Panel && (strings.Contains(inst.Bin, "openresty") || strings.Contains(inst.Conf, "/opt/1panel/") || strings.Contains(inst.Prefix, "/opt/1panel/")) {
-			return inst, nil
-		}
+	}
+	if len(matched) == 1 {
+		return matched[0], nil
+	}
+	if len(matched) > 1 {
+		return NativeInstance{}, fmt.Errorf("检测到 %d 个与 out_dir (%s) 匹配的本机 Nginx 实例，请改用更具体的配置路径", len(matched), outDir)
 	}
 	if wantBT {
 		return NativeInstance{}, fmt.Errorf("out_dir 指向宝塔目录 (%s)，但未找到运行中的宝塔 Nginx 实例", outDir)
@@ -57,13 +90,7 @@ func ResolveNativeInstance(ctx context.Context, outDir string) (NativeInstance, 
 	if len(instances) == 1 {
 		return instances[0], nil
 	}
-	// Multiple instances: prefer standard /usr/sbin/nginx or /usr/bin/nginx
-	for _, inst := range instances {
-		if inst.Bin == "/usr/sbin/nginx" || inst.Bin == "/usr/bin/nginx" {
-			return inst, nil
-		}
-	}
-	return NativeInstance{}, fmt.Errorf("检测到多个运行中的本机 Nginx 实例且无法按 out_dir (%s) 唯一定位", outDir)
+	return NativeInstance{}, fmt.Errorf("检测到 %d 个运行中的本机 Nginx 实例且无法与 out_dir (%s) 精确匹配", len(instances), outDir)
 }
 
 func discoverRunningNginxMasters() []NativeInstance {
@@ -148,7 +175,8 @@ func FindNPMDataDir(outDir string) string {
 }
 
 // collectSiteConfFiles returns instance-scoped Nginx site .conf files to scan for includes.
-func collectSiteConfFiles(rt string, outDir string, nativeInst *NativeInstance) []string {
+// Skips non-existent optional subdirectories and dangling symlinks; fails closed on real I/O or permission errors.
+func collectSiteConfFiles(rt string, outDir string, nativeInst *NativeInstance) ([]string, error) {
 	var dirs []string
 	if dataDir := FindNPMDataDir(outDir); dataDir != "" {
 		for _, sub := range []string{"proxy_host", "redirection_host", "dead_host", "stream", "custom"} {
@@ -177,30 +205,55 @@ func collectSiteConfFiles(rt string, outDir string, nativeInst *NativeInstance) 
 	for _, d := range dirs {
 		entries, err := os.ReadDir(d)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("扫描站点配置目录 %s 失败: %w", d, err)
 		}
 		for _, e := range entries {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".conf") {
 				continue
 			}
 			full := filepath.Join(d, e.Name())
-			// Resolve symlink target so we never break symlinks into regular copies
-			target := full
-			if resolved, err := filepath.EvalSymlinks(full); err == nil {
-				target = resolved
+			lfi, err := os.Lstat(full)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, fmt.Errorf("检查站点配置文件 %s 失败: %w", full, err)
 			}
-			if seen[target] {
+			target := full
+			if lfi.Mode()&os.ModeSymlink != 0 {
+				resolved, rErr := filepath.EvalSymlinks(full)
+				if rErr != nil {
+					if os.IsNotExist(rErr) {
+						// Dangling symlink in sites-enabled; skip safely
+						continue
+					}
+					return nil, fmt.Errorf("解析站点符号链接 %s 失败: %w", full, rErr)
+				}
+				tfi, sErr := os.Stat(resolved)
+				if sErr != nil {
+					if os.IsNotExist(sErr) {
+						continue
+					}
+					return nil, fmt.Errorf("检查站点配置目标 %s 失败: %w", resolved, sErr)
+				}
+				if !tfi.Mode().IsRegular() {
+					continue
+				}
+				target = resolved
+			} else if !lfi.Mode().IsRegular() {
 				continue
 			}
-			fi, err := os.Lstat(target)
-			if err != nil || !fi.Mode().IsRegular() {
+			if seen[target] {
 				continue
 			}
 			seen[target] = true
 			files = append(files, target)
 		}
 	}
-	return files
+	return files, nil
 }
 
 type fileBackup struct {
@@ -244,11 +297,19 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 		fname := stem + ".conf"
 		targets[fname] = true
 		p := filepath.Join(cfg.NPM.OutDir, fname)
-		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
+		if fi, err := os.Lstat(p); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return res, fmt.Errorf("拒绝删除符号链接文件: %s", p)
+			}
+			if !fi.Mode().IsRegular() {
+				return res, fmt.Errorf("拒绝删除非常规文件: %s", p)
+			}
 			if !IsManagedConf(p) {
 				return res, fmt.Errorf("拒绝删除非 setip 受管文件: %s", p)
 			}
 			confPaths = append(confPaths, p)
+		} else if !os.IsNotExist(err) {
+			return res, fmt.Errorf("检查规则文件 %s 失败: %w", p, err)
 		}
 	}
 	if len(targets) == 0 {
@@ -268,17 +329,26 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 		validDirs[p] = true
 	}
 
-	// Step 1: Strip includes from instance-scoped site .conf files
+	// Step 1: Strip includes from instance-scoped site .conf files (fail-closed on read errors)
 	var backups []fileBackup
-	siteFiles := collectSiteConfFiles(rt, cfg.NPM.OutDir, nativeInst)
+	siteFiles, err := collectSiteConfFiles(rt, cfg.NPM.OutDir, nativeInst)
+	if err != nil {
+		return res, err
+	}
 	for _, sf := range siteFiles {
 		fi, err := os.Stat(sf)
 		if err != nil {
-			continue
+			if rbErr := rollbackSiteFiles(backups); rbErr != nil {
+				return res, fmt.Errorf("读取站点文件 %s 失败 (%v)，且回滚失败: %v", sf, err, rbErr)
+			}
+			return res, fmt.Errorf("读取站点文件 %s 失败: %w", sf, err)
 		}
 		raw, err := os.ReadFile(sf)
 		if err != nil {
-			continue
+			if rbErr := rollbackSiteFiles(backups); rbErr != nil {
+				return res, fmt.Errorf("读取站点配置 %s 失败 (%v)，且回滚失败: %v", sf, err, rbErr)
+			}
+			return res, fmt.Errorf("读取站点配置 %s 失败: %w", sf, err)
 		}
 		cleaned, matches := StripIncludes(string(raw), validDirs, targets)
 		if len(matches) == 0 {
@@ -286,22 +356,33 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 		}
 		backups = append(backups, fileBackup{path: sf, orig: raw, mode: fi.Mode().Perm()})
 		if err := writePreservingMeta(sf, []byte(cleaned), fi); err != nil {
-			rollbackSiteFiles(backups)
+			if rbErr := rollbackSiteFiles(backups); rbErr != nil {
+				return res, fmt.Errorf("清理站点配置 %s 失败 (%v)，且回滚失败: %v", sf, err, rbErr)
+			}
 			return res, fmt.Errorf("清理站点配置 %s 失败（已回滚）: %w", sf, err)
 		}
 		res.CleanedFiles = append(res.CleanedFiles, sf)
 	}
 
-	// Step 2: Strip includes from NPM SQLite DB (row-level CAS, never whole-DB restore)
+	// Step 2: Strip includes from NPM SQLite DB (row-level CAS, fail-closed)
 	var dbPath string
 	var dbChanges []dbRowChange
 	if dataDir := FindNPMDataDir(cfg.NPM.OutDir); dataDir != "" {
 		cand := filepath.Join(dataDir, "database.sqlite")
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+		fi, err := os.Stat(cand)
+		if err != nil && !os.IsNotExist(err) {
+			if rbErr := rollbackSiteFiles(backups); rbErr != nil {
+				return res, fmt.Errorf("检查 NPM 数据库 %s 失败 (%v)，且回滚失败: %v", cand, err, rbErr)
+			}
+			return res, fmt.Errorf("检查 NPM 数据库 %s 失败: %w", cand, err)
+		}
+		if err == nil && !fi.IsDir() {
 			dbPath = cand
 			changes, err := stripIncludesInNPMDB(ctx, dbPath, validDirs, targets)
 			if err != nil {
-				rollbackSiteFiles(backups)
+				if rbErr := rollbackSiteFiles(backups); rbErr != nil {
+					return res, fmt.Errorf("清理 NPM 数据库引用失败 (%v)，且站点配置回滚失败: %v", err, rbErr)
+				}
 				return res, fmt.Errorf("清理 NPM 数据库引用失败（已回滚）: %w", err)
 			}
 			dbChanges = changes
@@ -309,37 +390,72 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 		}
 	}
 
-	rollbackAll := func() {
-		rollbackSiteFiles(backups)
-		if dbPath != "" && len(dbChanges) > 0 {
-			_ = rollbackNPMDBRows(ctx, dbPath, dbChanges)
+	rollbackAll := func() error {
+		var errs []string
+		if err := rollbackSiteFiles(backups); err != nil {
+			errs = append(errs, err.Error())
 		}
+		if dbPath != "" && len(dbChanges) > 0 {
+			if err := rollbackNPMDBRows(ctx, dbPath, dbChanges); err != nil {
+				errs = append(errs, fmt.Sprintf("NPM 数据库回滚失败: %v", err))
+			}
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("%s", strings.Join(errs, "; "))
+		}
+		return nil
 	}
 
 	// Step 3: nginx -t -> reload (only if we modified site configs or DB or are about to delete active confs)
 	if len(backups) > 0 || len(dbChanges) > 0 || len(confPaths) > 0 {
 		if err := testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix); err != nil {
-			rollbackAll()
+			if rbErr := rollbackAll(); rbErr != nil {
+				return res, fmt.Errorf("清理引用后 Nginx 校验/重载失败 (%v)，且回滚失败: %v", err, rbErr)
+			}
 			return res, fmt.Errorf("清理引用后 Nginx 校验/重载失败（已回滚）: %w", err)
 		}
 	}
 
 	// Step 4: Only AFTER reload succeeds, delete managed custom .conf files
+	rollbackRemoved := func(items []fileBackup) error {
+		var errs []string
+		for _, rb := range items {
+			if err := state.AtomicWriteFile(rb.path, rb.orig, rb.mode); err != nil {
+				errs = append(errs, fmt.Sprintf("恢复 %s 失败: %v", rb.path, err))
+			}
+		}
+		if len(errs) > 0 {
+			return fmt.Errorf("%s", strings.Join(errs, "; "))
+		}
+		return nil
+	}
+
 	var removedBackups []fileBackup
 	for _, cp := range confPaths {
 		fi, err := os.Stat(cp)
 		if err != nil {
-			continue
+			rb1 := rollbackRemoved(removedBackups)
+			rb2 := rollbackAll()
+			if rb1 != nil || rb2 != nil {
+				return res, fmt.Errorf("读取待删文件 %s 失败 (%v)，且回滚失败 (%v; %v)", cp, err, rb1, rb2)
+			}
+			return res, fmt.Errorf("读取待删文件 %s 失败（已回滚）: %w", cp, err)
 		}
 		orig, err := os.ReadFile(cp)
 		if err != nil {
-			continue
+			rb1 := rollbackRemoved(removedBackups)
+			rb2 := rollbackAll()
+			if rb1 != nil || rb2 != nil {
+				return res, fmt.Errorf("读取待删文件 %s 内容失败 (%v)，且回滚失败 (%v; %v)", cp, err, rb1, rb2)
+			}
+			return res, fmt.Errorf("读取待删文件 %s 内容失败（已回滚）: %w", cp, err)
 		}
 		if err := os.Remove(cp); err != nil {
-			for _, rb := range removedBackups {
-				_ = state.AtomicWriteFile(rb.path, rb.orig, rb.mode)
+			rb1 := rollbackRemoved(removedBackups)
+			rb2 := rollbackAll()
+			if rb1 != nil || rb2 != nil {
+				return res, fmt.Errorf("删除规则文件 %s 失败 (%v)，且回滚失败 (%v; %v)", cp, err, rb1, rb2)
 			}
-			rollbackAll()
 			return res, fmt.Errorf("删除规则文件 %s 失败（已回滚）: %w", cp, err)
 		}
 		removedBackups = append(removedBackups, fileBackup{path: cp, orig: orig, mode: fi.Mode().Perm()})
@@ -349,21 +465,29 @@ func RemoveCustomGroupConfs(ctx context.Context, cfg *config.Config, groupNames 
 	// Final sanity test after conf removal so no lingering reference can break next nginx restart
 	if len(removedBackups) > 0 {
 		if err := testNginxInst(ctx, rt, ct, nativeInst); err != nil {
-			for _, rb := range removedBackups {
-				_ = state.AtomicWriteFile(rb.path, rb.orig, rb.mode)
+			rb1 := rollbackRemoved(removedBackups)
+			rb2 := rollbackAll()
+			relErr := testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix)
+			if rb1 != nil || rb2 != nil || relErr != nil {
+				return res, fmt.Errorf("删除规则文件后仍有未识别引用导致 nginx -t 失败 (%v)，且回滚未完全成功 (conf=%v, site=%v, reload=%v)", err, rb1, rb2, relErr)
 			}
-			rollbackAll()
-			_ = testAndReloadNginxInst(ctx, rt, ct, nativeInst, cfg.NPM.IncludePrefix)
 			return res, fmt.Errorf("删除规则文件后仍有未识别引用导致 nginx -t 失败（已完整回滚）: %w", err)
 		}
 	}
 	return res, nil
 }
 
-func rollbackSiteFiles(backups []fileBackup) {
+func rollbackSiteFiles(backups []fileBackup) error {
+	var errs []string
 	for _, b := range backups {
-		_ = state.AtomicWriteFile(b.path, b.orig, b.mode)
+		if err := state.AtomicWriteFile(b.path, b.orig, b.mode); err != nil {
+			errs = append(errs, fmt.Sprintf("恢复 %s 失败: %v", b.path, err))
+		}
 	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 func writePreservingMeta(path string, data []byte, fi os.FileInfo) error {
@@ -387,14 +511,15 @@ func stripIncludesInNPMDB(ctx context.Context, dbPath string, validDirs, targets
 import json, sqlite3, sys
 conn = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True, timeout=5.0)
 cur = conn.cursor()
+cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+existing = {row[0] for row in cur.fetchall()}
 out = []
 for tbl in ("proxy_host", "redirection_host", "dead_host", "stream"):
-    try:
-        cur.execute(f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config != ''")
-        for row in cur.fetchall():
-            out.append({"table": tbl, "id": row[0], "val": row[1]})
-    except sqlite3.OperationalError:
-        pass
+    if tbl not in existing:
+        continue
+    cur.execute(f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config != ''")
+    for row in cur.fetchall():
+        out.append({"table": tbl, "id": row[0], "val": row[1]})
 conn.close()
 print(json.dumps(out))
 `

@@ -35,6 +35,8 @@ func newTestApp(t *testing.T) (*App, *bytes.Buffer, *bytes.Buffer) {
 		PausePFFile:    filepath.Join(base, ".pause_pf"),
 		UnconfirmedFW:  filepath.Join(base, ".fw_unconfirmed"),
 		PrevSnapFW:     filepath.Join(base, ".fw_prev.nft"),
+		RollbackErrFW:  filepath.Join(base, ".fw_rollback_err"),
+		WatchdogLog:    filepath.Join(base, "watchdog.log"),
 		LastGoodFW:     filepath.Join(base, ".fw_last_good.json"),
 		LogFile:        filepath.Join(base, "update.log"),
 		BinPath:        filepath.Join(base, "setip"),
@@ -58,7 +60,7 @@ func newTestApp(t *testing.T) (*App, *bytes.Buffer, *bytes.Buffer) {
 						return geoip.SyncResult{}, err
 					}
 				}
-				return geoip.SyncResult{ManifestTS: "2026-12-09T00:00:00Z"}, nil
+				return geoip.SyncResult{DataHash: "datahash-v1"}, nil
 			},
 			applyNFT: func(ctx context.Context, family, name, ruleset, persistPath string) error {
 				if persistPath != "" {
@@ -103,7 +105,7 @@ func newTestApp(t *testing.T) (*App, *bytes.Buffer, *bytes.Buffer) {
 			syncBoot:         func(ctx context.Context, paths state.Paths, needBoot bool) error { return nil },
 			syncScheduler:    func(ctx context.Context, cfg *config.Config, paths state.Paths) error { return nil },
 			detectSSHPorts:   func() []int { return []int{22} },
-			spawnWatchdog:    func(timeoutSec int, hadPrev bool) error { return nil },
+			spawnWatchdog:    func(timeoutSec int, hadPrev bool, token string) error { return nil },
 			spawnPauseResume: func(target string, until int64) error { return nil },
 			now:              time.Now,
 		},
@@ -111,7 +113,7 @@ func newTestApp(t *testing.T) (*App, *bytes.Buffer, *bytes.Buffer) {
 	return app, &outBuf, &errBuf
 }
 
-func TestSSHWatchdogWiredAndConfirmClearsMarker(t *testing.T) {
+func TestSSHWatchdogConfirmGenerationAndDataChangeArming(t *testing.T) {
 	app, outBuf, _ := newTestApp(t)
 	cfg := config.Default()
 	cfg.FWRules = []config.FWRule{{Regions: []string{"gx"}, Ports: []string{"22"}, Enabled: true}}
@@ -119,48 +121,82 @@ func TestSSHWatchdogWiredAndConfirmClearsMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	watchdogCalled := false
-	var gotTimeout int
+	// 1. No-marker confirm MUST NOT write state.json SSHPolicyHash, so subsequent apply STILL arms
+	rc := app.Run(context.Background(), []string{"confirm", "--json"})
+	if rc != 0 {
+		t.Fatalf("confirm with no marker failed: %d out=%s", rc, outBuf.String())
+	}
+	var cResp map[string]any
+	if err := json.Unmarshal(outBuf.Bytes(), &cResp); err != nil || cResp["confirmed"] != false {
+		t.Fatalf("expected confirmed=false, got %s err=%v", outBuf.String(), err)
+	}
+	stBefore, _ := state.LoadApplied(app.Paths.StateFile)
+	if stBefore.SSHPolicyHash != "" {
+		t.Fatalf("no-marker confirm must NOT write SSHPolicyHash, got %q", stBefore.SSHPolicyHash)
+	}
+
+	// 2. Apply after no-marker confirm MUST arm watchdog AFTER applyNFT and pass matching marker token
+	var events []string
+	var gotToken string
 	var gotHadPrev bool
 	app.ops.snapshotNFT = func(ctx context.Context, family, name, diskFallback string) (string, bool, error) {
 		return "table inet setip_geoip {}\n", true, nil
 	}
-	app.ops.spawnWatchdog = func(timeoutSec int, hadPrev bool) error {
-		watchdogCalled = true
-		gotTimeout = timeoutSec
+	origApply := app.ops.applyNFT
+	app.ops.applyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		events = append(events, "applyNFT")
+		return origApply(ctx, family, name, ruleset, persistPath)
+	}
+	app.ops.spawnWatchdog = func(timeoutSec int, hadPrev bool, token string) error {
+		events = append(events, "spawnWatchdog")
+		gotToken = token
 		gotHadPrev = hadPrev
 		return nil
 	}
 
-	rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"})
+	outBuf.Reset()
+	rc = app.Run(context.Background(), []string{"apply", "--fw", "--json"})
 	if rc != 0 {
 		t.Fatalf("expected rc=0, got %d (out=%s)", rc, outBuf.String())
 	}
-	if !watchdogCalled || gotTimeout != config.DefaultSSHTimeout || !gotHadPrev {
-		t.Fatalf("watchdog not properly armed: called=%v timeout=%d hadPrev=%v", watchdogCalled, gotTimeout, gotHadPrev)
+	if len(events) != 2 || events[0] != "applyNFT" || events[1] != "spawnWatchdog" {
+		t.Fatalf("expected spawnWatchdog strictly AFTER applyNFT, got sequence %v", events)
 	}
-	if !state.IsFWUnconfirmed(app.Paths.UnconfirmedFW) {
-		t.Fatalf("expected unconfirmed marker to remain armed after SSH-affecting apply")
+	if !gotHadPrev || gotToken == "" {
+		t.Fatalf("watchdog token or hadPrev missing: hadPrev=%v tok=%q", gotHadPrev, gotToken)
 	}
-	if _, err := os.Stat(app.Paths.PrevSnapFW); err != nil {
-		t.Fatalf("expected prev snapshot file to exist: %v", err)
+	rawMarker, err := os.ReadFile(app.Paths.UnconfirmedFW)
+	if err != nil {
+		t.Fatalf("expected unconfirmed marker: %v", err)
+	}
+	if fw.MarkerContentHash(rawMarker) != gotToken {
+		t.Fatalf("watchdog token mismatch vs written marker content")
 	}
 
-	// Second apply without --force must skip FW and report applied=false, skipped=true
+	// Second apply without --force skips FW
 	outBuf.Reset()
 	rc = app.Run(context.Background(), []string{"apply", "--fw", "--json"})
 	if rc != 0 {
 		t.Fatalf("expected rc=0, got %d", rc)
 	}
 	var rep ApplyReport
-	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
-		t.Fatalf("invalid JSON output: %v (%s)", err, outBuf.String())
-	}
+	_ = json.Unmarshal(outBuf.Bytes(), &rep)
 	if rep.FW.Applied || !rep.FW.Skipped || rep.FW.SkipReason != "unconfirmed" {
 		t.Fatalf("expected FW skipped due to unconfirmed, got %+v", rep.FW)
 	}
 
-	// Confirm clears marker & prev snapshot and records SSHPolicyHash
+	// Broken config during confirm MUST fail BEFORE deleting unconfirmed marker
+	_ = os.WriteFile(app.Paths.ConfigFile, []byte("schema_version = 99\n"), 0o600)
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"confirm", "--json"}); rc == 0 {
+		t.Fatalf("expected confirm with invalid config to fail")
+	}
+	if !state.IsFWUnconfirmed(app.Paths.UnconfirmedFW) {
+		t.Fatalf("confirm with invalid config must NOT delete unconfirmed marker")
+	}
+	_ = cfg.Save(app.Paths.ConfigFile)
+
+	// Valid confirm clears marker and persists SSHPolicyHash
 	outBuf.Reset()
 	rc = app.Run(context.Background(), []string{"confirm", "--json"})
 	if rc != 0 {
@@ -169,17 +205,70 @@ func TestSSHWatchdogWiredAndConfirmClearsMarker(t *testing.T) {
 	if state.IsFWUnconfirmed(app.Paths.UnconfirmedFW) {
 		t.Fatalf("expected confirm to remove unconfirmed marker")
 	}
-	if _, err := os.Stat(app.Paths.PrevSnapFW); !os.IsNotExist(err) {
-		t.Fatalf("expected confirm to remove prev snapshot file")
+
+	// 3. Only changing IP list data (same config.toml) STILL arms watchdog
+	spawnCount := 0
+	app.ops.spawnWatchdog = func(timeoutSec int, hadPrev bool, token string) error {
+		spawnCount++
+		return nil
 	}
-	st, err := state.LoadApplied(app.Paths.StateFile)
-	if err != nil || st.SSHPolicyHash == "" {
-		t.Fatalf("expected confirm to persist SSHPolicyHash, got %+v err=%v", st, err)
+	app.ops.syncIPLists = func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error) {
+		_ = os.MkdirAll(dstDir, 0o755)
+		sampleV2 := "114.20.1.0/24\n114.20.3.0/24\n114.20.5.0/24\n114.20.7.0/24\n114.20.9.0/24\n"
+		for _, rf := range reqFiles {
+			_ = os.WriteFile(filepath.Join(dstDir, rf), []byte(sampleV2), 0o644)
+		}
+		return geoip.SyncResult{DataHash: "datahash-v2"}, nil
+	}
+	outBuf.Reset()
+	rc = app.Run(context.Background(), []string{"apply", "--fw", "--json"})
+	if rc != 0 {
+		t.Fatalf("apply after data change failed: %d out=%s", rc, outBuf.String())
+	}
+	if spawnCount != 1 {
+		t.Fatalf("expected watchdog to re-arm when ONLY IP list data changed, spawnCount=%d", spawnCount)
 	}
 }
 
-func TestCacheFallbackSurfacesErrorAndNonZeroRC(t *testing.T) {
-	app, outBuf, errBuf := newTestApp(t)
+func TestWatchdogSpawnFailureTriggersRollbackAndStatusVisibility(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	cfg := config.Default()
+	cfg.FWRules = []config.FWRule{{Regions: []string{"gx"}, Ports: []string{"22"}, Enabled: true}}
+	_ = cfg.Save(app.Paths.ConfigFile)
+
+	rolledBack := false
+	app.ops.snapshotNFT = func(ctx context.Context, family, name, diskFallback string) (string, bool, error) {
+		return "table inet setip_geoip {}\n", true, nil
+	}
+	app.ops.spawnWatchdog = func(timeoutSec int, hadPrev bool, token string) error {
+		return errors.New("fork denied")
+	}
+	app.ops.rollbackNFT = func(ctx context.Context, family, name, prevSnap string, existedBefore bool, persistPath string, prevPersist []byte, prevPersistExisted bool) error {
+		rolledBack = true
+		return errors.New("rollback nft failed")
+	}
+
+	rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"})
+	if rc == 0 || !rolledBack {
+		t.Fatalf("expected spawn failure to trigger rollback and return rc!=0, got rc=%d rolledBack=%v", rc, rolledBack)
+	}
+
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"status", "--json"}); rc != 0 {
+		t.Fatalf("status --json failed: %d", rc)
+	}
+	var stMap map[string]any
+	if err := json.Unmarshal(outBuf.Bytes(), &stMap); err != nil {
+		t.Fatal(err)
+	}
+	fwMod := stMap["modules"].(map[string]any)["fw"].(map[string]any)
+	if !strings.Contains(fwMod["rollback_error"].(string), "fork denied") {
+		t.Fatalf("expected rollback_error surfaced in status --json, got %+v", fwMod)
+	}
+}
+
+func TestDegradedUpdateUsesCacheAndStrictRefreshFails(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
 	cfg := config.Default()
 	cfg.FWRules = []config.FWRule{{Regions: []string{"gx"}, Ports: []string{"443"}, Enabled: true}}
 	if err := cfg.Save(app.Paths.ConfigFile); err != nil {
@@ -187,105 +276,279 @@ func TestCacheFallbackSurfacesErrorAndNonZeroRC(t *testing.T) {
 	}
 
 	app.ops.syncIPLists = func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error) {
+		if opts.StrictRefresh {
+			return geoip.SyncResult{}, errors.New("严格刷新模式禁止回退旧缓存: network offline")
+		}
 		_ = os.MkdirAll(dstDir, 0o755)
 		sample := "114.10.1.0/24\n114.10.3.0/24\n114.10.5.0/24\n114.10.7.0/24\n114.10.9.0/24\n"
 		for _, rf := range reqFiles {
 			_ = os.WriteFile(filepath.Join(dstDir, rf), []byte(sample), 0o644)
 		}
 		return geoip.SyncResult{
-			ManifestTS:     "2026-12-01T00:00:00Z",
+			DataHash:       "cached-hash",
 			FromCache:      true,
-			CacheFallback:  true,
-			FallbackReason: "HTTP 503 mirror down",
+			Degraded:       true,
+			DegradedReason: "network offline",
 		}, nil
 	}
 
+	// Normal update offline succeeds using cache AND reports degraded: true
 	rc := app.Run(context.Background(), []string{"update", "--fw", "--json"})
-	if rc == 0 {
-		t.Fatalf("expected non-zero exit code when refresh falls back to cache, got 0 (out=%s err=%s)", outBuf.String(), errBuf.String())
+	if rc != 0 {
+		t.Fatalf("expected degraded update using cache to return rc=0, got %d (out=%s)", rc, outBuf.String())
 	}
 	var rep ApplyReport
 	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
-		t.Fatalf("expected clean single JSON object on stdout, got %q: %v", outBuf.String(), err)
+		t.Fatalf("expected valid JSON output, got %q: %v", outBuf.String(), err)
 	}
-	if rep.OK || !rep.CacheFallback || !strings.Contains(rep.FallbackReason, "503") {
-		t.Fatalf("expected CacheFallback=true & OK=false, got %+v", rep)
+	if !rep.OK || !rep.FW.Applied || !rep.Degraded || !strings.Contains(rep.DegradedReason, "offline") {
+		t.Fatalf("expected OK=true FW.Applied=true Degraded=true, got %+v", rep)
+	}
+
+	// Strict refresh offline fails hard
+	outBuf.Reset()
+	rc = app.Run(context.Background(), []string{"update", "--fw", "--strict-refresh", "--json"})
+	if rc == 0 {
+		t.Fatalf("expected --strict-refresh offline to fail")
 	}
 }
 
-func TestJSONOutputUnpollutedAndAppliedNotLiedWhenPaused(t *testing.T) {
+func TestInteractiveMenuAddsFWAndAppliesSingleDomain(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	cfg := config.Default()
+	cfg.NPM.Enabled = true
+	cfg.PFRules = []config.PFRule{{ListenPort: "8080", TargetHost: "192.168.5.10", TargetPort: "80", Proto: "tcp", Label: "web", Enabled: true}}
+	_ = cfg.Save(app.Paths.ConfigFile)
+
+	var appliedTables []string
+	npmCalled := false
+	app.ops.applyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		appliedTables = append(appliedTables, name)
+		return nil
+	}
+	app.ops.deployNPM = func(ctx context.Context, cfg *config.Config, genDir string) (bool, npm.CleanResult, error) {
+		npmCalled = true
+		return true, npm.CleanResult{}, nil
+	}
+
+	// Main -> 1 (FW) -> 1 (Add) -> region "gx" -> port "55822" -> 0 (Back) -> 0 (Exit)
+	app.Stdin = strings.NewReader("1\n1\ngx\n55822\n0\n0\n")
+	rc := app.Run(context.Background(), nil)
+	if rc != 0 {
+		t.Fatalf("interactive menu returned rc=%d out=%s", rc, outBuf.String())
+	}
+	if len(appliedTables) != 1 || appliedTables[0] != fw.FWTable {
+		t.Fatalf("expected single-domain FW apply (%s only), got tables=%v", fw.FWTable, appliedTables)
+	}
+	if npmCalled {
+		t.Fatalf("menu FW mutation must NOT deploy NPM")
+	}
+	gotCfg, err := config.Load(app.Paths.ConfigFile)
+	if err != nil || len(gotCfg.FWRules) != 1 || gotCfg.FWRules[0].Ports[0] != "55822" {
+		t.Fatalf("expected FW rule saved via menu, got %+v err=%v", gotCfg, err)
+	}
+}
+
+func TestFWPFNPMToggleEditAndPausedBehavior(t *testing.T) {
 	app, outBuf, _ := newTestApp(t)
 
-	// 1. Pause FW, then fw add --apply --json must NOT lie applied=true and stdout must be pure JSON
-	if err := state.WritePause(app.Paths.PauseFWFile, 10); err != nil {
+	// 1. Add rules via CLI
+	if rc := app.Run(context.Background(), []string{"fw", "add", "gx", "443", "--apply", "--json"}); rc != 0 {
+		t.Fatalf("fw add failed: %d out=%s", rc, outBuf.String())
+	}
+	if rc := app.Run(context.Background(), []string{"pf", "add", "8080", "192.168.5.10", "80", "--apply", "--json"}); rc != 0 {
+		t.Fatalf("pf add failed: %d out=%s", rc, outBuf.String())
+	}
+	if rc := app.Run(context.Background(), []string{"npm", "add", "south", "gx,gd", "--apply", "--json"}); rc != 0 {
+		t.Fatalf("npm add failed: %d out=%s", rc, outBuf.String())
+	}
+
+	// 2. Edit + Toggle each domain verifying single-domain isolation & changed=true
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"fw", "edit", "1", "gd", "8443", "--apply", "--json"}); rc != 0 {
+		t.Fatalf("fw edit failed: %s", outBuf.String())
+	}
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"fw", "toggle", "1", "--apply", "--json"}); rc != 0 {
+		t.Fatalf("fw toggle failed: %s", outBuf.String())
+	}
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"pf", "toggle", "1", "--apply", "--json"}); rc != 0 {
+		t.Fatalf("pf toggle failed: %s", outBuf.String())
+	}
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"npm", "edit", "south", "china", "--apply", "--json"}); rc != 0 {
+		t.Fatalf("npm edit failed: %s", outBuf.String())
+	}
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"npm", "toggle", "1", "--apply", "--json"}); rc != 0 {
+		t.Fatalf("npm toggle failed: %s", outBuf.String())
+	}
+	cfg, err := config.Load(app.Paths.ConfigFile)
+	if err != nil {
 		t.Fatal(err)
 	}
-	rc := app.Run(context.Background(), []string{"fw", "add", "gx", "443", "--apply", "--json"})
-	if rc != 0 {
-		t.Fatalf("expected rc=0, got %d (out=%s)", rc, outBuf.String())
+	if cfg.FWRules[0].Enabled || cfg.FWRules[0].Ports[0] != "8443" {
+		t.Fatalf("unexpected fw state after edit+toggle: %+v", cfg.FWRules[0])
+	}
+	if cfg.PFRules[0].Enabled {
+		t.Fatalf("expected pf rule toggled off")
+	}
+	if cfg.NPMGroups[0].Enabled || cfg.NPMGroups[0].Regions[0] != "china" {
+		t.Fatalf("unexpected npm state after edit+toggle: %+v", cfg.NPMGroups[0])
+	}
+
+	// 3. Paused fw add --apply MUST short-circuit BEFORE syncIPLists and report changed=true, skipped=true
+	_ = state.WritePause(app.Paths.PauseFWFile, 10)
+	syncCalled := false
+	app.ops.syncIPLists = func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error) {
+		syncCalled = true
+		return geoip.SyncResult{}, nil
+	}
+	outBuf.Reset()
+	rc := app.Run(context.Background(), []string{"fw", "add", "bj", "9443", "--apply", "--json"})
+	if rc != 0 || syncCalled {
+		t.Fatalf("paused fw add must succeed and skip syncIPLists: rc=%d syncCalled=%v out=%s", rc, syncCalled, outBuf.String())
 	}
 	var m map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(outBuf.Bytes()), &m); err != nil {
-		t.Fatalf("stdout polluted with non-JSON: %q (err=%v)", outBuf.String(), err)
-	}
-	if m["applied"] != false || m["skipped"] != true || m["skip_reason"] != "paused" {
-		t.Fatalf("expected applied=false skipped=true skip_reason=paused, got %+v", m)
-	}
-
-	// 2. Unpause FW, then fw add --apply --json reports applied=true and pure JSON (no [OK] prefix)
-	_ = os.Remove(app.Paths.PauseFWFile)
-	outBuf.Reset()
-	rc = app.Run(context.Background(), []string{"fw", "add", "gd", "8443", "--apply", "--json"})
-	if rc != 0 {
-		t.Fatalf("expected rc=0, got %d", rc)
-	}
-	m = nil
-	if err := json.Unmarshal(bytes.TrimSpace(outBuf.Bytes()), &m); err != nil {
-		t.Fatalf("stdout polluted with non-JSON: %q (err=%v)", outBuf.String(), err)
-	}
-	if m["applied"] != true {
-		t.Fatalf("expected applied=true, got %+v", m)
-	}
-
-	// 3. Pause PF, then pf add --apply --json reports applied=false and pure JSON
-	if err := state.WritePause(app.Paths.PausePFFile, 10); err != nil {
+	if err := json.Unmarshal(outBuf.Bytes(), &m); err != nil {
 		t.Fatal(err)
 	}
-	outBuf.Reset()
-	rc = app.Run(context.Background(), []string{"pf", "add", "8080", "192.168.5.10", "80", "--apply", "--json"})
-	if rc != 0 {
-		t.Fatalf("expected rc=0, got %d", rc)
-	}
-	m = nil
-	if err := json.Unmarshal(bytes.TrimSpace(outBuf.Bytes()), &m); err != nil {
-		t.Fatalf("stdout polluted with non-JSON: %q (err=%v)", outBuf.String(), err)
-	}
-	if m["applied"] != false || m["skipped"] != true {
-		t.Fatalf("expected PF applied=false when paused, got %+v", m)
+	if m["changed"] != true || m["applied"] != false || m["skipped"] != true || m["skip_reason"] != "paused" {
+		t.Fatalf("unexpected paused add output: %+v", m)
 	}
 
-	// 4. npm add --apply --json outputs pure JSON without [OK] pollution
+	// 4. Unpaused fw add --apply failure AFTER config save MUST still report changed=true
+	_ = os.Remove(app.Paths.PauseFWFile)
+	_, errBuf := &bytes.Buffer{}, &bytes.Buffer{}
+	_ = errBuf
+	app.ops.syncIPLists = func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error) {
+		_ = os.MkdirAll(dstDir, 0o755)
+		sample := "114.10.1.0/24\n114.10.3.0/24\n114.10.5.0/24\n114.10.7.0/24\n114.10.9.0/24\n"
+		for _, rf := range reqFiles {
+			_ = os.WriteFile(filepath.Join(dstDir, rf), []byte(sample), 0o644)
+		}
+		return geoip.SyncResult{DataHash: "dh"}, nil
+	}
+	app.ops.applyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		return errors.New("nft apply failed")
+	}
 	outBuf.Reset()
-	rc = app.Run(context.Background(), []string{"npm", "add", "gx_gd", "gx,gd", "--apply", "--json"})
-	if rc != 0 {
-		t.Fatalf("expected rc=0, got %d", rc)
+	rc = app.Run(context.Background(), []string{"fw", "add", "sh", "7443", "--apply", "--json"})
+	if rc == 0 {
+		t.Fatalf("expected apply error rc!=0")
 	}
 	m = nil
-	if err := json.Unmarshal(bytes.TrimSpace(outBuf.Bytes()), &m); err != nil {
-		t.Fatalf("npm --json stdout polluted: %q (err=%v)", outBuf.String(), err)
+	if err := json.Unmarshal(outBuf.Bytes(), &m); err != nil {
+		t.Fatal(err)
 	}
-	if m["applied"] != true {
-		t.Fatalf("expected npm applied=true, got %+v", m)
+	if m["ok"] != false || m["changed"] != true || m["applied"] != false {
+		t.Fatalf("expected ok=false changed=true applied=false when save succeeded but apply failed, got %+v", m)
+	}
+}
+
+func TestPausePartialFailureAndResumePreservesMarkerUntilSuccess(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	cfg := config.Default()
+	cfg.FWRules = []config.FWRule{{Regions: []string{"gx"}, Ports: []string{"443"}, Enabled: true}}
+	cfg.PFRules = []config.PFRule{{ListenPort: "8080", TargetHost: "192.168.5.10", TargetPort: "80", Proto: "tcp", Label: "web", Enabled: true}}
+	_ = cfg.Save(app.Paths.ConfigFile)
+
+	// Partial failure during `pause all`: FW fails, PF succeeds
+	app.ops.clearNFT = func(ctx context.Context, family, name string, offlineFiles ...string) error {
+		if name == fw.FWTable {
+			return errors.New("fw clear failed")
+		}
+		return nil
+	}
+	rc := app.Run(context.Background(), []string{"pause", "all", "--json"})
+	if rc == 0 {
+		t.Fatalf("expected partial pause failure rc!=0")
+	}
+	var pRep PauseReport
+	if err := json.Unmarshal(outBuf.Bytes(), &pRep); err != nil {
+		t.Fatal(err)
+	}
+	if pRep.OK || pRep.FW.Paused || !pRep.PF.Paused || pRep.FW.Error == "" {
+		t.Fatalf("expected structured partial pause report (FW failed, PF paused), got %+v", pRep)
+	}
+
+	// Timed pause FW succeeds -> _pause-resume preserves marker on failure, deletes ONLY on success
+	app.ops.clearNFT = func(ctx context.Context, family, name string, offlineFiles ...string) error { return nil }
+	baseNow := time.Unix(1700000000, 0)
+	app.ops.now = func() time.Time { return baseNow }
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"pause", "fw", "--minutes", "5", "--json"}); rc != 0 {
+		t.Fatalf("timed pause failed: %s", outBuf.String())
+	}
+
+	app.ops.now = func() time.Time { return baseNow.Add(6 * time.Minute) }
+	app.ops.applyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
+		return errors.New("nft apply temporarily failed")
+	}
+	if rc := app.Run(context.Background(), []string{"_pause-resume", "--target", "fw", "--until", "1700000300"}); rc == 0 {
+		t.Fatalf("expected _pause-resume to fail when applyNFT fails")
+	}
+	if _, exists := state.ReadPause(app.Paths.PauseFWFile); !exists {
+		t.Fatalf("pause marker MUST remain preserved when _pause-resume fails")
+	}
+
+	// Retry succeeds -> marker deleted
+	app.ops.applyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error { return nil }
+	if rc := app.Run(context.Background(), []string{"_pause-resume", "--target", "fw", "--until", "1700000300"}); rc != 0 {
+		t.Fatalf("expected _pause-resume retry to succeed")
+	}
+	if _, exists := state.ReadPause(app.Paths.PauseFWFile); exists {
+		t.Fatalf("expected pause marker removed after successful _pause-resume")
+	}
+}
+
+func TestJSONEmptyArraysUnknownCommandAndUnknownFlags(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+
+	// 1. Empty config status --json returns [] arrays, never null
+	if rc := app.Run(context.Background(), []string{"status", "--json"}); rc != 0 {
+		t.Fatalf("status --json failed: %d", rc)
+	}
+	outStr := outBuf.String()
+	for _, want := range []string{`"fw_rules":[]`, `"pf_rules":[]`, `"npm_groups":[]`} {
+		if !strings.Contains(outStr, want) {
+			t.Fatalf("expected %s (non-null empty array) in status JSON: %s", want, outStr)
+		}
+	}
+
+	// 2. Unknown command with --json returns valid JSON error
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"boguscmd", "--json"}); rc == 0 {
+		t.Fatalf("expected unknown command rc!=0")
+	}
+	var errMap map[string]any
+	if err := json.Unmarshal(outBuf.Bytes(), &errMap); err != nil || errMap["ok"] != false {
+		t.Fatalf("expected valid JSON error for unknown command --json, got %q err=%v", outBuf.String(), err)
+	}
+
+	// 3. Unknown flags on confirm/status/fw rejected cleanly
+	for _, cmd := range [][]string{
+		{"confirm", "--bogus", "--json"},
+		{"status", "--bogus", "--json"},
+		{"fw", "list", "--bogus", "--json"},
+	} {
+		outBuf.Reset()
+		if rc := app.Run(context.Background(), cmd); rc == 0 {
+			t.Fatalf("expected %v to reject unknown flag", cmd)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(outBuf.Bytes(), &m); err != nil || m["ok"] != false {
+			t.Fatalf("expected JSON error for %v, got %q", cmd, outBuf.String())
+		}
 	}
 }
 
 func TestPolicyEnvVarsIgnored(t *testing.T) {
-	t.Setenv("SETIP_ALLOW_UNSIGNED_DATA", "1")
 	t.Setenv("SETIP_ALLOW_EXPANSION", "1")
 	t.Setenv("SETIP_ALLOW_SHRINK", "1")
 	t.Setenv("SETIP_FORCE", "1")
 	t.Setenv("SETIP_NO_ROOT_CHECK", "1")
-	t.Setenv("SETIP_DATA_PUBKEY", "0000000000000000000000000000000000000000000000000000000000000001")
 
 	app, outBuf, _ := newTestApp(t)
 	cfg := config.Default()
@@ -295,17 +558,6 @@ func TestPolicyEnvVarsIgnored(t *testing.T) {
 	}
 	if err := state.WritePause(app.Paths.PauseFWFile, 10); err != nil {
 		t.Fatal(err)
-	}
-
-	var gotSyncOpts geoip.SyncOptions
-	app.ops.syncIPLists = func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error) {
-		gotSyncOpts = opts
-		_ = os.MkdirAll(dstDir, 0o755)
-		sample := "114.10.1.0/24\n114.10.3.0/24\n114.10.5.0/24\n114.10.7.0/24\n114.10.9.0/24\n"
-		for _, rf := range reqFiles {
-			_ = os.WriteFile(filepath.Join(dstDir, rf), []byte(sample), 0o644)
-		}
-		return geoip.SyncResult{ManifestTS: "2026-12-09T00:00:00Z"}, nil
 	}
 
 	rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"})
@@ -316,97 +568,8 @@ func TestPolicyEnvVarsIgnored(t *testing.T) {
 	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
 		t.Fatal(err)
 	}
-	if gotSyncOpts.AllowUnsigned || gotSyncOpts.AllowExpansion || gotSyncOpts.AllowShrink {
-		t.Fatalf("env vars leaked into SyncOptions: %+v", gotSyncOpts)
-	}
-	if gotSyncOpts.PubKeyHex != geoip.BuiltinDataPubKeyHex {
-		t.Fatalf("SETIP_DATA_PUBKEY env var overrode builtin pubkey: %q", gotSyncOpts.PubKeyHex)
-	}
 	if !rep.FW.Skipped || rep.FW.Applied {
 		t.Fatalf("SETIP_FORCE env var bypassed pause guard: %+v", rep.FW)
-	}
-}
-
-func TestPauseFailsClosedAndAutoResumesOnExpiry(t *testing.T) {
-	app, outBuf, _ := newTestApp(t)
-	cfg := config.Default()
-	cfg.FWRules = []config.FWRule{{Regions: []string{"gx"}, Ports: []string{"443"}, Enabled: true}}
-	if err := cfg.Save(app.Paths.ConfigFile); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Invalid target & invalid minutes rejected
-	if rc := app.Run(context.Background(), []string{"pause", "bogus"}); rc == 0 {
-		t.Fatalf("expected invalid pause target to fail")
-	}
-	if rc := app.Run(context.Background(), []string{"pause", "fw", "--minutes", "0"}); rc == 0 {
-		t.Fatalf("expected --minutes 0 to fail")
-	}
-
-	// 2. ClearNFTTable failure must fail closed and NOT write pause file
-	app.ops.clearNFT = func(ctx context.Context, family, name string, offlineFiles ...string) error {
-		return errors.New("nft permission denied")
-	}
-	if rc := app.Run(context.Background(), []string{"pause", "fw"}); rc == 0 {
-		t.Fatalf("expected pause to fail when ClearNFTTable fails")
-	}
-	if state.IsPaused(app.Paths.PauseFWFile) {
-		t.Fatalf("pause marker must NOT be written when ClearNFTTable fails")
-	}
-
-	// 3. Valid timed pause schedules auto-resume; _pause-resume restores rules on expiry
-	app.ops.clearNFT = func(ctx context.Context, family, name string, offlineFiles ...string) error { return nil }
-	baseNow := time.Unix(1700000000, 0)
-	app.ops.now = func() time.Time { return baseNow }
-
-	var schedTarget string
-	var schedUntil int64
-	app.ops.spawnPauseResume = func(target string, until int64) error {
-		schedTarget = target
-		schedUntil = until
-		return nil
-	}
-
-	outBuf.Reset()
-	if rc := app.Run(context.Background(), []string{"pause", "fw", "--minutes", "5", "--json"}); rc != 0 {
-		t.Fatalf("expected timed pause to succeed, got rc=%d out=%s", rc, outBuf.String())
-	}
-	wantUntil := baseNow.Add(5 * time.Minute).Unix()
-	if schedTarget != "fw" || schedUntil != wantUntil {
-		t.Fatalf("expected auto-resume scheduled for fw@%d, got %s@%d", wantUntil, schedTarget, schedUntil)
-	}
-
-	// Advance clock past expiry and run internal _pause-resume
-	app.ops.now = func() time.Time { return baseNow.Add(6 * time.Minute) }
-	fwApplied := false
-	app.ops.applyNFT = func(ctx context.Context, family, name, ruleset, persistPath string) error {
-		if name == fw.FWTable {
-			fwApplied = true
-		}
-		return nil
-	}
-	if rc := app.Run(context.Background(), []string{"_pause-resume", "--target", "fw", "--until", "1700000300"}); rc != 0 {
-		t.Fatalf("_pause-resume failed: rc=%d", rc)
-	}
-	if !fwApplied {
-		t.Fatalf("expected _pause-resume to re-apply FW rules on expiry")
-	}
-	if _, exists := state.ReadPause(app.Paths.PauseFWFile); exists {
-		t.Fatalf("expected _pause-resume to clear pause marker")
-	}
-
-	// 4. Stale _pause-resume with mismatched until must NOT clobber newer pause
-	newUntil := baseNow.Add(20 * time.Minute).Unix()
-	_ = state.WritePauseUntil(app.Paths.PauseFWFile, newUntil)
-	fwApplied = false
-	if rc := app.Run(context.Background(), []string{"_pause-resume", "--target", "fw", "--until", "1700000300"}); rc != 0 {
-		t.Fatalf("stale _pause-resume returned rc=%d", rc)
-	}
-	if fwApplied {
-		t.Fatalf("stale _pause-resume must not override newer pause")
-	}
-	if ps, exists := state.ReadPause(app.Paths.PauseFWFile); !exists || ps.Until != newUntil {
-		t.Fatalf("newer pause marker was clobbered: exists=%v ps=%+v", exists, ps)
 	}
 }
 

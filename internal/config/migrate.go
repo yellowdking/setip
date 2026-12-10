@@ -87,7 +87,7 @@ func ParseLegacyConf(text string) (*Config, error) {
 		case "PROXY":
 			cfg.General.Proxy = v
 		case "BASE_URL":
-			if v != "" && !strings.Contains(v, "metowolf.github.io") {
+			if v != "" {
 				cfg.General.BaseURL = v
 			}
 		case "ENABLE_NPM":
