@@ -316,3 +316,40 @@ func TestResolveNativeInstanceExactMatchingAndAmbiguity(t *testing.T) {
 		t.Fatalf("expected multi-instance ambiguity without path match to fail closed")
 	}
 }
+
+func TestStripIncludesInNPMDBHandlesStreamWithoutAdvancedConfig(t *testing.T) {
+	py := findWorkingPythonWithSQLite(t)
+	origLookPath := lookPathForNPMDB
+	t.Cleanup(func() { lookPathForNPMDB = origLookPath })
+	lookPathForNPMDB = func(file string) (string, error) {
+		return py, nil
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "database.sqlite")
+	setupScript := `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+cur = conn.cursor()
+cur.execute("CREATE TABLE proxy_host (id INTEGER PRIMARY KEY, advanced_config TEXT, locations TEXT)")
+cur.execute("CREATE TABLE redirection_host (id INTEGER PRIMARY KEY, advanced_config TEXT)")
+cur.execute("CREATE TABLE dead_host (id INTEGER PRIMARY KEY, advanced_config TEXT)")
+cur.execute("CREATE TABLE stream (id INTEGER PRIMARY KEY, incoming_port INTEGER, forwarding_host TEXT, forwarding_port INTEGER, meta TEXT)")
+cur.execute("INSERT INTO proxy_host (id, advanced_config, locations) VALUES (1, 'include /data/geoip/gx_hb_gd.conf;\nproxy_pass http://127.0.0.1:8080;', '[]')")
+cur.execute("INSERT INTO stream (id, incoming_port, forwarding_host, forwarding_port, meta) VALUES (1, 9000, '127.0.0.1', 9000, '{}')")
+conn.commit()
+conn.close()
+`
+	if out, err := exec.Command(py, "-c", setupScript, dbPath).CombinedOutput(); err != nil {
+		t.Fatalf("failed creating sqlite db: %v (%s)", err, string(out))
+	}
+
+	validDirs := map[string]bool{"/data/geoip": true}
+	targets := map[string]bool{"gx_hb_gd.conf": true}
+	changes, err := stripIncludesInNPMDB(context.Background(), dbPath, validDirs, targets)
+	if err != nil {
+		t.Fatalf("stripIncludesInNPMDB must tolerate stream table without advanced_config: %v", err)
+	}
+	if len(changes) != 1 || changes[0].Table != "proxy_host" || strings.Contains(changes[0].NewVal, "gx_hb_gd.conf") || !strings.Contains(changes[0].NewVal, "proxy_pass") {
+		t.Fatalf("unexpected cleaned changes: %+v", changes)
+	}
+}

@@ -573,16 +573,16 @@ out = []
 for tbl in ("proxy_host", "redirection_host", "dead_host", "stream"):
     if tbl not in existing:
         continue
-    cur.execute(f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config != ''")
-    for row in cur.fetchall():
-        out.append({"table": tbl, "column": "advanced_config", "id": row[0], "val": row[1]})
-    if tbl == "proxy_host":
-        cur.execute("PRAGMA table_info(proxy_host)")
-        cols = {c[1] for c in cur.fetchall()}
-        if "locations" in cols:
-            cur.execute("SELECT id, locations FROM proxy_host WHERE locations IS NOT NULL AND locations != ''")
-            for row in cur.fetchall():
-                out.append({"table": tbl, "column": "locations", "id": row[0], "val": row[1]})
+    cur.execute(f"PRAGMA table_info({tbl})")
+    cols = {c[1] for c in cur.fetchall()}
+    if "advanced_config" in cols:
+        cur.execute(f"SELECT id, advanced_config FROM {tbl} WHERE advanced_config IS NOT NULL AND advanced_config != ''")
+        for row in cur.fetchall():
+            out.append({"table": tbl, "column": "advanced_config", "id": row[0], "val": row[1]})
+    if tbl == "proxy_host" and "locations" in cols:
+        cur.execute("SELECT id, locations FROM proxy_host WHERE locations IS NOT NULL AND locations != ''")
+        for row in cur.fetchall():
+            out.append({"table": tbl, "column": "locations", "id": row[0], "val": row[1]})
 conn.close()
 print(json.dumps(out))
 `
