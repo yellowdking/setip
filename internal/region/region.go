@@ -90,7 +90,7 @@ func init() {
 func IsReservedNPMName(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
 	switch low {
-	case "china", "allow", "cloudflare-realip":
+	case "china", "allow", "cloudflare-realip", "cn", "hk", "mo", "tw", "710000", "810000", "820000":
 		return true
 	}
 	if _, ok := ShortToCode[low]; ok {

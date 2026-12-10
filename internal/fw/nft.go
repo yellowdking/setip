@@ -124,8 +124,7 @@ func GenerateFWRuleset(cfg *config.Config, srcDir string) (string, int, error) {
 		b.WriteString("\n        }\n    }\n")
 	}
 
-	b.WriteString("    chain input {\n")
-	b.WriteString("        type filter hook input priority 0; policy accept;\n")
+	b.WriteString("    chain geoip_filter {\n")
 	b.WriteString("        ct state established,related accept\n")
 	b.WriteString("        iifname \"lo\" accept\n")
 	if cfg.Firewall.LocalAllow {
@@ -142,6 +141,9 @@ func GenerateFWRuleset(cfg *config.Config, srcDir string) (string, int, error) {
 		portExpr := formatNFTPortSet(r.Ports)
 		fmt.Fprintf(&b, "        tcp dport %s ip saddr @allow_%d counter accept\n", portExpr, i)
 		fmt.Fprintf(&b, "        udp dport %s ip saddr @allow_%d counter accept\n", portExpr, i)
+	}
+	for _, r := range active {
+		portExpr := formatNFTPortSet(r.Ports)
 		fmt.Fprintf(&b, "        tcp dport %s meta nfproto ipv4 counter drop\n", portExpr)
 		fmt.Fprintf(&b, "        udp dport %s meta nfproto ipv4 counter drop\n", portExpr)
 		if cfg.Firewall.IPv6Mode == "drop" {
@@ -149,6 +151,15 @@ func GenerateFWRuleset(cfg *config.Config, srcDir string) (string, int, error) {
 			fmt.Fprintf(&b, "        udp dport %s meta nfproto ipv6 counter drop\n", portExpr)
 		}
 	}
+	b.WriteString("    }\n")
+	b.WriteString("    chain prerouting {\n")
+	b.WriteString("        type filter hook prerouting priority -150; policy accept;\n")
+	b.WriteString("        fib daddr type != local accept\n")
+	b.WriteString("        jump geoip_filter\n")
+	b.WriteString("    }\n")
+	b.WriteString("    chain input {\n")
+	b.WriteString("        type filter hook input priority 0; policy accept;\n")
+	b.WriteString("        jump geoip_filter\n")
 	b.WriteString("    }\n")
 	b.WriteString("}\n")
 	return b.String(), len(active), nil

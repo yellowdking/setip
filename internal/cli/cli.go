@@ -24,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.2.9"
+const Version = "3.2.10"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -2128,6 +2128,10 @@ func (a *App) cmdUninstall(ctx context.Context, args []string) int {
 	_ = ops.clearNFT(ctx, "ip", fw.PFTable, a.Paths.PFNFT, a.Paths.PFDNSState)
 	_ = ops.disableCompat(ctx, a.Paths.SysctlDir)
 	_ = ops.syncBoot(ctx, a.Paths, false)
+	disabledCfg := config.Default()
+	disabledCfg.Cron.Enabled = false
+	disabledCfg.Forward.DNSCron = false
+	_ = ops.syncScheduler(ctx, disabledCfg, a.Paths)
 	_ = os.RemoveAll(a.Paths.BaseDir)
 	if state.DestructiveTargetReason(a.Paths.BinPath) == "" {
 		_ = os.Remove(a.Paths.BinPath)

@@ -464,3 +464,45 @@ func TestComputeSSHPolicyHashChangesWithData(t *testing.T) {
 		t.Fatalf("expected ComputeSSHPolicyHash to change when only list data changes")
 	}
 }
+
+func TestGenerateFWRulesetPreroutingAndUnionOrder(t *testing.T) {
+	src := t.TempDir()
+	sample := "114.10.1.0/24\n114.10.3.0/24\n114.10.5.0/24\n114.10.7.0/24\n114.10.9.0/24\n"
+	_ = os.WriteFile(filepath.Join(src, "440000.txt"), []byte(sample), 0o644)
+	_ = os.WriteFile(filepath.Join(src, "450000.txt"), []byte(sample), 0o644)
+
+	cfg := config.Default()
+	cfg.FWRules = []config.FWRule{
+		{Regions: []string{"gd"}, Ports: []string{"8000-9000"}, Enabled: true},
+		{Regions: []string{"gx"}, Ports: []string{"8080"}, Enabled: true},
+	}
+
+	nftText, n, err := GenerateFWRuleset(cfg, src)
+	if err != nil || n != 2 {
+		t.Fatalf("GenerateFWRuleset failed: n=%d err=%v", n, err)
+	}
+	for _, want := range []string{
+		"chain geoip_filter {",
+		"chain prerouting {",
+		"type filter hook prerouting priority -150; policy accept;",
+		"fib daddr type != local accept",
+		"jump geoip_filter",
+		"chain input {",
+		"type filter hook input priority 0; policy accept;",
+	} {
+		if !strings.Contains(nftText, want) {
+			t.Fatalf("expected ruleset to contain %q:\n%s", want, nftText)
+		}
+	}
+
+	idxAllow0 := strings.Index(nftText, "ip saddr @allow_0 counter accept")
+	idxAllow1 := strings.Index(nftText, "ip saddr @allow_1 counter accept")
+	idxFirstDrop := strings.Index(nftText, "meta nfproto ipv4 counter drop")
+	if idxAllow0 < 0 || idxAllow1 < 0 || idxFirstDrop < 0 {
+		t.Fatalf("missing allow/drop rules:\n%s", nftText)
+	}
+	if idxAllow1 > idxFirstDrop || idxAllow0 > idxFirstDrop {
+		t.Fatalf("all rule accept statements must precede all drop statements for overlapping ports (allow0=%d, allow1=%d, firstDrop=%d):\n%s",
+			idxAllow0, idxAllow1, idxFirstDrop, nftText)
+	}
+}

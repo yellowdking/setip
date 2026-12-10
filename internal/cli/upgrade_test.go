@@ -192,8 +192,13 @@ func TestCmdUpgradeLifecycleAndSafety(t *testing.T) {
 		if rc := app.RunInteractive(context.Background()); rc != 0 {
 			t.Fatalf("RunInteractive failed: rc=%d out=%s err=%s", rc, outBuf.String(), errBuf.String())
 		}
-		if !strings.Contains(outBuf.String(), "4) 更新程序") || !strings.Contains(outBuf.String(), "[OK] 已更新 setip: v"+Version+" -> v9.9.9") {
-			t.Fatalf("expected interactive menu upgrade output, got:\n%s\nerr:\n%s", outBuf.String(), errBuf.String())
+		if !strings.Contains(outBuf.String(), "4) 更新程序") ||
+			!strings.Contains(outBuf.String(), "[OK] 已更新 setip: v"+Version+" -> v9.9.9") ||
+			!strings.Contains(outBuf.String(), "程序已更新，请重新运行 setip") {
+			t.Fatalf("expected interactive menu upgrade output & restart hint, got:\n%s\nerr:\n%s", outBuf.String(), errBuf.String())
+		}
+		if cnt := strings.Count(outBuf.String(), "setip v"+Version); cnt != 1 {
+			t.Fatalf("expected interactive loop to exit immediately after upgrade (banner count=%d):\n%s", cnt, outBuf.String())
 		}
 		matches, _ := filepath.Glob(filepath.Join(filepath.Dir(app.Paths.BinPath), ".setip.upgrade.*.tmp"))
 		if len(matches) > 0 {

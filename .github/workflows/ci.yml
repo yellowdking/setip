@@ -76,10 +76,19 @@ jobs:
                   flags interval
                   elements = { 114.10.1.0/24, 114.10.3.0/24, 114.10.5.0/24, 114.10.7.0/24, 114.10.9.0/24 }
               }
+              chain geoip_filter {
+                  ct state established,related accept
+                  tcp dport 443 ip saddr @allow_0 counter accept
+                  tcp dport 443 meta nfproto ipv4 counter drop
+              }
+              chain prerouting {
+                  type filter hook prerouting priority -150; policy accept;
+                  fib daddr type != local accept
+                  jump geoip_filter
+              }
               chain input {
                   type filter hook input priority filter; policy accept;
-                  tcp dport 443 ip saddr @allow_0 accept
-                  tcp dport 443 drop
+                  jump geoip_filter
               }
           }
           EOF

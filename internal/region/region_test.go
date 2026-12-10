@@ -78,8 +78,10 @@ func TestRemoteRelPathAndReservedNPMName(t *testing.T) {
 	if got := RemoteRelPath("450000.txt"); got != "cncity/450000.txt" {
 		t.Fatalf("RemoteRelPath(450000.txt) = %q", got)
 	}
-	if IsReservedNPMName("cn") {
-		t.Fatalf("cn should no longer be treated as built-in reserved region")
+	for _, banned := range []string{"cn", "hk", "mo", "tw", "710000", "810000", "820000"} {
+		if !IsReservedNPMName(banned) {
+			t.Fatalf("expected removed region %q to be reserved in NPM group names", banned)
+		}
 	}
 	if !IsReservedNPMName("china") || !IsReservedNPMName("allow") || !IsReservedNPMName("cloudflare-realip") || !IsReservedNPMName("gd") {
 		t.Fatalf("expected china/allow/cloudflare-realip/gd to remain reserved")

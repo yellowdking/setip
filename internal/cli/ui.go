@@ -107,7 +107,9 @@ func (a *App) RunInteractive(ctx context.Context) int {
 		case "5":
 			a.menuApply(ctx, reader)
 		case "6":
-			a.menuMaintain(ctx, reader)
+			if a.menuMaintain(ctx, reader) {
+				return 0
+			}
 		}
 	}
 }
@@ -348,20 +350,20 @@ func (a *App) menuApply(ctx context.Context, r *bufio.Reader) {
 	}
 }
 
-func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) {
+func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) bool {
 	out := a.stdout()
 	fmt.Fprintln(out, "\n  1) 暂停  2) 恢复  3) 迁移旧配置  4) 更新程序  0) 返回")
 	fmt.Fprint(out, "请选择 [0-4]: ")
 	c, ok := readMenuLine(r)
 	if !ok {
-		return
+		return false
 	}
 	switch c {
 	case "1":
 		fmt.Fprint(out, "目标 [fw/pf/all，默认 all]: ")
 		t, ok := readMenuLine(r)
 		if !ok {
-			return
+			return false
 		}
 		if t == "" {
 			t = "all"
@@ -369,7 +371,7 @@ func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) {
 		fmt.Fprint(out, "分钟数 (回车永久暂停): ")
 		mins, ok := readMenuLine(r)
 		if !ok {
-			return
+			return false
 		}
 		args := []string{t}
 		if mins != "" {
@@ -380,7 +382,7 @@ func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) {
 		fmt.Fprint(out, "目标 [fw/pf/all，默认 all]: ")
 		t, ok := readMenuLine(r)
 		if !ok {
-			return
+			return false
 		}
 		if t == "" {
 			t = "all"
@@ -389,6 +391,11 @@ func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) {
 	case "3":
 		_ = a.cmdMigrate(nil)
 	case "4":
-		_ = a.cmdUpgrade(ctx, nil)
+		rc, updated := a.runUpgrade(ctx, nil)
+		if rc == 0 && updated {
+			fmt.Fprintln(out, "程序已更新，请重新运行 setip")
+			return true
+		}
 	}
+	return false
 }

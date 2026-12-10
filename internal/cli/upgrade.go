@@ -337,6 +337,11 @@ func parseChecksumsForAsset(raw []byte, assetName string) (string, error) {
 }
 
 func (a *App) cmdUpgrade(ctx context.Context, args []string) int {
+	rc, _ := a.runUpgrade(ctx, args)
+	return rc
+}
+
+func (a *App) runUpgrade(ctx context.Context, args []string) (int, bool) {
 	jsonOut := hasFlag(args, "--json")
 	checkOnly := hasFlag(args, "--check")
 	force := hasFlag(args, "--force")
@@ -346,18 +351,18 @@ func (a *App) cmdUpgrade(ctx context.Context, args []string) int {
 		"--force": true,
 	}, nil); err != nil {
 		a.failOut(jsonOut, err.Error())
-		return 1
+		return 1, false
 	}
 
 	if !checkOnly && !upgradeIsRoot() {
 		a.failOut(jsonOut, "更新程序需要 root 权限")
-		return 1
+		return 1, false
 	}
 
 	arch := upgradeGOARCH()
 	if arch != "amd64" && arch != "arm64" {
 		a.failOut(jsonOut, fmt.Sprintf("不支持的架构: %s（仅支持 amd64/arm64）", arch))
-		return 1
+		return 1, false
 	}
 
 	proxyURL := ""
@@ -369,7 +374,7 @@ func (a *App) cmdUpgrade(ctx context.Context, args []string) int {
 	tag, latestVer, err := resolveLatestSetipVersion(ctx, baseURL, proxyURL)
 	if err != nil {
 		a.failOut(jsonOut, err.Error())
-		return 1
+		return 1, false
 	}
 
 	updateAvail := isNewerVersion(latestVer, Version)
@@ -388,7 +393,7 @@ func (a *App) cmdUpgrade(ctx context.Context, args []string) int {
 		} else {
 			fmt.Fprintf(a.stdout(), "当前 v%s，最新 v%s（已是最新）\n", Version, latestVer)
 		}
-		return 0
+		return 0, false
 	}
 
 	if !force && !updateAvail {
@@ -404,29 +409,29 @@ func (a *App) cmdUpgrade(ctx context.Context, args []string) int {
 		} else {
 			fmt.Fprintf(a.stdout(), "[OK] 已是最新版本: v%s\n", Version)
 		}
-		return 0
+		return 0, false
 	}
 
 	if strings.TrimSpace(a.Paths.BinPath) == "" {
 		a.failOut(jsonOut, "程序安装路径为空")
-		return 1
+		return 1, false
 	}
 	if fi, lErr := os.Lstat(a.Paths.BinPath); lErr == nil && (fi.Mode()&os.ModeSymlink != 0) {
 		a.failOut(jsonOut, fmt.Sprintf("拒绝覆盖符号链接: %s", a.Paths.BinPath))
-		return 1
+		return 1, false
 	}
 
 	lock, err := state.AcquireLock(a.Paths.LockFile, false, 30*time.Second)
 	if err != nil {
 		a.failOut(jsonOut, err.Error())
-		return 1
+		return 1, false
 	}
 	defer lock.Release()
 
 	dlClient, err := newUpgradeHTTPClient(proxyURL, baseURL, true)
 	if err != nil {
 		a.failOut(jsonOut, err.Error())
-		return 1
+		return 1, false
 	}
 
 	assetName := "setip-linux-" + arch
@@ -435,35 +440,35 @@ func (a *App) cmdUpgrade(ctx context.Context, args []string) int {
 	csRaw, err := downloadBoundedMemory(ctx, dlClient, dlBase+"/checksums.txt", maxChecksumsBytes)
 	if err != nil {
 		a.failOut(jsonOut, fmt.Sprintf("下载校验文件失败: %v", err))
-		return 1
+		return 1, false
 	}
 	expectedSHA, err := parseChecksumsForAsset(csRaw, assetName)
 	if err != nil {
 		a.failOut(jsonOut, err.Error())
-		return 1
+		return 1, false
 	}
 
 	binDir := filepath.Dir(a.Paths.BinPath)
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		a.failOut(jsonOut, fmt.Sprintf("准备安装目录失败: %v", err))
-		return 1
+		return 1, false
 	}
 	tmpPath := filepath.Join(binDir, fmt.Sprintf(".setip.upgrade.%d.tmp", os.Getpid()))
 	defer func() { _ = os.Remove(tmpPath) }()
 
 	if err := downloadVerifiedAssetToFile(ctx, dlClient, dlBase+"/"+assetName, expectedSHA, maxUpgradeBinaryBytes, tmpPath); err != nil {
 		a.failOut(jsonOut, err.Error())
-		return 1
+		return 1, false
 	}
 
 	if err := verifyUpgradeBinFn(ctx, tmpPath); err != nil {
 		a.failOut(jsonOut, err.Error())
-		return 1
+		return 1, false
 	}
 
 	if err := os.Rename(tmpPath, a.Paths.BinPath); err != nil {
 		a.failOut(jsonOut, fmt.Sprintf("替换程序失败: %v", err))
-		return 1
+		return 1, false
 	}
 
 	if jsonOut {
@@ -478,5 +483,5 @@ func (a *App) cmdUpgrade(ctx context.Context, args []string) int {
 	} else {
 		fmt.Fprintf(a.stdout(), "[OK] 已更新 setip: v%s -> v%s\n", Version, latestVer)
 	}
-	return 0
+	return 0, true
 }

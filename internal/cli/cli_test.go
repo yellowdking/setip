@@ -1042,3 +1042,40 @@ func TestInteractiveMenuPrintsRegionCheatSheetAndNPMIncludeHint(t *testing.T) {
 		}
 	}
 }
+
+func TestCmdUninstallCleansSchedulerAndBoot(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	if err := os.MkdirAll(app.Paths.BaseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(app.Paths.BinPath, []byte("bin"), 0o755)
+
+	bootCalled := false
+	bootNeed := true
+	schedCalled := false
+	schedCronEnabled := true
+	schedPFDNSEnabled := true
+
+	app.ops.syncBoot = func(ctx context.Context, paths state.Paths, needBoot bool) error {
+		bootCalled = true
+		bootNeed = needBoot
+		return nil
+	}
+	app.ops.syncScheduler = func(ctx context.Context, cfg *config.Config, paths state.Paths) error {
+		schedCalled = true
+		schedCronEnabled = cfg.Cron.Enabled
+		schedPFDNSEnabled = cfg.Forward.DNSCron
+		return nil
+	}
+
+	if rc := app.Run(context.Background(), []string{"uninstall", "--yes", "--json"}); rc != 0 {
+		t.Fatalf("uninstall failed: rc=%d out=%s", rc, outBuf.String())
+	}
+	if !bootCalled || bootNeed {
+		t.Fatalf("expected syncBoot(needBoot=false), got called=%v need=%v", bootCalled, bootNeed)
+	}
+	if !schedCalled || schedCronEnabled || schedPFDNSEnabled {
+		t.Fatalf("expected syncScheduler with cron & pf dns_cron disabled, got called=%v cron=%v pfDNSCron=%v",
+			schedCalled, schedCronEnabled, schedPFDNSEnabled)
+	}
+}
