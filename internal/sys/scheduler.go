@@ -1,6 +1,7 @@
 package sys
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -123,9 +124,56 @@ var (
 	writeCrontabFn  = writeSystemCrontab
 )
 
-func readSystemCrontab(ctx context.Context) string {
-	out, _ := exec.CommandContext(ctx, "crontab", "-l").Output()
-	return string(out)
+func readSystemCrontab(ctx context.Context) (string, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "crontab", "-l")
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return classifyCrontabReadResult(stdout.String(), stderr.String(), err)
+}
+
+func classifyCrontabReadResult(stdout, stderr string, err error) (string, error) {
+	if err == nil {
+		return stdout, nil
+	}
+	low := strings.ToLower(strings.TrimSpace(stderr))
+	if strings.Contains(low, "no crontab for") ||
+		(strings.Contains(low, "can't open") && strings.Contains(low, "no such file")) {
+		return "", nil
+	}
+	return "", fmt.Errorf("读取现有 crontab 失败: %s (%w)", strings.TrimSpace(stderr), err)
+}
+
+func isManagedCronLine(line, tag string) bool {
+	s := strings.TrimSpace(line)
+	return s != "" && !strings.HasPrefix(s, "#") && strings.Contains(s, tag)
+}
+
+func staleSystemdTimersExist(paths state.Paths) bool {
+	for _, unit := range []string{UnitUpdSvc, UnitUpdTimer, UnitPFSvc, UnitPFTimer} {
+		if _, err := os.Lstat(filepath.Join(paths.SystemdDir, unit)); !os.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanupSystemdTimers(ctx context.Context, paths state.Paths) error {
+	for _, item := range []struct {
+		unit    string
+		disable bool
+	}{
+		{UnitUpdTimer, true},
+		{UnitUpdSvc, false},
+		{UnitPFTimer, true},
+		{UnitPFSvc, false},
+	} {
+		if err := removeManagedUnitFile(ctx, paths, item.unit, item.disable); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func writeSystemCrontab(ctx context.Context, payload string) error {
@@ -168,13 +216,16 @@ func SchedulerMatchesReality(ctx context.Context, cfg *config.Config, paths stat
 	needPF := cfg.Forward.Enabled && cfg.Forward.DNSCron && hasPFDomainRule(cfg)
 
 	if _, err := lookPathCrontab("crontab"); err == nil {
-		raw := readCrontabFn(ctx)
+		raw, err := readCrontabFn(ctx)
+		if err != nil {
+			return false
+		}
 		var geoLines, pfLines []string
 		for _, line := range strings.Split(raw, "\n") {
-			if strings.Contains(line, CronTagGeoIP) {
+			if isManagedCronLine(line, CronTagGeoIP) {
 				geoLines = append(geoLines, strings.TrimSpace(line))
 			}
-			if strings.Contains(line, CronTagPF) {
+			if isManagedCronLine(line, CronTagPF) {
 				pfLines = append(pfLines, strings.TrimSpace(line))
 			}
 		}
@@ -190,6 +241,9 @@ func SchedulerMatchesReality(ctx context.Context, cfg *config.Config, paths stat
 				return false
 			}
 		} else if len(pfLines) != 0 {
+			return false
+		}
+		if staleSystemdTimersExist(paths) {
 			return false
 		}
 		return true
@@ -212,7 +266,10 @@ func SyncScheduler(ctx context.Context, cfg *config.Config, paths state.Paths) e
 	needPF := cfg.Forward.Enabled && cfg.Forward.DNSCron && hasPFDomainRule(cfg)
 
 	if _, err := lookPathCrontab("crontab"); err == nil {
-		return syncCrontab(ctx, cfg, paths, needGeoIP, needPF)
+		if err := syncCrontab(ctx, cfg, paths, needGeoIP, needPF); err != nil {
+			return err
+		}
+		return cleanupSystemdTimers(ctx, paths)
 	}
 	if hasSystemd() {
 		return syncSystemdTimers(ctx, cfg, paths, needGeoIP, needPF)
@@ -224,10 +281,13 @@ func SyncScheduler(ctx context.Context, cfg *config.Config, paths state.Paths) e
 }
 
 func syncCrontab(ctx context.Context, cfg *config.Config, paths state.Paths, needGeoIP, needPF bool) error {
-	out := readCrontabFn(ctx)
+	out, err := readCrontabFn(ctx)
+	if err != nil {
+		return err
+	}
 	var kept []string
 	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, CronTagGeoIP) || strings.Contains(line, CronTagPF) {
+		if isManagedCronLine(line, CronTagGeoIP) || isManagedCronLine(line, CronTagPF) {
 			continue
 		}
 		if strings.TrimSpace(line) != "" {

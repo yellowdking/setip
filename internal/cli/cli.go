@@ -24,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.2.2"
+const Version = "3.2.3"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -851,30 +851,29 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 	schedHash := state.ComputeSchedulerHash(cfg, a.Paths.BinPath)
 	stateDirty := false
 	needBoot := (cfg.Firewall.Enabled && len(cfg.FWRules) > 0) || (cfg.Forward.Enabled && len(cfg.PFRules) > 0)
-	if opts.Force || st.BootHash != bootHash || !ops.bootMatchesReality(a.Paths, needBoot) {
-		if err := ops.syncBoot(ctx, a.Paths, needBoot); err != nil {
-			msg := fmt.Sprintf("同步开机服务失败: %v", err)
+	syncIfDrifted := func(drifted bool, hashPtr *string, expectedHash, errPrefix string, fn func() error) {
+		if !drifted {
+			return
+		}
+		if err := fn(); err != nil {
+			msg := fmt.Sprintf("%s: %v", errPrefix, err)
 			moduleErrs = append(moduleErrs, msg)
 			if !opts.Quiet {
 				fmt.Fprintf(a.stderr(), "[ERR] %s\n", msg)
 			}
-		} else {
-			st.BootHash = bootHash
-			stateDirty = true
+			return
 		}
+		*hashPtr = expectedHash
+		stateDirty = true
 	}
-	if opts.Force || st.SchedulerHash != schedHash || !ops.schedulerMatchesReality(ctx, cfg, a.Paths) {
-		if err := ops.syncScheduler(ctx, cfg, a.Paths); err != nil {
-			msg := fmt.Sprintf("同步定时任务失败: %v", err)
-			moduleErrs = append(moduleErrs, msg)
-			if !opts.Quiet {
-				fmt.Fprintf(a.stderr(), "[ERR] %s\n", msg)
-			}
-		} else {
-			st.SchedulerHash = schedHash
-			stateDirty = true
-		}
-	}
+	syncIfDrifted(opts.Force || st.BootHash != bootHash || !ops.bootMatchesReality(a.Paths, needBoot),
+		&st.BootHash, bootHash, "同步开机服务失败", func() error {
+			return ops.syncBoot(ctx, a.Paths, needBoot)
+		})
+	syncIfDrifted(opts.Force || st.SchedulerHash != schedHash || !ops.schedulerMatchesReality(ctx, cfg, a.Paths),
+		&st.SchedulerHash, schedHash, "同步定时任务失败", func() error {
+			return ops.syncScheduler(ctx, cfg, a.Paths)
+		})
 	if stateDirty {
 		if err := state.SaveApplied(a.Paths.StateFile, st); err != nil {
 			return failEarly(fmt.Sprintf("保存应用状态失败: %v", err))
