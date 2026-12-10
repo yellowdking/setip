@@ -860,6 +860,32 @@ func TestSyncBootAndSchedulerHashShortCircuit(t *testing.T) {
 	if bootCalls != 4 || schedCalls != 4 {
 		t.Fatalf("expected --force to run both (boot=4, sched=4), got %d, %d", bootCalls, schedCalls)
 	}
+
+	// Disabled cron with lingering schedule triggers doctor warn and apply cleanup
+	cfg.Cron.Enabled = false
+	_ = cfg.Save(app.Paths.ConfigFile)
+	cronScheduleApplied = "0 5 * * 3"
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"doctor", "--json"}); rc != 0 {
+		t.Fatalf("doctor with stale cron failed: %s", outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), `"id":"scheduler","level":"warn"`) {
+		t.Fatalf("expected doctor warn for stale scheduler when cron disabled, got: %s", outBuf.String())
+	}
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"}); rc != 0 {
+		t.Fatalf("cleanup apply failed: %s", outBuf.String())
+	}
+	if cronScheduleApplied != "" {
+		t.Fatalf("expected stale cron cleaned on apply, got %q", cronScheduleApplied)
+	}
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"doctor", "--json"}); rc != 0 {
+		t.Fatalf("doctor after stale cron cleanup failed: %s", outBuf.String())
+	}
+	if strings.Contains(outBuf.String(), `"id":"scheduler"`) {
+		t.Fatalf("expected no scheduler warning once disabled cron is clean, got: %s", outBuf.String())
+	}
 }
 
 func TestApplyReportsSyncBootFailureInJSON(t *testing.T) {

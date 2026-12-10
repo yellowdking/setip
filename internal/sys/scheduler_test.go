@@ -73,6 +73,24 @@ func TestBootUnitSymlinkSelfHealAndDanglingCleanup(t *testing.T) {
 	if !BootServiceMatchesReality(paths, false) {
 		t.Fatalf("expected dangling symlink cleaned up cleanly")
 	}
+
+	// Dangling enable symlink in multi-user.target.wants must be detected & cleaned even when unitPath is absent
+	wantsPath := unitWantsPath(paths, UnitBoot)
+	if err := os.MkdirAll(filepath.Dir(wantsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(unitPath, wantsPath); err != nil {
+		t.Fatal(err)
+	}
+	if BootServiceMatchesReality(paths, false) {
+		t.Fatalf("dangling wants symlink must fail BootServiceMatchesReality(..., false)")
+	}
+	if err := SyncBootService(context.Background(), paths, false); err != nil {
+		t.Fatalf("SyncBootService failed to clean dangling wants symlink: %v", err)
+	}
+	if !BootServiceMatchesReality(paths, false) {
+		t.Fatalf("expected dangling wants symlink cleaned cleanly")
+	}
 }
 
 func TestSchedulerMatchesRealityAndSelfHealCrontab(t *testing.T) {
@@ -87,7 +105,8 @@ func TestSchedulerMatchesRealityAndSelfHealCrontab(t *testing.T) {
 
 	sysDir := t.TempDir()
 	userComment := "# user note # " + strings.TrimPrefix(CronTagGeoIP, "# ")
-	crontabData := "0 1 * * * /usr/bin/other-job\n" + userComment + "\n"
+	userJobWithTag := "0 3 * * * /usr/local/bin/backup.sh " + CronTagGeoIP
+	crontabData := "0 1 * * * /usr/bin/other-job\n" + userComment + "\n" + userJobWithTag + "\n"
 	lookPathCrontab = func(file string) (string, error) { return "/usr/bin/crontab", nil }
 	readCrontabFn = func(ctx context.Context) (string, error) { return crontabData, nil }
 	writeCrontabFn = func(ctx context.Context, payload string) error {
@@ -117,8 +136,10 @@ func TestSchedulerMatchesRealityAndSelfHealCrontab(t *testing.T) {
 	if !SchedulerMatchesReality(context.Background(), cfg, paths) {
 		t.Fatalf("expected SchedulerMatchesReality=true after SyncScheduler")
 	}
-	if !strings.Contains(crontabData, "/usr/bin/other-job") || !strings.Contains(crontabData, userComment) {
-		t.Fatalf("unrelated crontab entry or commented tag line lost: %s", crontabData)
+	if !strings.Contains(crontabData, "/usr/bin/other-job") ||
+		!strings.Contains(crontabData, userComment) ||
+		!strings.Contains(crontabData, userJobWithTag) {
+		t.Fatalf("unrelated crontab entry or tagged user lines lost: %s", crontabData)
 	}
 
 	// Wipe crontab externally -> reality check detects mismatch and SyncScheduler heals it
@@ -203,9 +224,15 @@ func TestSyncSchedulerFailsClosedOnCrontabReadError(t *testing.T) {
 		return nil
 	}
 
+	sysDir := t.TempDir()
+	staleTimer := filepath.Join(sysDir, UnitUpdTimer)
+	if err := os.WriteFile(staleTimer, []byte("stale\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	cfg := config.Default()
 	cfg.Cron.Enabled = true
-	paths := state.Paths{BinPath: "/usr/local/bin/setip", LogFile: "/opt/geoip/update.log", SystemdDir: t.TempDir()}
+	paths := state.Paths{BinPath: "/usr/local/bin/setip", LogFile: "/opt/geoip/update.log", SystemdDir: sysDir}
 
 	if SchedulerMatchesReality(context.Background(), cfg, paths) {
 		t.Fatalf("expected SchedulerMatchesReality=false when crontab read fails")
@@ -215,6 +242,23 @@ func TestSyncSchedulerFailsClosedOnCrontabReadError(t *testing.T) {
 	}
 	if writeCalls != 0 {
 		t.Fatalf("crontab MUST NOT be overwritten when read fails (writeCalls=%d)", writeCalls)
+	}
+	// Stale systemd timer cleanup MUST still run even when crontab -l failed
+	if _, err := os.Lstat(staleTimer); !os.IsNotExist(err) {
+		t.Fatalf("expected stale systemd timer cleaned even on crontab read error")
+	}
+}
+
+func TestCLocaleEnvOverridesLocalizedVars(t *testing.T) {
+	got := cLocaleEnv([]string{"PATH=/usr/bin", "LC_ALL=zh_CN.UTF-8", "LANG=zh_CN.UTF-8", "LANGUAGE=zh_CN", "HOME=/root"})
+	joined := strings.Join(got, "\n")
+	if strings.Contains(joined, "zh_CN") {
+		t.Fatalf("expected localized LC_ALL/LANG/LANGUAGE stripped: %v", got)
+	}
+	for _, want := range []string{"PATH=/usr/bin", "HOME=/root", "LC_ALL=C", "LANG=C", "LANGUAGE=C"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in %v", want, got)
+		}
 	}
 }
 

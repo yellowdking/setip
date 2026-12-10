@@ -24,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.2.3"
+const Version = "3.2.4"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -1214,6 +1214,8 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 		} else {
 			checks = append(checks, check{"boot_service", "warn", "开机自启", "服务缺失或未启用（可运行 setip apply 修复）"})
 		}
+	} else if !ops.bootMatchesReality(a.Paths, false) {
+		checks = append(checks, check{"boot_service", "warn", "开机自启", "存在残留开机服务（可运行 setip apply 清理）"})
 	}
 	if sys.NeedsScheduler(cfg) {
 		if ops.schedulerMatchesReality(ctx, cfg, a.Paths) {
@@ -1221,6 +1223,8 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 		} else {
 			checks = append(checks, check{"scheduler", "warn", "定时任务", "定时任务缺失或不一致（可运行 setip apply 修复）"})
 		}
+	} else if !ops.schedulerMatchesReality(ctx, cfg, a.Paths) {
+		checks = append(checks, check{"scheduler", "warn", "定时任务", "存在残留定时任务（可运行 setip apply 清理）"})
 	}
 	type probe struct {
 		ListenPort string `json:"lport"`

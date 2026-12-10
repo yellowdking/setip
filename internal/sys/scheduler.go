@@ -45,11 +45,31 @@ func BootServiceMatchesReality(paths state.Paths, needBoot bool) bool {
 	return unitMatchesReality(paths, UnitBoot, BootUnitContent(paths.BinPath), needBoot, true)
 }
 
+func unitWantsPath(paths state.Paths, unitName string) string {
+	switch unitName {
+	case UnitBoot:
+		return filepath.Join(paths.SystemdDir, "multi-user.target.wants", unitName)
+	case UnitUpdTimer, UnitPFTimer:
+		return filepath.Join(paths.SystemdDir, "timers.target.wants", unitName)
+	default:
+		return ""
+	}
+}
+
 func unitMatchesReality(paths state.Paths, unitName, expectedContent string, need, checkEnabled bool) bool {
 	unitPath := filepath.Join(paths.SystemdDir, unitName)
 	fi, err := os.Lstat(unitPath)
+	wantsPath := unitWantsPath(paths, unitName)
 	if !need {
-		return os.IsNotExist(err)
+		if !os.IsNotExist(err) {
+			return false
+		}
+		if wantsPath != "" {
+			if _, wErr := os.Lstat(wantsPath); !os.IsNotExist(wErr) {
+				return false
+			}
+		}
+		return true
 	}
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return false
@@ -58,10 +78,19 @@ func unitMatchesReality(paths state.Paths, unitName, expectedContent string, nee
 	if err != nil || string(raw) != expectedContent {
 		return false
 	}
-	if checkEnabled && paths.SystemdDir == "/etc/systemd/system" && hasSystemd() {
-		out, err := exec.Command("systemctl", "--no-ask-password", "is-enabled", unitName).Output()
-		if err != nil || strings.TrimSpace(string(out)) != "enabled" {
-			return false
+	if checkEnabled {
+		if wantsPath != "" {
+			if wfi, wErr := os.Lstat(wantsPath); wErr == nil && wfi.Mode()&os.ModeSymlink != 0 {
+				if _, sErr := os.Stat(wantsPath); sErr != nil {
+					return false
+				}
+			}
+		}
+		if paths.SystemdDir == "/etc/systemd/system" && hasSystemd() {
+			out, err := exec.Command("systemctl", "--no-ask-password", "is-enabled", unitName).Output()
+			if err != nil || strings.TrimSpace(string(out)) != "enabled" {
+				return false
+			}
 		}
 	}
 	return true
@@ -79,18 +108,37 @@ func writeManagedUnitFile(unitPath, content string) error {
 
 func removeManagedUnitFile(ctx context.Context, paths state.Paths, unitName string, disableFirst bool) error {
 	unitPath := filepath.Join(paths.SystemdDir, unitName)
-	if _, err := os.Lstat(unitPath); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
+	wantsPath := unitWantsPath(paths, unitName)
+	_, err := os.Lstat(unitPath)
+	unitExists := !os.IsNotExist(err)
+	if err != nil && !os.IsNotExist(err) {
 		return err
+	}
+	wantsExists := false
+	if wantsPath != "" {
+		if _, wErr := os.Lstat(wantsPath); !os.IsNotExist(wErr) {
+			if wErr != nil {
+				return wErr
+			}
+			wantsExists = true
+		}
+	}
+	if !unitExists && !wantsExists {
+		return nil
 	}
 	useHostSystemd := paths.SystemdDir == "/etc/systemd/system" && hasSystemd()
 	if disableFirst && useHostSystemd {
 		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "disable", "--now", unitName).Run()
 	}
-	if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
-		return err
+	if unitExists {
+		if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if wantsExists {
+		if err := os.Remove(wantsPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	if useHostSystemd {
 		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "daemon-reload").Run()
@@ -124,9 +172,21 @@ var (
 	writeCrontabFn  = writeSystemCrontab
 )
 
+func cLocaleEnv(base []string) []string {
+	out := make([]string, 0, len(base)+3)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LANG=") || strings.HasPrefix(kv, "LANGUAGE=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LC_ALL=C", "LANG=C", "LANGUAGE=C")
+}
+
 func readSystemCrontab(ctx context.Context) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, "crontab", "-l")
+	cmd.Env = cLocaleEnv(os.Environ())
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
@@ -145,15 +205,29 @@ func classifyCrontabReadResult(stdout, stderr string, err error) (string, error)
 	return "", fmt.Errorf("读取现有 crontab 失败: %s (%w)", strings.TrimSpace(stderr), err)
 }
 
-func isManagedCronLine(line, tag string) bool {
+func isManagedCronLine(line, tag, subcmd, binPath string) bool {
 	s := strings.TrimSpace(line)
-	return s != "" && !strings.HasPrefix(s, "#") && strings.Contains(s, tag)
+	if s == "" || strings.HasPrefix(s, "#") || !strings.HasSuffix(s, tag) {
+		return false
+	}
+	prefix := strings.TrimSpace(strings.TrimSuffix(s, tag))
+	if !strings.Contains(prefix, " "+subcmd+" ") && !strings.HasSuffix(prefix, " "+subcmd) {
+		return false
+	}
+	binBase := filepath.Base(binPath)
+	return (binPath != "" && strings.Contains(prefix, binPath)) ||
+		(binBase != "" && binBase != "." && strings.Contains(prefix, binBase))
 }
 
 func staleSystemdTimersExist(paths state.Paths) bool {
 	for _, unit := range []string{UnitUpdSvc, UnitUpdTimer, UnitPFSvc, UnitPFTimer} {
 		if _, err := os.Lstat(filepath.Join(paths.SystemdDir, unit)); !os.IsNotExist(err) {
 			return true
+		}
+		if wp := unitWantsPath(paths, unit); wp != "" {
+			if _, err := os.Lstat(wp); !os.IsNotExist(err) {
+				return true
+			}
 		}
 	}
 	return false
@@ -222,10 +296,10 @@ func SchedulerMatchesReality(ctx context.Context, cfg *config.Config, paths stat
 		}
 		var geoLines, pfLines []string
 		for _, line := range strings.Split(raw, "\n") {
-			if isManagedCronLine(line, CronTagGeoIP) {
+			if isManagedCronLine(line, CronTagGeoIP, "update", paths.BinPath) {
 				geoLines = append(geoLines, strings.TrimSpace(line))
 			}
-			if isManagedCronLine(line, CronTagPF) {
+			if isManagedCronLine(line, CronTagPF, "pf-refresh", paths.BinPath) {
 				pfLines = append(pfLines, strings.TrimSpace(line))
 			}
 		}
@@ -266,10 +340,15 @@ func SyncScheduler(ctx context.Context, cfg *config.Config, paths state.Paths) e
 	needPF := cfg.Forward.Enabled && cfg.Forward.DNSCron && hasPFDomainRule(cfg)
 
 	if _, err := lookPathCrontab("crontab"); err == nil {
-		if err := syncCrontab(ctx, cfg, paths, needGeoIP, needPF); err != nil {
-			return err
+		cronErr := syncCrontab(ctx, cfg, paths, needGeoIP, needPF)
+		timerErr := cleanupSystemdTimers(ctx, paths)
+		if cronErr != nil && timerErr != nil {
+			return fmt.Errorf("%v; 清理残留 systemd timer 失败: %v", cronErr, timerErr)
 		}
-		return cleanupSystemdTimers(ctx, paths)
+		if cronErr != nil {
+			return cronErr
+		}
+		return timerErr
 	}
 	if hasSystemd() {
 		return syncSystemdTimers(ctx, cfg, paths, needGeoIP, needPF)
@@ -287,7 +366,8 @@ func syncCrontab(ctx context.Context, cfg *config.Config, paths state.Paths, nee
 	}
 	var kept []string
 	for _, line := range strings.Split(out, "\n") {
-		if isManagedCronLine(line, CronTagGeoIP) || isManagedCronLine(line, CronTagPF) {
+		if isManagedCronLine(line, CronTagGeoIP, "update", paths.BinPath) ||
+			isManagedCronLine(line, CronTagPF, "pf-refresh", paths.BinPath) {
 			continue
 		}
 		if strings.TrimSpace(line) != "" {
