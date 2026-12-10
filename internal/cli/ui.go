@@ -21,7 +21,7 @@ func (a *App) RunInteractive(ctx context.Context) int {
 	reader := bufio.NewReader(a.stdin())
 	out := a.stdout()
 	for {
-		fmt.Fprintf(out, "\nsetip v%s\n", Version)
+		fmt.Fprintln(out)
 		_ = a.cmdStatus(ctx, nil)
 		fmt.Fprintln(out, `
   1) 端口限制

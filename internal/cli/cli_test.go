@@ -997,3 +997,21 @@ func TestMigrateJSONReportsDiscardedWarningsAndRejectsCN(t *testing.T) {
 		t.Fatalf("expected migrate of cn rule to fail with china hint, rc=%d out=%s", rc, outBuf.String())
 	}
 }
+
+func TestRunInteractiveHeaderClean(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	_ = os.WriteFile(app.Paths.StateFile, []byte(`{"applied_data_hash":"2ad631ad3822abcdef"}`), 0o600)
+	app.Stdin = strings.NewReader("0\n")
+
+	if rc := app.RunInteractive(context.Background()); rc != 0 {
+		t.Fatalf("RunInteractive failed: rc=%d out=%s", rc, outBuf.String())
+	}
+	got := outBuf.String()
+	header := "setip v" + Version
+	if count := strings.Count(got, header); count != 1 {
+		t.Fatalf("expected single %q header, got count=%d:\n%s", header, count, got)
+	}
+	if strings.Contains(got, "IP 数据指纹") {
+		t.Fatalf("interactive status should omit raw data hash line:\n%s", got)
+	}
+}

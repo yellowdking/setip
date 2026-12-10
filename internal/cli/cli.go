@@ -24,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.2.4"
+const Version = "3.2.5"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -1150,13 +1150,6 @@ func (a *App) cmdStatus(ctx context.Context, args []string) int {
 	}
 	if rollbackErr != "" {
 		fmt.Fprintf(a.stdout(), "  回滚异常: %s\n", rollbackErr)
-	}
-	if st.AppliedDataHash != "" {
-		shortH := st.AppliedDataHash
-		if len(shortH) > 12 {
-			shortH = shortH[:12]
-		}
-		fmt.Fprintf(a.stdout(), "  IP 数据指纹: %s\n", shortH)
 	}
 	return 0
 }
