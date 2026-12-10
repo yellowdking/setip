@@ -738,6 +738,7 @@ func TestSyncBootAndSchedulerHashShortCircuit(t *testing.T) {
 
 	unitPath := filepath.Join(app.Paths.SystemdDir, sys.UnitBoot)
 	bootCalls, schedCalls := 0, 0
+	cronScheduleApplied := ""
 	app.ops.syncBoot = func(ctx context.Context, paths state.Paths, needBoot bool) error {
 		bootCalls++
 		if !needBoot {
@@ -747,10 +748,21 @@ func TestSyncBootAndSchedulerHashShortCircuit(t *testing.T) {
 	}
 	app.ops.syncScheduler = func(ctx context.Context, cfg *config.Config, paths state.Paths) error {
 		schedCalls++
+		if cfg.Cron.Enabled {
+			cronScheduleApplied = cfg.Cron.Schedule
+		} else {
+			cronScheduleApplied = ""
+		}
 		return nil
 	}
+	app.ops.schedulerMatchesReality = func(ctx context.Context, cfg *config.Config, paths state.Paths) bool {
+		if cfg.Cron.Enabled {
+			return cronScheduleApplied == cfg.Cron.Schedule
+		}
+		return cronScheduleApplied == ""
+	}
 
-	// First apply creates boot unit and runs both
+	// First apply creates boot unit + scheduler entry and runs both
 	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"}); rc != 0 {
 		t.Fatalf("first apply failed: %s", outBuf.String())
 	}
@@ -758,7 +770,7 @@ func TestSyncBootAndSchedulerHashShortCircuit(t *testing.T) {
 		t.Fatalf("expected boot=1 sched=1 after first apply, got %d, %d", bootCalls, schedCalls)
 	}
 
-	// Second apply short-circuits both when hashes match AND boot unit exists intact on disk
+	// Second apply short-circuits both when hashes match AND boot unit & scheduler exist intact
 	outBuf.Reset()
 	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"}); rc != 0 {
 		t.Fatalf("second apply failed: %s", outBuf.String())
@@ -793,6 +805,30 @@ func TestSyncBootAndSchedulerHashShortCircuit(t *testing.T) {
 		t.Fatalf("expected doctor boot_service ok after self-heal, got: %s", outBuf.String())
 	}
 
+	// Wiping crontab externally: doctor warns AND next apply (without --force) self-heals
+	cronScheduleApplied = ""
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"doctor", "--json"}); rc != 0 {
+		t.Fatalf("doctor with missing cron failed: %s", outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), `"id":"scheduler","level":"warn"`) {
+		t.Fatalf("expected doctor scheduler warn when cron wiped, got: %s", outBuf.String())
+	}
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"}); rc != 0 {
+		t.Fatalf("self-heal cron apply failed: %s", outBuf.String())
+	}
+	if bootCalls != 2 || schedCalls != 2 {
+		t.Fatalf("expected wiped cron to self-heal without --force (boot=2, sched=2), got %d, %d", bootCalls, schedCalls)
+	}
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"doctor", "--json"}); rc != 0 {
+		t.Fatalf("doctor after cron self-heal failed: %s", outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), `"id":"scheduler","level":"ok"`) {
+		t.Fatalf("expected doctor scheduler ok after self-heal, got: %s", outBuf.String())
+	}
+
 	// Tampered boot unit content triggers self-heal as well
 	if err := os.WriteFile(unitPath, []byte("corrupted"), 0o644); err != nil {
 		t.Fatal(err)
@@ -812,8 +848,8 @@ func TestSyncBootAndSchedulerHashShortCircuit(t *testing.T) {
 	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"}); rc != 0 {
 		t.Fatalf("apply after cron change failed: %s", outBuf.String())
 	}
-	if bootCalls != 3 || schedCalls != 2 {
-		t.Fatalf("expected only syncScheduler to re-run (boot=3, sched=2), got %d, %d", bootCalls, schedCalls)
+	if bootCalls != 3 || schedCalls != 3 {
+		t.Fatalf("expected only syncScheduler to re-run (boot=3, sched=3), got %d, %d", bootCalls, schedCalls)
 	}
 
 	// --force bypasses short-circuit and runs both
@@ -821,8 +857,31 @@ func TestSyncBootAndSchedulerHashShortCircuit(t *testing.T) {
 	if rc := app.Run(context.Background(), []string{"apply", "--fw", "--force", "--json"}); rc != 0 {
 		t.Fatalf("forced apply failed: %s", outBuf.String())
 	}
-	if bootCalls != 4 || schedCalls != 3 {
-		t.Fatalf("expected --force to run both (boot=4, sched=3), got %d, %d", bootCalls, schedCalls)
+	if bootCalls != 4 || schedCalls != 4 {
+		t.Fatalf("expected --force to run both (boot=4, sched=4), got %d, %d", bootCalls, schedCalls)
+	}
+}
+
+func TestApplyReportsSyncBootFailureInJSON(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+	cfg := config.Default()
+	cfg.FWRules = []config.FWRule{{Regions: []string{"gx"}, Ports: []string{"443"}, Enabled: true}}
+	_ = cfg.Save(app.Paths.ConfigFile)
+
+	app.ops.syncBoot = func(ctx context.Context, paths state.Paths, needBoot bool) error {
+		return errors.New("unit path is symlink")
+	}
+
+	rc := app.Run(context.Background(), []string{"apply", "--fw", "--json"})
+	if rc == 0 {
+		t.Fatalf("expected rc!=0 when syncBoot fails, got rc=0 out=%s", outBuf.String())
+	}
+	var rep ApplyReport
+	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK || !strings.Contains(rep.Error, "同步开机服务失败") {
+		t.Fatalf("expected OK=false and boot error in JSON report, got %+v", rep)
 	}
 }
 

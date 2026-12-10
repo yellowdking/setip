@@ -24,7 +24,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.2.1"
+const Version = "3.2.2"
 
 type appOps struct {
 	syncIPLists      func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)
@@ -40,9 +40,10 @@ type appOps struct {
 	disableCompat    func(ctx context.Context, sysctlDir string) error
 	cleanupStaleUDP  func(ctx context.Context, staleIPs []string)
 	deployNPM        func(ctx context.Context, cfg *config.Config, genDir string) (bool, npm.CleanResult, error)
-	syncBoot           func(ctx context.Context, paths state.Paths, needBoot bool) error
-	bootMatchesReality func(paths state.Paths, needBoot bool) bool
-	syncScheduler      func(ctx context.Context, cfg *config.Config, paths state.Paths) error
+	syncBoot                func(ctx context.Context, paths state.Paths, needBoot bool) error
+	bootMatchesReality      func(paths state.Paths, needBoot bool) bool
+	syncScheduler           func(ctx context.Context, cfg *config.Config, paths state.Paths) error
+	schedulerMatchesReality func(ctx context.Context, cfg *config.Config, paths state.Paths) bool
 	detectSSHPorts   func() []int
 	spawnWatchdog    func(timeoutSec int, hadPrev bool, token string) error
 	spawnPauseResume func(target string, until int64) error
@@ -64,9 +65,10 @@ func defaultAppOps(paths state.Paths) appOps {
 		disableCompat:    fw.DisableForwardCompat,
 		cleanupStaleUDP:  fw.CleanupStaleUDPConntrack,
 		deployNPM:        npm.DeployConfs,
-		syncBoot:           sys.SyncBootService,
-		bootMatchesReality: sys.BootServiceMatchesReality,
-		syncScheduler:      sys.SyncScheduler,
+		syncBoot:                sys.SyncBootService,
+		bootMatchesReality:      sys.BootServiceMatchesReality,
+		syncScheduler:           sys.SyncScheduler,
+		schedulerMatchesReality: sys.SchedulerMatchesReality,
 		detectSSHPorts:   fw.DetectSSHPorts,
 		spawnWatchdog: func(timeoutSec int, hadPrev bool, token string) error {
 			hp := "0"
@@ -211,6 +213,9 @@ func (a *App) getOps() appOps {
 	}
 	if o.syncScheduler == nil {
 		o.syncScheduler = d.syncScheduler
+	}
+	if o.schedulerMatchesReality == nil {
+		o.schedulerMatchesReality = d.schedulerMatchesReality
 	}
 	if o.detectSSHPorts == nil {
 		o.detectSSHPorts = d.detectSSHPorts
@@ -848,20 +853,27 @@ func (a *App) applyInternal(ctx context.Context, opts applyOptions) (ApplyReport
 	needBoot := (cfg.Firewall.Enabled && len(cfg.FWRules) > 0) || (cfg.Forward.Enabled && len(cfg.PFRules) > 0)
 	if opts.Force || st.BootHash != bootHash || !ops.bootMatchesReality(a.Paths, needBoot) {
 		if err := ops.syncBoot(ctx, a.Paths, needBoot); err != nil {
+			msg := fmt.Sprintf("同步开机服务失败: %v", err)
+			moduleErrs = append(moduleErrs, msg)
 			if !opts.Quiet {
-				fmt.Fprintf(a.stderr(), "[WARN] 同步开机服务失败: %v\n", err)
+				fmt.Fprintf(a.stderr(), "[ERR] %s\n", msg)
 			}
 		} else {
 			st.BootHash = bootHash
 			stateDirty = true
 		}
 	}
-	if opts.Force || st.SchedulerHash != schedHash {
+	if opts.Force || st.SchedulerHash != schedHash || !ops.schedulerMatchesReality(ctx, cfg, a.Paths) {
 		if err := ops.syncScheduler(ctx, cfg, a.Paths); err != nil {
-			return failEarly(fmt.Sprintf("同步定时任务失败: %v", err))
+			msg := fmt.Sprintf("同步定时任务失败: %v", err)
+			moduleErrs = append(moduleErrs, msg)
+			if !opts.Quiet {
+				fmt.Fprintf(a.stderr(), "[ERR] %s\n", msg)
+			}
+		} else {
+			st.SchedulerHash = schedHash
+			stateDirty = true
 		}
-		st.SchedulerHash = schedHash
-		stateDirty = true
 	}
 	if stateDirty {
 		if err := state.SaveApplied(a.Paths.StateFile, st); err != nil {
@@ -1202,6 +1214,13 @@ func (a *App) cmdDoctor(ctx context.Context, args []string) int {
 			checks = append(checks, check{"boot_service", "ok", "开机自启", "正常"})
 		} else {
 			checks = append(checks, check{"boot_service", "warn", "开机自启", "服务缺失或未启用（可运行 setip apply 修复）"})
+		}
+	}
+	if sys.NeedsScheduler(cfg) {
+		if ops.schedulerMatchesReality(ctx, cfg, a.Paths) {
+			checks = append(checks, check{"scheduler", "ok", "定时任务", "正常"})
+		} else {
+			checks = append(checks, check{"scheduler", "warn", "定时任务", "定时任务缺失或不一致（可运行 setip apply 修复）"})
 		}
 	}
 	type probe struct {

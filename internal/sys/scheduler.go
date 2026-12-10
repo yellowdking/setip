@@ -41,20 +41,24 @@ WantedBy=multi-user.target
 
 // BootServiceMatchesReality reports whether the on-disk systemd boot unit (and enablement when using /etc/systemd/system) matches needBoot.
 func BootServiceMatchesReality(paths state.Paths, needBoot bool) bool {
-	unitPath := filepath.Join(paths.SystemdDir, UnitBoot)
+	return unitMatchesReality(paths, UnitBoot, BootUnitContent(paths.BinPath), needBoot, true)
+}
+
+func unitMatchesReality(paths state.Paths, unitName, expectedContent string, need, checkEnabled bool) bool {
+	unitPath := filepath.Join(paths.SystemdDir, unitName)
 	fi, err := os.Lstat(unitPath)
-	if !needBoot {
+	if !need {
 		return os.IsNotExist(err)
 	}
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return false
 	}
 	raw, err := os.ReadFile(unitPath)
-	if err != nil || string(raw) != BootUnitContent(paths.BinPath) {
+	if err != nil || string(raw) != expectedContent {
 		return false
 	}
-	if paths.SystemdDir == "/etc/systemd/system" && hasSystemd() {
-		out, err := exec.Command("systemctl", "--no-ask-password", "is-enabled", UnitBoot).Output()
+	if checkEnabled && paths.SystemdDir == "/etc/systemd/system" && hasSystemd() {
+		out, err := exec.Command("systemctl", "--no-ask-password", "is-enabled", unitName).Output()
 		if err != nil || strings.TrimSpace(string(out)) != "enabled" {
 			return false
 		}
@@ -62,22 +66,47 @@ func BootServiceMatchesReality(paths state.Paths, needBoot bool) bool {
 	return true
 }
 
+func writeManagedUnitFile(unitPath, content string) error {
+	if fi, err := os.Lstat(unitPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		// Unlink symlink only (never touch target) before atomic write.
+		if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return state.AtomicWriteFile(unitPath, []byte(content), 0o644)
+}
+
+func removeManagedUnitFile(ctx context.Context, paths state.Paths, unitName string, disableFirst bool) error {
+	unitPath := filepath.Join(paths.SystemdDir, unitName)
+	if _, err := os.Lstat(unitPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	useHostSystemd := paths.SystemdDir == "/etc/systemd/system" && hasSystemd()
+	if disableFirst && useHostSystemd {
+		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "disable", "--now", unitName).Run()
+	}
+	if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if useHostSystemd {
+		_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "daemon-reload").Run()
+	}
+	return nil
+}
+
 // SyncBootService atomically writes or removes setip-geoip.service and enables it when systemd is active.
 func SyncBootService(ctx context.Context, paths state.Paths, needBoot bool) error {
 	unitPath := filepath.Join(paths.SystemdDir, UnitBoot)
 	if !needBoot {
-		if _, err := os.Stat(unitPath); err == nil {
-			_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "disable", UnitBoot).Run()
-			_ = os.Remove(unitPath)
-			_ = exec.CommandContext(ctx, "systemctl", "--no-ask-password", "daemon-reload").Run()
-		}
-		return nil
+		return removeManagedUnitFile(ctx, paths, UnitBoot, true)
 	}
-	content := BootUnitContent(paths.BinPath)
-	if err := state.AtomicWriteFile(unitPath, []byte(content), 0o644); err != nil {
+	if err := writeManagedUnitFile(unitPath, BootUnitContent(paths.BinPath)); err != nil {
 		return fmt.Errorf("写入 %s 失败: %w", UnitBoot, err)
 	}
-	if hasSystemd() {
+	if paths.SystemdDir == "/etc/systemd/system" && hasSystemd() {
 		if out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "daemon-reload").CombinedOutput(); err != nil {
 			return fmt.Errorf("systemctl daemon-reload 失败: %s", strings.TrimSpace(string(out)))
 		}
@@ -88,12 +117,101 @@ func SyncBootService(ctx context.Context, paths state.Paths, needBoot bool) erro
 	return nil
 }
 
+var (
+	lookPathCrontab = exec.LookPath
+	readCrontabFn   = readSystemCrontab
+	writeCrontabFn  = writeSystemCrontab
+)
+
+func readSystemCrontab(ctx context.Context) string {
+	out, _ := exec.CommandContext(ctx, "crontab", "-l").Output()
+	return string(out)
+}
+
+func writeSystemCrontab(ctx context.Context, payload string) error {
+	cmd := exec.CommandContext(ctx, "crontab", "-")
+	cmd.Stdin = strings.NewReader(payload)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("写入 crontab 失败: %s", strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// NeedsScheduler reports whether GeoIP auto-update or PF DNS refresh scheduling is enabled.
+func NeedsScheduler(cfg *config.Config) bool {
+	return cfg.Cron.Enabled || (cfg.Forward.Enabled && cfg.Forward.DNSCron && hasPFDomainRule(cfg))
+}
+
+// ExpectedGeoIPCronLine returns the canonical crontab entry for setip GeoIP updates.
+func ExpectedGeoIPCronLine(cfg *config.Config, paths state.Paths) string {
+	return fmt.Sprintf("%s \"%s\" update >> \"%s\" 2>&1 %s",
+		cfg.Cron.Schedule, paths.BinPath, paths.LogFile, CronTagGeoIP)
+}
+
+// ExpectedPFCronLine returns the canonical crontab entry for setip PF DNS refresh.
+func ExpectedPFCronLine(paths state.Paths) string {
+	return fmt.Sprintf("*/5 * * * * \"%s\" pf-refresh >/dev/null 2>&1 %s",
+		paths.BinPath, CronTagPF)
+}
+
+func systemdTimerContents(paths state.Paths) (updSvc, updTimer, pfSvc, pfTimer string) {
+	updSvc = fmt.Sprintf("[Unit]\nDescription=setip GeoIP auto update\n\n[Service]\nType=oneshot\nExecStart=%s update\n", paths.BinPath)
+	updTimer = "[Unit]\nDescription=setip GeoIP auto update timer\n\n[Timer]\nOnCalendar=weekly\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+	pfSvc = fmt.Sprintf("[Unit]\nDescription=setip PF DNS refresh\n\n[Service]\nType=oneshot\nExecStart=%s pf-refresh\n", paths.BinPath)
+	pfTimer = "[Unit]\nDescription=setip PF DNS refresh timer\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=5min\n\n[Install]\nWantedBy=timers.target\n"
+	return
+}
+
+// SchedulerMatchesReality reports whether live crontab entries or systemd timers match cfg and paths.
+func SchedulerMatchesReality(ctx context.Context, cfg *config.Config, paths state.Paths) bool {
+	needGeoIP := cfg.Cron.Enabled
+	needPF := cfg.Forward.Enabled && cfg.Forward.DNSCron && hasPFDomainRule(cfg)
+
+	if _, err := lookPathCrontab("crontab"); err == nil {
+		raw := readCrontabFn(ctx)
+		var geoLines, pfLines []string
+		for _, line := range strings.Split(raw, "\n") {
+			if strings.Contains(line, CronTagGeoIP) {
+				geoLines = append(geoLines, strings.TrimSpace(line))
+			}
+			if strings.Contains(line, CronTagPF) {
+				pfLines = append(pfLines, strings.TrimSpace(line))
+			}
+		}
+		if needGeoIP {
+			if len(geoLines) != 1 || geoLines[0] != ExpectedGeoIPCronLine(cfg, paths) {
+				return false
+			}
+		} else if len(geoLines) != 0 {
+			return false
+		}
+		if needPF {
+			if len(pfLines) != 1 || pfLines[0] != ExpectedPFCronLine(paths) {
+				return false
+			}
+		} else if len(pfLines) != 0 {
+			return false
+		}
+		return true
+	}
+
+	if hasSystemd() {
+		updSvc, updTimer, pfSvc, pfTimer := systemdTimerContents(paths)
+		return unitMatchesReality(paths, UnitUpdSvc, updSvc, needGeoIP, false) &&
+			unitMatchesReality(paths, UnitUpdTimer, updTimer, needGeoIP, true) &&
+			unitMatchesReality(paths, UnitPFSvc, pfSvc, needPF, false) &&
+			unitMatchesReality(paths, UnitPFTimer, pfTimer, needPF, true)
+	}
+
+	return !(needGeoIP || needPF)
+}
+
 // SyncScheduler configures crontab or systemd timers (fail-closed if neither exists when cron is enabled).
 func SyncScheduler(ctx context.Context, cfg *config.Config, paths state.Paths) error {
 	needGeoIP := cfg.Cron.Enabled
 	needPF := cfg.Forward.Enabled && cfg.Forward.DNSCron && hasPFDomainRule(cfg)
 
-	if _, err := exec.LookPath("crontab"); err == nil {
+	if _, err := lookPathCrontab("crontab"); err == nil {
 		return syncCrontab(ctx, cfg, paths, needGeoIP, needPF)
 	}
 	if hasSystemd() {
@@ -106,9 +224,9 @@ func SyncScheduler(ctx context.Context, cfg *config.Config, paths state.Paths) e
 }
 
 func syncCrontab(ctx context.Context, cfg *config.Config, paths state.Paths, needGeoIP, needPF bool) error {
-	out, _ := exec.CommandContext(ctx, "crontab", "-l").Output()
+	out := readCrontabFn(ctx)
 	var kept []string
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(out, "\n") {
 		if strings.Contains(line, CronTagGeoIP) || strings.Contains(line, CronTagPF) {
 			continue
 		}
@@ -117,58 +235,64 @@ func syncCrontab(ctx context.Context, cfg *config.Config, paths state.Paths, nee
 		}
 	}
 	if needGeoIP {
-		kept = append(kept, fmt.Sprintf("%s \"%s\" update >> \"%s\" 2>&1 %s",
-			cfg.Cron.Schedule, paths.BinPath, paths.LogFile, CronTagGeoIP))
+		kept = append(kept, ExpectedGeoIPCronLine(cfg, paths))
 	}
 	if needPF {
-		kept = append(kept, fmt.Sprintf("*/5 * * * * \"%s\" pf-refresh >/dev/null 2>&1 %s",
-			paths.BinPath, CronTagPF))
+		kept = append(kept, ExpectedPFCronLine(paths))
 	}
 	payload := strings.Join(kept, "\n")
 	if payload != "" {
 		payload += "\n"
 	}
-	cmd := exec.CommandContext(ctx, "crontab", "-")
-	cmd.Stdin = strings.NewReader(payload)
-	if b, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("写入 crontab 失败: %s", strings.TrimSpace(string(b)))
-	}
-	return nil
+	return writeCrontabFn(ctx, payload)
 }
 
 func syncSystemdTimers(ctx context.Context, cfg *config.Config, paths state.Paths, needGeoIP, needPF bool) error {
-	updSvc := fmt.Sprintf("[Unit]\nDescription=setip GeoIP auto update\n\n[Service]\nType=oneshot\nExecStart=%s update\n", paths.BinPath)
-	updTimer := "[Unit]\nDescription=setip GeoIP auto update timer\n\n[Timer]\nOnCalendar=weekly\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
-	pfSvc := fmt.Sprintf("[Unit]\nDescription=setip PF DNS refresh\n\n[Service]\nType=oneshot\nExecStart=%s pf-refresh\n", paths.BinPath)
-	pfTimer := "[Unit]\nDescription=setip PF DNS refresh timer\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=5min\n\n[Install]\nWantedBy=timers.target\n"
+	updSvc, updTimer, pfSvc, pfTimer := systemdTimerContents(paths)
 
 	if needGeoIP {
-		if err := state.AtomicWriteFile(filepath.Join(paths.SystemdDir, UnitUpdSvc), []byte(updSvc), 0o644); err != nil {
+		if err := writeManagedUnitFile(filepath.Join(paths.SystemdDir, UnitUpdSvc), updSvc); err != nil {
 			return err
 		}
-		if err := state.AtomicWriteFile(filepath.Join(paths.SystemdDir, UnitUpdTimer), []byte(updTimer), 0o644); err != nil {
+		if err := writeManagedUnitFile(filepath.Join(paths.SystemdDir, UnitUpdTimer), updTimer); err != nil {
+			return err
+		}
+	} else {
+		if err := removeManagedUnitFile(ctx, paths, UnitUpdTimer, true); err != nil {
+			return err
+		}
+		if err := removeManagedUnitFile(ctx, paths, UnitUpdSvc, false); err != nil {
 			return err
 		}
 	}
 	if needPF {
-		if err := state.AtomicWriteFile(filepath.Join(paths.SystemdDir, UnitPFSvc), []byte(pfSvc), 0o644); err != nil {
+		if err := writeManagedUnitFile(filepath.Join(paths.SystemdDir, UnitPFSvc), pfSvc); err != nil {
 			return err
 		}
-		if err := state.AtomicWriteFile(filepath.Join(paths.SystemdDir, UnitPFTimer), []byte(pfTimer), 0o644); err != nil {
+		if err := writeManagedUnitFile(filepath.Join(paths.SystemdDir, UnitPFTimer), pfTimer); err != nil {
+			return err
+		}
+	} else {
+		if err := removeManagedUnitFile(ctx, paths, UnitPFTimer, true); err != nil {
+			return err
+		}
+		if err := removeManagedUnitFile(ctx, paths, UnitPFSvc, false); err != nil {
 			return err
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "daemon-reload").CombinedOutput(); err != nil {
-		return fmt.Errorf("systemctl daemon-reload 失败: %s", strings.TrimSpace(string(out)))
-	}
-	if needGeoIP {
-		if out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", "--now", UnitUpdTimer).CombinedOutput(); err != nil {
-			return fmt.Errorf("启用 %s 失败: %s", UnitUpdTimer, strings.TrimSpace(string(out)))
+	if paths.SystemdDir == "/etc/systemd/system" && hasSystemd() {
+		if out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "daemon-reload").CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl daemon-reload 失败: %s", strings.TrimSpace(string(out)))
 		}
-	}
-	if needPF {
-		if out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", "--now", UnitPFTimer).CombinedOutput(); err != nil {
-			return fmt.Errorf("启用 %s 失败: %s", UnitPFTimer, strings.TrimSpace(string(out)))
+		if needGeoIP {
+			if out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", "--now", UnitUpdTimer).CombinedOutput(); err != nil {
+				return fmt.Errorf("启用 %s 失败: %s", UnitUpdTimer, strings.TrimSpace(string(out)))
+			}
+		}
+		if needPF {
+			if out, err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "enable", "--now", UnitPFTimer).CombinedOutput(); err != nil {
+				return fmt.Errorf("启用 %s 失败: %s", UnitPFTimer, strings.TrimSpace(string(out)))
+			}
 		}
 	}
 	return nil
