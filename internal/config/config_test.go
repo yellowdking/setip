@@ -327,3 +327,94 @@ func TestMirrorConfigAndValidation(t *testing.T) {
 		t.Fatalf("expected normalized mirror persisted, got %q", parsed.General.Mirror)
 	}
 }
+
+func TestTOMLV1StandardFeaturesAndDefaults(t *testing.T) {
+	raw := "\ufeff# BOM + standard TOML v1.0.0 syntax\r\n" +
+		"schema_version = 3\r\n" +
+		"general.mirror = 'https://hubproxy.wlyarlya.space/'\r\n" +
+		"\r\n" +
+		"[firewall]\r\n" +
+		"extra_allow = [\r\n" +
+		"  '203.0.113.5', # inline comment\r\n" +
+		"  \"2001:db8::/32\",\r\n" +
+		"]\r\n" +
+		"\r\n" +
+		"[[fw_rules]]\r\n" +
+		"regions = [\r\n" +
+		"  \"gx\",\r\n" +
+		"  \"gd\",\r\n" +
+		"]\r\n" +
+		"ports = [\"443\", \"8000-8010\",]\r\n" +
+		"\r\n" +
+		"[[pf_rules]]\r\n" +
+		"listen_port = \"40588\"\r\n" +
+		"target_host = \"192.168.5.14\"\r\n" +
+		"target_port = \"same\"\r\n" +
+		"\r\n" +
+		"[[npm_groups]]\r\n" +
+		"name = \"gx_gd\"\r\n" +
+		"regions = [\"gx\", \"gd\"]\r\n"
+
+	cfg, err := ParseTOML(raw)
+	if err != nil {
+		t.Fatalf("ParseTOML standard v1.0.0 failed: %v", err)
+	}
+	if cfg.General.Mirror != "https://hubproxy.wlyarlya.space" {
+		t.Fatalf("mirror mismatch: %q", cfg.General.Mirror)
+	}
+	if len(cfg.Firewall.ExtraAllow) != 2 || cfg.Firewall.ExtraAllow[0] != "203.0.113.5" {
+		t.Fatalf("extra_allow mismatch: %v", cfg.Firewall.ExtraAllow)
+	}
+	if len(cfg.FWRules) != 1 || !cfg.FWRules[0].Enabled || len(cfg.FWRules[0].Regions) != 2 {
+		t.Fatalf("fw_rules default enabled mismatch: %+v", cfg.FWRules)
+	}
+	if len(cfg.PFRules) != 1 || !cfg.PFRules[0].Enabled || cfg.PFRules[0].Proto != "tcp" {
+		t.Fatalf("pf_rules default proto/enabled mismatch: %+v", cfg.PFRules)
+	}
+	if len(cfg.NPMGroups) != 1 || !cfg.NPMGroups[0].Enabled {
+		t.Fatalf("npm_groups default enabled mismatch: %+v", cfg.NPMGroups)
+	}
+
+	// Explicit empty proto must still be rejected rather than defaulted.
+	if _, err := ParseTOML("schema_version = 3\n[[pf_rules]]\nlisten_port = \"443\"\ntarget_host = \"192.168.1.2\"\ntarget_port = \"same\"\nproto = \"\"\n"); err == nil {
+		t.Fatal("expected explicit empty proto to fail validation")
+	}
+	// Unknown table and unknown array-of-tables must be rejected.
+	if _, err := ParseTOML("schema_version = 3\n[unknown_sec]\nfoo = 1\n"); err == nil || !strings.Contains(err.Error(), "unknown_sec") {
+		t.Fatalf("expected unknown section error, got: %v", err)
+	}
+	if _, err := ParseTOML("schema_version = 3\n[[unknown_arr]]\nfoo = 1\n"); err == nil || !strings.Contains(err.Error(), "unknown_arr") {
+		t.Fatalf("expected unknown array section error, got: %v", err)
+	}
+	// Duplicate section must be rejected.
+	if _, err := ParseTOML("schema_version = 3\n[general]\nproxy = \"\"\n[general]\nmirror = \"\"\n"); err == nil {
+		t.Fatal("expected duplicate section error")
+	}
+}
+
+func TestRenderTOMLFormatFlatAndExplicit(t *testing.T) {
+	cfg := Default()
+	cfg.General.Mirror = "https://hubproxy.wlyarlya.space"
+	cfg.FWRules = []FWRule{{Regions: []string{"gx"}, Ports: []string{"443"}, Enabled: true}}
+	rendered := cfg.RenderTOML()
+
+	for _, want := range []string{
+		"# setip v3 配置文件\n",
+		"schema_version = 3\n",
+		"\n[general]\n",
+		"mirror = \"https://hubproxy.wlyarlya.space\"\n",
+		"\n[firewall]\n",
+		"extra_allow = []\n",
+		"\n[[fw_rules]]\n",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("RenderTOML missing expected segment %q:\n%s", want, rendered)
+		}
+	}
+	// Ensure no leading indentation on keys so simple line-based readers stay compatible.
+	for _, line := range strings.Split(rendered, "\n") {
+		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			t.Fatalf("unexpected leading indentation in RenderTOML line %q:\n%s", line, rendered)
+		}
+	}
+}

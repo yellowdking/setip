@@ -20,7 +20,7 @@ import (
 	"github.com/yellowdking/setip/internal/sys"
 )
 
-const Version = "3.3.0"
+const Version = "3.3.1"
 
 type appOps struct {
 	syncIPLists             func(ctx context.Context, dstDir string, reqFiles []string, opts geoip.SyncOptions) (geoip.SyncResult, error)

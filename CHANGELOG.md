@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.3.1
+
+- 使用 Go 生态主流标准库 `github.com/BurntSushi/toml`（零传递依赖）替换手写 TOML 子集解析器与序列化器，完整支持 TOML v1.0.0 规范（多行数组、单引号字面量、行内注释、点分键名等），同时保持严格未知键拒绝、默认规则值回填及原有扁平输出格式兼容。
+- 将 `internal/config/config.go` 按职责拆分为 `config.go`（模型与 TOML 读写）与 `validate.go`（边界校验），减少约 450 行手搓解析代码。
+
 ## v3.3.0
 
 - 新增全链路下载加速支持（`general.mirror` / `setip mirror set|clear`），兼容自建 HubProxy 等 GitHub 加速代理：
