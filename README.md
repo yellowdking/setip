@@ -4,8 +4,16 @@ Linux 按地区限制端口访问、端口转发与 Nginx / NPM 地区白名单�
 
 ## 安装
 
+直连安装：
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yellowdking/setip/main/install.sh | sudo bash
+```
+
+通过自建 [HubProxy](https://github.com/sky22333/hubproxy) 等 GitHub 加速代理安装（自动保存加速地址，后续 GeoIP 更新与程序升级全程走加速）：
+
+```bash
+curl -fsSL https://your-hubproxy.example.com/https://raw.githubusercontent.com/yellowdking/setip/main/install.sh | sudo bash
 ```
 
 支持 `linux/amd64` 与 `linux/arm64`，安装至 `/usr/local/bin/setip`。
@@ -18,6 +26,10 @@ setip
 
 # 查看状态
 setip status
+
+# 设置 / 清除下载加速地址
+setip mirror set https://your-hubproxy.example.com
+setip mirror clear
 
 # 添加防火墙地区规则并应用
 setip fw add gx,gd 443,8443

@@ -21,6 +21,7 @@ import (
 // SyncOptions configures how IP lists are fetched and cached.
 type SyncOptions struct {
 	BaseURL        string
+	Mirror         string
 	Proxy          string
 	CacheDir       string
 	ForceRefresh   bool
@@ -131,7 +132,7 @@ func SyncIPLists(ctx context.Context, dstDir string, reqFiles []string, opts Syn
 		cleanDirTxts(dstDir)
 	}
 
-	// 2. Single HTTPS upstream download
+	// 2. HTTPS upstream download (prefer mirror via raw.githubusercontent.com when configured)
 	client, err := newSyncHTTPClient(opts.Proxy, 45*time.Second)
 	if err != nil {
 		return SyncResult{}, err
@@ -142,8 +143,28 @@ func SyncIPLists(ctx context.Context, dstDir string, reqFiles []string, opts Syn
 	}
 	defer os.RemoveAll(dlDir)
 
-	if err := downloadBatch(ctx, client, baseURL, reqFiles, dlDir); err != nil {
-		return fallbackToCache(dstDir, reqFiles, opts, err)
+	mirror := strings.TrimRight(strings.TrimSpace(opts.Mirror), "/")
+	if mirror != "" {
+		if _, merr := config.NormalizeMirror(mirror); merr != nil {
+			return SyncResult{}, fmt.Errorf("general.mirror: %w", merr)
+		}
+	}
+
+	var dlErr error
+	if mirror != "" {
+		mirrorBase := resolveMirroredBaseURL(baseURL, mirror)
+		dlErr = downloadBatch(ctx, client, mirrorBase, reqFiles, dlDir)
+		if dlErr != nil {
+			cleanDirTxts(dlDir)
+			if directErr := downloadBatch(ctx, client, baseURL, reqFiles, dlDir); directErr == nil {
+				dlErr = nil
+			}
+		}
+	} else {
+		dlErr = downloadBatch(ctx, client, baseURL, reqFiles, dlDir)
+	}
+	if dlErr != nil {
+		return fallbackToCache(dstDir, reqFiles, opts, dlErr)
 	}
 
 	newHash, err := ValidateDatasetDir(dlDir, reqFiles, ValidateOptions{
@@ -165,6 +186,15 @@ func SyncIPLists(ctx context.Context, dstDir string, reqFiles []string, opts Syn
 		return SyncResult{}, err
 	}
 	return SyncResult{DataHash: newHash, FromCache: false}, nil
+}
+
+func resolveMirroredBaseURL(baseURL, mirror string) string {
+	u, err := url.Parse(baseURL)
+	if err == nil && strings.EqualFold(u.Hostname(), "metowolf.github.io") {
+		// GitHub proxies such as hubproxy do not proxy *.github.io; map to the same official GitHub repo raw path.
+		return config.ApplyMirror(config.DefaultMirrorIPBaseURL, mirror)
+	}
+	return config.ApplyMirror(baseURL, mirror)
 }
 
 func downloadBatch(ctx context.Context, client *http.Client, baseURL string, files []string, dlDir string) error {

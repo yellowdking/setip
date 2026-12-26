@@ -46,9 +46,9 @@ func TestTOMLRoundTripAndSpecialChars(t *testing.T) {
 
 func TestConfigSemanticValidationWithExactKeyDiagnostics(t *testing.T) {
 	cases := []struct {
-		name      string
-		toml      string
-		wantSub   string
+		name    string
+		toml    string
+		wantSub string
 	}{
 		{
 			name:    "unknown key with line number",
@@ -289,5 +289,41 @@ RULES=(
 
 	if _, err := ParseLegacyConf("RULES=(\"cn|443|on\")\n"); err == nil || !strings.Contains(err.Error(), "china") {
 		t.Fatalf("expected cn rule in legacy conf to error suggesting china, got: %v", err)
+	}
+}
+
+func TestMirrorConfigAndValidation(t *testing.T) {
+	norm, err := NormalizeMirror("https://hubproxy.wlyarlya.space/")
+	if err != nil || norm != "https://hubproxy.wlyarlya.space" {
+		t.Fatalf("unexpected NormalizeMirror: %q err=%v", norm, err)
+	}
+	if _, err := NormalizeMirror("http://hubproxy.example.com"); err == nil {
+		t.Fatal("expected http mirror to be rejected")
+	}
+	if err := ValidateMetowolfBaseURL(DefaultMirrorIPBaseURL); err != nil {
+		t.Fatalf("expected official raw.githubusercontent.com/metowolf/iplist URL allowed, got %v", err)
+	}
+	if err := ValidateMetowolfBaseURL("https://raw.githubusercontent.com/other/repo/main/data"); err == nil {
+		t.Fatal("expected foreign raw.githubusercontent.com repo to be rejected")
+	}
+
+	u := "https://github.com/yellowdking/setip/releases/download/v3.3.0/checksums.txt"
+	got := ApplyMirror(u, "https://hubproxy.wlyarlya.space/")
+	want := "https://hubproxy.wlyarlya.space/" + u
+	if got != want || ApplyMirror(got, "https://hubproxy.wlyarlya.space") != want {
+		t.Fatalf("ApplyMirror mismatch: got=%q", got)
+	}
+
+	cfg := Default()
+	cfg.General.Mirror = "https://hubproxy.wlyarlya.space/"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("validate mirror failed: %v", err)
+	}
+	parsed, err := ParseTOML(cfg.RenderTOML())
+	if err != nil {
+		t.Fatalf("round-trip TOML with mirror failed: %v", err)
+	}
+	if parsed.General.Mirror != "https://hubproxy.wlyarlya.space" {
+		t.Fatalf("expected normalized mirror persisted, got %q", parsed.General.Mirror)
 	}
 }

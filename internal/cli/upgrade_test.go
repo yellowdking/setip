@@ -206,3 +206,54 @@ func TestCmdUpgradeLifecycleAndSafety(t *testing.T) {
 		}
 	})
 }
+
+func TestMirrorCommandAndAPIUpgrade(t *testing.T) {
+	app, outBuf, _ := newTestApp(t)
+
+	parseOut := func() map[string]any {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal(outBuf.Bytes(), &m); err != nil {
+			t.Fatalf("invalid json %q: %v", outBuf.String(), err)
+		}
+		return m
+	}
+
+	// Show default empty mirror
+	if rc := app.Run(context.Background(), []string{"mirror", "--json"}); rc != 0 {
+		t.Fatalf("mirror show failed: %s", outBuf.String())
+	}
+	if m := parseOut(); m["ok"] != true || m["mirror"] != "" {
+		t.Fatalf("unexpected mirror show output: %+v", m)
+	}
+
+	// Set mirror
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"mirror", "set", "https://hubproxy.wlyarlya.space/", "--json"}); rc != 0 {
+		t.Fatalf("mirror set failed: %s", outBuf.String())
+	}
+	if m := parseOut(); m["ok"] != true || m["mirror"] != "https://hubproxy.wlyarlya.space" || m["changed"] != true {
+		t.Fatalf("unexpected mirror set output: %+v", m)
+	}
+
+	// Clear mirror
+	outBuf.Reset()
+	if rc := app.Run(context.Background(), []string{"mirror", "clear", "--json"}); rc != 0 {
+		t.Fatalf("mirror clear failed: %s", outBuf.String())
+	}
+	if m := parseOut(); m["ok"] != true || m["mirror"] != "" || m["changed"] != true {
+		t.Fatalf("unexpected mirror clear output: %+v", m)
+	}
+
+	// Verify API-based version resolution (used when mirror is active, e.g. hubproxy)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tag_name":"v9.8.7"}`))
+	}))
+	defer srv.Close()
+
+	tag, ver, err := resolveLatestSetipVersionViaAPI(context.Background(), srv.URL, "", "")
+	if err != nil || tag != "v9.8.7" || ver != "9.8.7" {
+		t.Fatalf("resolveLatestSetipVersionViaAPI failed: tag=%q ver=%q err=%v", tag, ver, err)
+	}
+}

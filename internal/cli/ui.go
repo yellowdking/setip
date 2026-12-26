@@ -352,8 +352,8 @@ func (a *App) menuApply(ctx context.Context, r *bufio.Reader) {
 
 func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) bool {
 	out := a.stdout()
-	fmt.Fprintln(out, "\n  1) 暂停  2) 恢复  3) 迁移旧配置  4) 更新程序  0) 返回")
-	fmt.Fprint(out, "请选择 [0-4]: ")
+	fmt.Fprintln(out, "\n  1) 暂停  2) 恢复  3) 迁移旧配置  4) 更新程序  5) 下载加速  0) 返回")
+	fmt.Fprint(out, "请选择 [0-5]: ")
 	c, ok := readMenuLine(r)
 	if !ok {
 		return false
@@ -395,6 +395,19 @@ func (a *App) menuMaintain(ctx context.Context, r *bufio.Reader) bool {
 		if rc == 0 && updated {
 			fmt.Fprintln(out, "程序已更新，请重新运行 setip")
 			return true
+		}
+	case "5":
+		fmt.Fprint(out, "当前加速: ")
+		_ = a.cmdMirror(nil)
+		fmt.Fprint(out, "新加速地址 (https://...，输入 clear 清除，回车取消): ")
+		val, ok := readMenuLine(r)
+		if !ok || val == "" {
+			return false
+		}
+		if strings.EqualFold(val, "clear") {
+			_ = a.cmdMirror([]string{"clear"})
+		} else {
+			_ = a.cmdMirror([]string{"set", val})
 		}
 	}
 	return false

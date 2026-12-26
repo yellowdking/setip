@@ -14,14 +14,15 @@ import (
 )
 
 const (
-	DefaultRepo        = "yellowdking/setip"
-	DefaultIPBaseURL   = "https://metowolf.github.io/iplist/data"
-	DefaultCron        = "30 4 * * 2"
-	DefaultSSHTimeout  = 60
-	DefaultNPMOutDir   = "/opt/npm/data/geoip"
-	DefaultNPMPrefix   = "/data/geoip"
-	DefaultNPMCont     = "npm"
-	SchemaVersion      = 3
+	DefaultRepo            = "yellowdking/setip"
+	DefaultIPBaseURL       = "https://metowolf.github.io/iplist/data"
+	DefaultMirrorIPBaseURL = "https://raw.githubusercontent.com/metowolf/iplist/master/data"
+	DefaultCron            = "30 4 * * 2"
+	DefaultSSHTimeout      = 60
+	DefaultNPMOutDir       = "/opt/npm/data/geoip"
+	DefaultNPMPrefix       = "/data/geoip"
+	DefaultNPMCont         = "npm"
+	SchemaVersion          = 3
 )
 
 // Config is the strongly-typed v3 TOML configuration.
@@ -39,6 +40,7 @@ type Config struct {
 
 type GeneralConfig struct {
 	Proxy   string `json:"proxy"`
+	Mirror  string `json:"mirror"`
 	BaseURL string `json:"base_url"`
 }
 
@@ -232,8 +234,8 @@ func ValidateHTTPSURL(raw string) error {
 }
 
 var (
-	containerNameRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
-	specialAllowCIDRs   = []netip.Prefix{
+	containerNameRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	specialAllowCIDRs = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("127.0.0.0/8"),
 		netip.MustParsePrefix("169.254.0.0/16"),
@@ -247,7 +249,7 @@ var (
 	}
 )
 
-// ValidateMetowolfBaseURL restricts base_url to https://metowolf.github.io endpoints.
+// ValidateMetowolfBaseURL restricts base_url to official metowolf iplist endpoints.
 func ValidateMetowolfBaseURL(raw string) error {
 	if err := ValidateHTTPSURL(raw); err != nil {
 		return err
@@ -259,10 +261,45 @@ func ValidateMetowolfBaseURL(raw string) error {
 	if u.User != nil {
 		return fmt.Errorf("base_url 禁止包含用户信息: %q", raw)
 	}
-	if strings.ToLower(u.Hostname()) != "metowolf.github.io" {
-		return fmt.Errorf("仅允许官方 metowolf.github.io 数据源: %q", raw)
+	host := strings.ToLower(u.Hostname())
+	if host == "metowolf.github.io" {
+		return nil
 	}
-	return nil
+	if host == "raw.githubusercontent.com" && strings.HasPrefix(u.Path, "/metowolf/iplist/") {
+		return nil
+	}
+	return fmt.Errorf("仅允许官方 metowolf.github.io 或 raw.githubusercontent.com/metowolf/iplist 数据源: %q", raw)
+}
+
+// NormalizeMirror validates and trims a GitHub mirror prefix URL (e.g. https://hubproxy.example.com).
+func NormalizeMirror(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if err := ValidateHTTPSURL(s); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("加速地址无效: %w", err)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("加速地址禁止包含用户信息: %q", s)
+	}
+	return strings.TrimRight(s, "/"), nil
+}
+
+// ApplyMirror prepends mirror prefix to rawURL idempotently.
+func ApplyMirror(rawURL, mirror string) string {
+	m := strings.TrimRight(strings.TrimSpace(mirror), "/")
+	if m == "" {
+		return rawURL
+	}
+	if strings.HasPrefix(rawURL, m+"/") {
+		return rawURL
+	}
+	return m + "/" + rawURL
 }
 
 // ValidateExtraAllowItem validates a single IPv4/IPv6 IP or CIDR entry (rejecting host bits, /0, < /8 for v4, and special ranges).
@@ -381,6 +418,13 @@ func (c *Config) Validate() error {
 	}
 	if err := ValidateMetowolfBaseURL(c.General.BaseURL); err != nil {
 		return fmt.Errorf("general.base_url: %w", err)
+	}
+	if c.General.Mirror != "" {
+		norm, err := NormalizeMirror(c.General.Mirror)
+		if err != nil {
+			return fmt.Errorf("general.mirror: %w", err)
+		}
+		c.General.Mirror = norm
 	}
 	if c.General.Proxy != "" {
 		if strings.ContainsAny(c.General.Proxy, "\r\n\x00") {
@@ -649,6 +693,13 @@ func assignTOMLKey(cfg *Config, section string, curFW *FWRule, curPF *PFRule, cu
 				return err
 			}
 			cfg.General.Proxy = s
+			return nil
+		case "mirror":
+			s, err := parseTOMLString(valRaw)
+			if err != nil {
+				return err
+			}
+			cfg.General.Mirror = s
 			return nil
 		case "base_url":
 			s, err := parseTOMLString(valRaw)
@@ -1002,6 +1053,7 @@ func (c *Config) RenderTOML() string {
 
 	b.WriteString("[general]\n")
 	fmt.Fprintf(&b, "proxy = %s\n", strconv.Quote(c.General.Proxy))
+	fmt.Fprintf(&b, "mirror = %s\n", strconv.Quote(c.General.Mirror))
 	fmt.Fprintf(&b, "base_url = %s\n\n", strconv.Quote(c.General.BaseURL))
 
 	b.WriteString("[firewall]\n")

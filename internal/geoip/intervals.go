@@ -24,8 +24,8 @@ const (
 	MaxDatasetTotalLines = 160_000
 	MinValidCIDRsPerFile = 5
 
-	v4MinValidInt      uint32 = 0x01000000 // 1.0.0.0
-	v4MulticastStart   uint32 = 0xE0000000 // 224.0.0.0
+	v4MinValidInt    uint32 = 0x01000000 // 1.0.0.0
+	v4MulticastStart uint32 = 0xE0000000 // 224.0.0.0
 )
 
 // All 15 private/reserved/CGNAT/doc/IANA special-purpose IPv4 spans (sorted).

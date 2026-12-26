@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,12 +28,14 @@ import (
 
 const (
 	defaultUpgradeBaseURL = "https://github.com/yellowdking/setip"
+	defaultUpgradeAPIURL  = "https://api.github.com/repos/yellowdking/setip/releases/latest"
 	maxUpgradeBinaryBytes = 32 << 20 // 32 MiB
 	maxChecksumsBytes     = 64 << 10 // 64 KiB
 )
 
 var (
 	upgradeBaseURL       = defaultUpgradeBaseURL
+	upgradeAPIURL        = defaultUpgradeAPIURL
 	upgradeGOARCH        = func() string { return runtime.GOARCH }
 	upgradeIsRoot        = func() bool { return runtime.GOOS != "linux" || os.Geteuid() == 0 }
 	newUpgradeHTTPClient = newHTTPSUpgradeClient
@@ -131,6 +134,46 @@ func isNewerVersion(candidate, current string) bool {
 		}
 	}
 	return false
+}
+
+func resolveLatestSetipVersionViaAPI(ctx context.Context, apiURL, mirror, proxyURL string) (tag, cleanVer string, err error) {
+	endpoint := config.ApplyMirror(strings.TrimSpace(apiURL), mirror)
+	if err := validateUpgradeScheme(endpoint); err != nil {
+		return "", "", err
+	}
+	client, err := newUpgradeHTTPClient(proxyURL, endpoint, true)
+	if err != nil {
+		return "", "", err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", "setip/"+Version)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", fmt.Errorf("检查最新版本失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("检查最新版本返回 HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload); err != nil {
+		return "", "", fmt.Errorf("解析版本信息失败: %w", err)
+	}
+	m := semverTagRe.FindStringSubmatch(strings.TrimSpace(payload.TagName))
+	if len(m) != 2 {
+		return "", "", fmt.Errorf("无法识别版本标签: %q", payload.TagName)
+	}
+	cleanVer = m[1]
+	return "v" + cleanVer, cleanVer, nil
 }
 
 func resolveLatestSetipVersion(ctx context.Context, baseURL, proxyURL string) (tag, cleanVer string, err error) {
@@ -366,12 +409,35 @@ func (a *App) runUpgrade(ctx context.Context, args []string) (int, bool) {
 	}
 
 	proxyURL := ""
+	mirrorURL := strings.TrimSpace(os.Getenv("SETIP_MIRROR"))
 	if cfg, err := config.Load(a.Paths.ConfigFile); err == nil {
 		proxyURL = cfg.General.Proxy
+		if mirrorURL == "" {
+			mirrorURL = cfg.General.Mirror
+		}
+	}
+	if mirrorURL != "" {
+		norm, merr := config.NormalizeMirror(mirrorURL)
+		if merr != nil {
+			a.failOut(jsonOut, fmt.Sprintf("加速地址无效: %v", merr))
+			return 1, false
+		}
+		mirrorURL = norm
 	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(upgradeBaseURL), "/")
-	tag, latestVer, err := resolveLatestSetipVersion(ctx, baseURL, proxyURL)
+	var tag, latestVer string
+	var err error
+	if mirrorURL != "" {
+		// GitHub proxies like hubproxy follow /releases/latest redirects server-side without returning Location;
+		// query GitHub Releases API through mirror first, falling back to direct redirect check.
+		tag, latestVer, err = resolveLatestSetipVersionViaAPI(ctx, upgradeAPIURL, mirrorURL, proxyURL)
+		if err != nil {
+			tag, latestVer, err = resolveLatestSetipVersion(ctx, baseURL, proxyURL)
+		}
+	} else {
+		tag, latestVer, err = resolveLatestSetipVersion(ctx, baseURL, proxyURL)
+	}
 	if err != nil {
 		a.failOut(jsonOut, err.Error())
 		return 1, false
@@ -436,8 +502,10 @@ func (a *App) runUpgrade(ctx context.Context, args []string) (int, bool) {
 
 	assetName := "setip-linux-" + arch
 	dlBase := fmt.Sprintf("%s/releases/download/%s", baseURL, tag)
+	checksumURL := config.ApplyMirror(dlBase+"/checksums.txt", mirrorURL)
+	assetURL := config.ApplyMirror(dlBase+"/"+assetName, mirrorURL)
 
-	csRaw, err := downloadBoundedMemory(ctx, dlClient, dlBase+"/checksums.txt", maxChecksumsBytes)
+	csRaw, err := downloadBoundedMemory(ctx, dlClient, checksumURL, maxChecksumsBytes)
 	if err != nil {
 		a.failOut(jsonOut, fmt.Sprintf("下载校验文件失败: %v", err))
 		return 1, false
@@ -456,7 +524,7 @@ func (a *App) runUpgrade(ctx context.Context, args []string) (int, bool) {
 	tmpPath := filepath.Join(binDir, fmt.Sprintf(".setip.upgrade.%d.tmp", os.Getpid()))
 	defer func() { _ = os.Remove(tmpPath) }()
 
-	if err := downloadVerifiedAssetToFile(ctx, dlClient, dlBase+"/"+assetName, expectedSHA, maxUpgradeBinaryBytes, tmpPath); err != nil {
+	if err := downloadVerifiedAssetToFile(ctx, dlClient, assetURL, expectedSHA, maxUpgradeBinaryBytes, tmpPath); err != nil {
 		a.failOut(jsonOut, err.Error())
 		return 1, false
 	}

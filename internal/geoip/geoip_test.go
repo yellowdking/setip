@@ -293,3 +293,15 @@ func TestLiveMetowolfAll32Regions(t *testing.T) {
 	}
 	t.Logf("live metowolf 32-file verified OK: hash=%s", res.DataHash)
 }
+
+func TestResolveMirroredBaseURL(t *testing.T) {
+	got := resolveMirroredBaseURL(config.DefaultIPBaseURL, "https://hubproxy.wlyarlya.space")
+	want := "https://hubproxy.wlyarlya.space/" + config.DefaultMirrorIPBaseURL
+	if got != want {
+		t.Fatalf("expected metowolf.github.io mapped to mirrored raw github URL:\n got=%s\nwant=%s", got, want)
+	}
+	got2 := resolveMirroredBaseURL(config.DefaultMirrorIPBaseURL, "https://hubproxy.wlyarlya.space/")
+	if got2 != want {
+		t.Fatalf("unexpected raw URL mirror: got=%s want=%s", got2, want)
+	}
+}

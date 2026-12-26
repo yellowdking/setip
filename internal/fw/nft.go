@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	FWTable       = "setip_geoip"
+	FWTable           = "setip_geoip"
 	PFTable           = "setip_forward"
 	PFConnmark        = "0x5e710000"
 	PFConnmarkMsk     = "0xffff0000"
